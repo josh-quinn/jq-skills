@@ -95,6 +95,14 @@ class Verdict(Enum):
     NO_ISSUES_FOUND = "NO_ISSUES_FOUND"
 
 
+VERDICT_RANK = {v: n for n, v in enumerate(reversed(Verdict))}  # NO_ISSUES_FOUND 0 .. DO_NOT_USE 3
+EXIT_FAILED = 3  # --fail-on: the verdict is at least as bad as the one given
+
+
+def exit_code(verdict: Verdict, fail_on: str | None) -> int:
+    return EXIT_FAILED if fail_on and VERDICT_RANK[verdict] >= VERDICT_RANK[Verdict(fail_on)] else 0
+
+
 VERDICT_TEXT = {
     Verdict.DO_NOT_USE: "A blocker was found. Do not install or run this.",
     Verdict.NEEDS_DECISION: "No blocker, but some findings need your judgement before you use it.",
@@ -1075,7 +1083,7 @@ def load_result(d: dict) -> CheckResult:
                           "suppressed": [Suppressed(load_finding(s["finding"]), s["reason"]) for s in d["suppressed"]]})
 
 
-def write_run(out: Path, run: dict, target: Target, results: list[CheckResult], cfg: Config, as_json: bool) -> None:
+def write_run(out: Path, run: dict, target: Target, results: list[CheckResult], cfg: Config, as_json: bool) -> Verdict:
     """Compute the verdict once and write results.json and report.md. `run` holds what the run
     recorded about itself (target, profile, facts, config files)."""
     verdict = decide(results, cfg.policy)
@@ -1086,6 +1094,7 @@ def write_run(out: Path, run: dict, target: Target, results: list[CheckResult], 
     report.write_text(render_report(target, run["profile"], run["facts"], results, verdict, cfg.policy, run["started"],
                                     report_sections(results, cfg.checks, out)), encoding="utf-8")
     print(to_json(doc) if as_json else summary(target, run["profile"], results, verdict, report))
+    return verdict
 
 
 def cmd_run(args) -> int:
@@ -1141,8 +1150,7 @@ def cmd_run(args) -> int:
     run = {"target": target.spec, "source": str(target.src), "sha": target.sha, "repo": target.repo,
            "profile": profile, "started": started, "facts": facts,
            "config_files": [str(Path(c).expanduser().resolve()) for c in args.config]}
-    write_run(out, run, target, results, cfg, args.json)
-    return 0
+    return exit_code(write_run(out, run, target, results, cfg, args.json), args.fail_on)
 
 
 def cmd_finish(args) -> int:
@@ -1162,8 +1170,7 @@ def cmd_finish(args) -> int:
             results[i] = read_output(check, out / "raw" / check.output, target.src, cfg)
             print(f"vet: {r.check}: {results[i].status.value} {results[i].reason}".rstrip(), file=sys.stderr)
     run = {k: v for k, v in doc.items() if k not in ("verdict", "results", "merged_findings")}
-    write_run(out, run, target, results, cfg, args.json)
-    return 0
+    return exit_code(write_run(out, run, target, results, cfg, args.json), args.fail_on)
 
 
 def cmd_list(args) -> int:
@@ -1200,6 +1207,10 @@ def main(argv: list[str] | None = None) -> int:
     fin = sub.add_parser("finish", help="read the outputs of pending agent checks and recompute the verdict")
     fin.add_argument("out", help="the folder a run wrote (holds results.json)")
     fin.add_argument("--json", action="store_true", help="print JSON instead of the short summary")
+    for sp in (run, fin):
+        sp.add_argument("--fail-on", choices=[v.value for v in reversed(Verdict)], metavar="VERDICT",
+                        help=f"exit {EXIT_FAILED} when the verdict is this or worse "
+                             f"({' < '.join(v.value for v in reversed(Verdict))}); default: exit 0")
     args = p.parse_args(argv)
     try:
         return {"run": cmd_run, "list": cmd_list, "finish": cmd_finish}[args.cmd](args)

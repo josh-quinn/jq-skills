@@ -218,6 +218,36 @@ def test_profile_filters_stages_without_making_a_gap(tmp_path, src, isolated):
     assert by_check(results)["rep"]["status"] == "PASS"
 
 
+def test_the_ci_profile_runs_reputation_and_static_and_leaves_nothing_for_an_agent(tmp_path, src, isolated, capsys):
+    stub(isolated, "docker", "exit 0")
+    write(src, "package.json", "{}")
+    assert vet.load_config([]).profiles["ci"] == ("reputation", "static")
+    plan = dry_plan(tmp_path, src, capsys, "--profile", "ci")["plan"]
+    assert not [p for p in plan if p["status"] == "PENDING"]
+    assert {p["check"]: p["reason"] for p in plan}["privacy-audit"] == "not in profile ci"
+
+
+@pytest.mark.parametrize("sarif, fail_on, code", [
+    (HIGH_SARIF, "NEEDS_DECISION", 3),
+    (HIGH_SARIF, "CANT_TELL", 3),
+    (HIGH_SARIF, "DO_NOT_USE", 0),
+    (CLEAN_SARIF, "CANT_TELL", 0),
+    (CLEAN_SARIF, "NO_ISSUES_FOUND", 3),
+    (HIGH_SARIF, None, 0),
+])
+def test_fail_on_exits_3_when_the_verdict_is_at_least_that_bad(tmp_path, src, isolated, sarif, fail_on, code):
+    stub(isolated, "finds", f"printf '%s' '{sarif}' > \"$1\"")
+    flag = ["--fail-on", fail_on] if fail_on else []
+    got, results, out = run_vet(tmp_path, src, {"t": tool("finds")}, *flag)
+    assert got == code
+    assert (out / "report.md").is_file()  # the report is written before the exit code says no
+    assert vet.main(["finish", str(out), *flag]) == code
+
+
+def test_fail_on_leaves_config_errors_at_exit_2(tmp_path, src, capsys):
+    assert vet.main(["run", str(src), "--only", "nope", "--fail-on", "DO_NOT_USE"]) == 2
+
+
 def test_sandbox_is_not_a_kind_a_sandbox_check_is_an_agent_check(tmp_path, src, capsys):
     cfg = layer(tmp_path, {"checks": {"later": {**tool("x"), "kind": "sandbox"}}})
     assert vet.main(["run", str(src), "--dry-run", "--config", str(cfg)]) == 2
@@ -838,7 +868,7 @@ def test_privacy_runs_in_full_and_deep_and_the_sandbox_only_in_deep(tmp_path, sr
     stub(isolated, "docker", "exit 0")
     write(src, "package.json", "{}")
     assert dict(vet.load_config([]).profiles) == {
-        "quick": ("static",), "full": ("reputation", "static", "privacy"),
+        "quick": ("static",), "ci": ("reputation", "static"), "full": ("reputation", "static", "privacy"),
         "deep": ("reputation", "static", "privacy", "sandbox", "ai-audit")}
 
     def plan(*args):

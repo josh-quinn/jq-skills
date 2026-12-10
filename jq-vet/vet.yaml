@@ -13,10 +13,11 @@ timeout: 900
 # A profile is the list of stages it runs. A check's stage must be one of these.
 # The privacy, sandbox and ai-audit stages hold agent checks: the coding agent runs them with
 # a skill. The sandbox runs the target's code and an ai-audit can cost money and hours, so
-# only `deep` includes them.
+# only `deep` includes them. `ci` is everything that needs no agent, for a CI runner.
 default_profile: quick
 profiles:
   quick: [static]
+  ci: [reputation, static]
   full: [reputation, static, privacy]
   deep: [reputation, static, privacy, sandbox, ai-audit]
 
