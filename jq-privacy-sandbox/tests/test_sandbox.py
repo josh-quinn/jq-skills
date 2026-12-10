@@ -208,6 +208,37 @@ def test_cli_run_saves_the_report_and_prints_the_exit_code(tmp_path, capsys, mon
     assert "target exit code 3" in out and (box / "sandbox-report.md").exists()
 
 
+def fake_docker(monkeypatch, up: int) -> list[list[str]]:
+    """subprocess.run for `docker compose`: `up` exits with `up`; `logs <service>` prints that
+    service's output to the file it is given."""
+    calls = []
+
+    def fake(cmd, cwd=None, timeout=None, stdout=None, stderr=None):
+        calls.append(cmd[cmd.index("compose") + 3:])
+        if "logs" in cmd:
+            stdout.write(f"{cmd[-1]} said: PermissionError: [Errno 13] Permission denied\n")
+        return sandbox.subprocess.CompletedProcess(cmd, up if "up" in cmd else 0)
+    monkeypatch.setattr(sandbox.subprocess, "run", fake)
+    return calls
+
+
+def test_run_keeps_each_containers_output_before_tearing_down(tmp_path, monkeypatch):
+    box = prepare(tmp_path)
+    calls = fake_docker(monkeypatch, up=1)
+    assert sandbox.run(box) == 1
+    assert [c[0] for c in calls] == ["up", "logs", "logs", "logs", "down"]
+    for service in ("proxy", "watch", "target"):
+        assert f"{service} said: PermissionError" in (box / "logs" / f"{service}.log").read_text()
+    report = sandbox.format_report(sandbox.summarise(box))
+    assert "`logs/proxy.log`" in report and "proxy said: PermissionError" in report
+
+
+def test_the_services_whose_logs_are_kept_are_the_ones_in_the_compose_file():
+    import yaml
+    template = (ROOT / "assets" / "compose.yaml.tmpl").read_text()
+    assert tuple(yaml.safe_load(template)["services"]) == sandbox.SERVICES
+
+
 def test_cli_clean_tears_the_compose_project_down(tmp_path, monkeypatch):
     calls = []
     monkeypatch.setattr(sandbox, "compose", lambda box, *a, **k: calls.append(a))

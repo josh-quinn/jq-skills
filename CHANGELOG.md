@@ -30,6 +30,11 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Versions follow [SemVer
   worse. `vet.py sandbox` runs a pending sandbox check without an agent. A variable a check lists
   under `env` now reaches only that check.
 
+### Fixed
+
+- `jq-privacy-sandbox` saves each container's output to `logs/<service>.log` before teardown and
+  shows it in the report, so a sandbox that fails to start says why.
+
 ## [0.3.0] - 2026-11-22
 
 The project earned the OpenSSF Best Practices passing badge.

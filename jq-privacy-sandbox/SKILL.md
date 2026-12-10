@@ -79,6 +79,8 @@ SB="uv run --no-project --with pyyaml python -I <this skill's directory>/scripts
    forwarded or blocked, TLS refusals (pinned certificates: host known, content not),
    bypass attempts, and the tails of the install and run logs. `logs/flows.jsonl` has
    every request with a body preview; `logs/calls.jsonl` has MCP call results.
+   `logs/proxy.log`, `logs/watch.log` and `logs/target.log` hold each container's own
+   output, saved before teardown: when the sandbox fails to start, they say why.
 
 5. **Fold it into the audit report** as a "Sandbox run" section: what was exercised, what
    was seen, and how it changes the verdict. A canary leaving for an unexpected host is

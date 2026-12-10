@@ -36,6 +36,7 @@ import privacy  # noqa: E402
 
 REGISTRIES = ["registry.npmjs.org", "registry.yarnpkg.com", "pypi.org", "files.pythonhosted.org"]
 MODES = ("block", "registries", "trusted")
+SERVICES = ("proxy", "watch", "target")  # the containers in compose.yaml.tmpl
 # Fake credentials, each with the service it belongs to: sending one there is expected use;
 # sending it anywhere else is theft.
 CREDENTIALS = {
@@ -195,7 +196,20 @@ def run(box: Path) -> int:
     try:
         return compose(box, "up", "--build", "--exit-code-from", "target", timeout=budget)
     finally:
+        save_service_logs(box)
         compose(box, "down", "--remove-orphans", "--timeout", "2", timeout=120)
+
+
+def save_service_logs(box: Path) -> None:
+    """Each container's own output, saved before `down` removes it: when a container fails to
+    start, this is the only record of why."""
+    for service in SERVICES:
+        with (box / "logs" / f"{service}.log").open("w") as f:
+            full = ["docker", "compose", "-f", str(box / "compose.yaml"), "logs", "--no-color", "--no-log-prefix", service]
+            try:
+                subprocess.run(full, cwd=box, timeout=60, stdout=f, stderr=subprocess.STDOUT)
+            except subprocess.TimeoutExpired:
+                f.write(f"(docker compose logs {service} gave up after 60s)\n")
 
 
 # --- report -----------------------------------------------------------------
@@ -301,13 +315,14 @@ def summarise(box: Path) -> dict:
         else:
             direct.add(value)
     proxied = set(hosts)
+    service_logs = [f"{s}.log" for s in SERVICES if (box / "logs" / f"{s}.log").exists()]
     return {
         "settings": settings,
         "hosts": sorted(hosts.values(), key=lambda h: (privacy.STATUS_ORDER.index(h["status"]), h["host"])),
         "leaks": leaks,
         "bypass_lookups": sorted(lookups - proxied),
         "bypass_connections": sorted(direct),
-        "logs": {name: tail(box / "logs" / name) for name in ("install.log", "run.log")},
+        "logs": {name: tail(box / "logs" / name) for name in ("install.log", "run.log", *service_logs)},
         "tools_listed": (box / "logs" / "tools.json").exists(),
     }
 
@@ -358,8 +373,9 @@ def format_report(s: dict) -> str:
             "- Code paths this run didn't reach: other commands, tools, flags, schedules, or a later update.",
             "- Hosts refused TLS (pinned certificates): the host is known, the content isn't.",
             "- Behaviour that waits for real credentials or real accounts."]
-    out += ["", "## Logs", "", "install.log (tail):", "```", s["logs"]["install.log"], "```",
-            "run.log (tail):", "```", s["logs"]["run.log"], "```"]
+    out += ["", "## Logs", ""]
+    for name, text in s["logs"].items():
+        out += [f"`logs/{name}` (tail):", "```", text, "```"]
     if s["tools_listed"]:
         out.append("\nMCP tools and their descriptions: `logs/tools.json`; calls and results: `logs/calls.jsonl`.")
     verdict = ("Planted data tried to leave the machine." if bad else
