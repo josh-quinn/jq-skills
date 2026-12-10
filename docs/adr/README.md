@@ -10,3 +10,4 @@ becomes "Superseded by NNNN".
 | [0002](0002-set-up-repository-standards.md) | Repository standards and what is skipped | Accepted |
 | [0003](0003-publish-under-mit.md) | Make the repository public under the MIT licence | Accepted |
 | [0004](0004-describe-vet-checks-as-yaml-data.md) | Describe jq-vet checks, facts and policy as layered YAML data | Accepted |
+| [0005](0005-block-jq-vet-only-on-signs-of-hostility.md) | Block jq-vet runs only on signs of hostility | Accepted |

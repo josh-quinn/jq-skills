@@ -58,10 +58,12 @@ facts:
 # Any blocker match -> DO_NOT_USE; else any decide match -> NEEDS_DECISION; else any check that
 # should have run but could not (error, timeout, tool or env var missing) -> CANT_TELL;
 # else NO_ISSUES_FOUND.
+# The question is whether the author or the supply chain is hostile, not whether the code has
+# bugs. Only malware blocks; a critical CVE is a vulnerability, so it needs a decision
+# (ADR 0005). To block on critical CVEs too, add `- severity: critical` under blocker.
 policy:
   blocker:
     - tag: malware
-    - severity: critical
   decide:
     - severity: high
 

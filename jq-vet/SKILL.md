@@ -40,8 +40,8 @@ first:
 
 | Verdict | Meaning |
 |---|---|
-| `DO_NOT_USE` | A finding matched a blocker rule. By default these are malware advisories and critical findings. |
-| `NEEDS_DECISION` | No blocker, but some findings matched a decide rule (by default, high severity). |
+| `DO_NOT_USE` | A finding matched a blocker rule. By default only findings tagged `malware` block: signs that the author or supply chain is hostile. |
+| `NEEDS_DECISION` | No blocker, but some findings matched a decide rule (by default, high or critical severity, such as known CVEs). |
 | `CANT_TELL` | Nothing flagged, but at least one check that applied could not run (error, timeout, or a missing tool or token). |
 | `NO_ISSUES_FOUND` | Every check that applied ran, and none flagged anything. This is not proof of safety. |
 

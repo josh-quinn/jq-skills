@@ -304,7 +304,9 @@ def _finding(severity, tags=(), rule="r"):
 
 @pytest.mark.parametrize("results, expected", [
     ([_result(vet.Status.FINDINGS, [_finding("low", ["malware"])])], vet.Verdict.DO_NOT_USE),
-    ([_result(vet.Status.FINDINGS, [_finding("critical")]), _result(vet.Status.ERROR, gap=True)], vet.Verdict.DO_NOT_USE),
+    ([_result(vet.Status.FINDINGS, [_finding("medium", ["malware"])]), _result(vet.Status.ERROR, gap=True)], vet.Verdict.DO_NOT_USE),
+    # A critical CVE is a vulnerability, not hostility: the user decides.
+    ([_result(vet.Status.FINDINGS, [_finding("critical")]), _result(vet.Status.ERROR, gap=True)], vet.Verdict.NEEDS_DECISION),
     ([_result(vet.Status.FINDINGS, [_finding("high")]), _result(vet.Status.TIMEOUT, gap=True)], vet.Verdict.NEEDS_DECISION),
     ([_result(vet.Status.FINDINGS, [_finding("medium")]), _result(vet.Status.SKIPPED, gap=True)], vet.Verdict.CANT_TELL),
     ([_result(vet.Status.FINDINGS, [_finding("medium")]), _result(vet.Status.SKIPPED), _result(vet.Status.NA)], vet.Verdict.NO_ISSUES_FOUND),
