@@ -23,14 +23,15 @@ profiles:
   full: [reputation, static, release, privacy]
   deep: [reputation, static, release, privacy, binary, sandbox, ai-audit]
 
-# Facts a check can require in `when`. Each fact is true when any of its globs matches a file
+# Facts a check can require in `when`; `a|b` in `when` holds when either fact does.
+# Each fact is true when any of its globs matches a file
 # under the target. Globs are relative to the target root: `*` and `?` stay inside one folder,
 # `**/` matches any number of folders, and a glob with no folder matches the root only.
 # Files under .git/ and node_modules/ are ignored unless the glob names that folder.
 # github_repo is also available: the target is a GitHub URL or a clone whose origin is GitHub.
 # So are these, from --release: has_release (a release was downloaded), has_release_binary (an
 # asset is an ELF, Mach-O or PE executable, by its magic bytes) and has_linux_binary (one is a
-# Linux x86-64 ELF).
+# Linux x86-64 ELF, which the sandbox can run).
 facts:
   has_lockfile:
     - "**/package-lock.json"

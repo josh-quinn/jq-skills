@@ -462,7 +462,7 @@ def build_check(cid: str, data: dict, where: str, stages: set[str], facts: set[s
         raise ConfigError(f"{where}: consent: only an agent check can ask for the user's go-ahead; vet.py runs a tool unasked")
     if data["stage"] not in stages:
         raise ConfigError(f"{where}: stage: '{data['stage']}' is in no profile (stages: {', '.join(sorted(stages))})")
-    for fact in data.get("when", []):
+    for fact in (f for entry in data.get("when", []) for f in entry.split("|")):
         if fact not in facts:
             raise ConfigError(f"{where}: when: unknown fact '{fact}' (facts: {', '.join(sorted(facts))})")
     if data["parse"] not in PARSERS:
@@ -658,9 +658,9 @@ def blocked(check: Check, profile: str, stages: tuple[str, ...], facts: Mapping[
         return result(Status.SKIPPED, "disabled")
     if check.stage not in stages:
         return result(Status.SKIPPED, f"not in profile {profile}")
-    for fact in check.when:
-        if not facts[fact]:
-            return result(Status.NA, f"needs {fact}")
+    for entry in check.when:  # a|b holds when either does
+        if not any(facts[f] for f in entry.split("|")):
+            return result(Status.NA, f"needs {entry.replace('|', ' or ')}")
     for binary in check.requires:
         if which(binary) is None:
             return result(Status.SKIPPED, f"{binary} not installed", gap=True)
@@ -1253,7 +1253,9 @@ def cmd_sandbox(args) -> int:
     if not SANDBOX_SCRIPT.is_file():
         raise SandboxError(f"{SANDBOX_SCRIPT} not found: jq-privacy-sandbox must sit next to jq-vet")
     check = load_config([Path(c) for c in doc["config_files"]]).checks[SANDBOX_CHECK]
-    prepared = sandbox_py("prepare", "--work", str(out / "sandbox"), "--target", doc["source"], "--mode", "registries",
+    binary = (doc.get("release") or {}).get("linux_binary")
+    what = ["--binary", binary] if binary else ["--target", doc["source"]]
+    prepared = sandbox_py("prepare", "--work", str(out / "sandbox"), *what, "--mode", "registries",
                           *(["--run", "\n".join(args.run)] if args.run else []),
                           *(["--profile", args.profile] if args.profile else []))
     if prepared.returncode:

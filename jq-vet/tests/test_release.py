@@ -206,7 +206,7 @@ import subprocess  # noqa: E402
 
 import vet  # noqa: E402
 from conftest import GIT  # noqa: E402
-from test_vet import by_check, snapshot  # noqa: E402
+from test_vet import SANDBOX_CLEAN, by_check, snapshot  # noqa: E402
 
 FAKE_GH = f"""#!{sys.executable}
 import json, os, pathlib, re, shutil, sys
@@ -352,3 +352,32 @@ def test_the_release_checks_get_the_release_folder_and_the_token_only_where_decl
         f"rootfs --quiet --scanners vuln --format sarif --output {out}/raw/release-binary-scan.sarif {out}/release",
         "token="]
     assert vet.load_config([]).checks["release-provenance"].env == ("GITHUB_TOKEN",)
+
+
+# --- the sandbox runs the release's Linux binary ---------------------------------
+
+
+def test_the_sandbox_runs_the_linux_release_binary_when_the_source_has_nothing_to_install(tmp_path, src, tagged, isolated, capsys):
+    assets(tmp_path, {"tool-linux": elf(0x3E)})
+    stub(isolated, "docker", "exit 0")
+    out = tmp_path / "out"
+    assert vet.main(["run", str(src), "--out", str(out), "--release", "v1.0", "--profile", "deep", "--only", "sandbox"]) == 0
+    sandbox = by_check(json.loads((out / "results.json").read_text()))["sandbox"]
+    assert sandbox["status"] == "PENDING"
+    assert f"--binary {out / 'release' / 'tool-linux'}" in sandbox["prompt"]
+    capsys.readouterr()
+    assert vet.main(["run", str(src), "--dry-run", "--json", "--profile", "deep", "--only", "sandbox",
+                     "--release", "v1.0", "--asset", "checksums.txt"]) == 0
+    [step] = [p for p in json.loads(capsys.readouterr().out)["plan"] if p["check"] == "sandbox"]
+    assert step["reason"] == "needs sandbox_installable or has_linux_binary"  # go.mod at the tag, no binary chosen
+
+
+def test_vet_sandbox_prepares_the_release_binary_in_place_of_the_source(tmp_path, src, tagged, isolated, fake_sandbox):
+    assets(tmp_path, {"tool-linux": elf(0x3E)})
+    stub(isolated, "docker", "exit 0")
+    out = tmp_path / "out"
+    assert vet.main(["run", str(src), "--out", str(out), "--release", "v1.0", "--profile", "deep", "--only", "sandbox"]) == 0
+    fake_sandbox(SANDBOX_CLEAN)
+    assert vet.main(["sandbox", str(out), "--run", "./tool-linux --help"]) == 0
+    prepare = fake_sandbox()[0]
+    assert prepare[prepare.index("--binary") + 1] == str(out / "release" / "tool-linux") and "--target" not in prepare

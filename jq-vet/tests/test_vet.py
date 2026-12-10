@@ -946,7 +946,7 @@ def test_the_sandbox_applies_to_what_it_can_install(tmp_path, src, isolated, cap
         write(src, f, "{}")
     step = {p["check"]: p for p in dry_plan(tmp_path, src, capsys, "--profile", "deep")["plan"]}["sandbox"]
     assert (step["status"] == "PENDING") is applies
-    assert applies or step["reason"] == "needs sandbox_installable"
+    assert applies or step["reason"] == "needs sandbox_installable or has_linux_binary"
 
 
 def test_the_privacy_prompt_names_the_shipped_schema(tmp_path):
