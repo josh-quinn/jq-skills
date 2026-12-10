@@ -8,36 +8,14 @@ import yaml
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import vet  # noqa: E402
+from conftest import GIT  # noqa: E402
 
+pytestmark = pytest.mark.usefixtures("isolated")
 FIXTURES = Path(__file__).resolve().parent / "fixtures"
 CLEAN_SARIF = '{"version": "2.1.0", "runs": [{"tool": {"driver": {"name": "stub"}}, "results": []}]}'
 HIGH_SARIF = json.dumps({"version": "2.1.0", "runs": [{"tool": {"driver": {"name": "stub"}}, "results": [
     {"ruleId": "R1", "level": "error", "message": {"text": "bad thing"},
      "locations": [{"physicalLocation": {"artifactLocation": {"uri": "src/app.js"}, "region": {"startLine": 3}}}]}]}]})
-
-
-@pytest.fixture(autouse=True)
-def isolated(tmp_path, monkeypatch):
-    """No real config, no real scanners, no tokens: only the stubs a test writes are on PATH."""
-    monkeypatch.setenv("TOOLS_CONFIG", str(tmp_path / "jq-tools"))
-    monkeypatch.delenv("GITHUB_TOKEN", raising=False)
-    bindir = tmp_path / "bin"
-    bindir.mkdir()
-    monkeypatch.setenv("PATH", f"{bindir}:/usr/bin:/bin")
-    return bindir
-
-
-GIT = ["git", "-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false",
-       "-c", "core.hooksPath=/dev/null"]
-
-
-@pytest.fixture
-def src(tmp_path):
-    """A git repository. Tests write files into it; snapshot() commits them before a run."""
-    d = tmp_path / "target"
-    d.mkdir()
-    subprocess.run([*GIT, "init", "-q", str(d)], check=True)
-    return d
 
 
 def snapshot(repo: Path) -> str:
