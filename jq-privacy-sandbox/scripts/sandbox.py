@@ -20,6 +20,7 @@ from __future__ import annotations
 import argparse
 import ipaddress
 import json
+import re
 import secrets
 import shlex
 import shutil
@@ -378,12 +379,24 @@ def format_report(s: dict) -> str:
         out += [f"`logs/{name}` (tail):", "```", text, "```"]
     if s["tools_listed"]:
         out.append("\nMCP tools and their descriptions: `logs/tools.json`; calls and results: `logs/calls.jsonl`.")
+    started = re.search(r"^== exit \d+$", s["logs"]["install.log"], re.MULTILINE)
     verdict = ("Planted data tried to leave the machine." if bad else
+               "The sandbox did not start, so nothing was tested." if not started else
                "Unexpected hosts were contacted." if any(h["status"] in ("flag", "check") for h in s["hosts"])
                or s["bypass_lookups"] or s["bypass_connections"] else
                "Nothing unexpected was seen in this run.")
-    out[1:1] = ["", f"**{verdict}**"]
+    out[1:1] = ["", f"**{verdict}**", *([] if started else ["", why_not_started(s["logs"])])]
     return "\n".join(out) + "\n"
+
+
+def why_not_started(logs: dict[str, str]) -> str:
+    """The install wrote no result, so a container failed before it ran. Its last words are
+    the best clue; the docker compose output printed during `run` has the rest."""
+    for name in (f"{service}.log" for service in SERVICES):
+        lines = logs.get(name, "").strip().splitlines()
+        if lines:
+            return f"Last line of `logs/{name}`: `{lines[-1]}`"
+    return "No container left any output; the docker compose output printed by `run` says why."
 
 
 def save_report(box: Path) -> str:

@@ -34,6 +34,8 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Versions follow [SemVer
 
 - `jq-privacy-sandbox` saves each container's output to `logs/<service>.log` before teardown and
   shows it in the report, so a sandbox that fails to start says why.
+- `jq-privacy-sandbox` no longer reports "Nothing unexpected was seen" when the install never
+  ran: the headline says the sandbox did not start, with the last line a container logged.
 
 ## [0.3.0] - 2026-11-22
 

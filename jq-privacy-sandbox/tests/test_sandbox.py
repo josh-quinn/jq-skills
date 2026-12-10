@@ -233,6 +233,29 @@ def test_run_keeps_each_containers_output_before_tearing_down(tmp_path, monkeypa
     assert "`logs/proxy.log`" in report and "proxy said: PermissionError" in report
 
 
+def test_a_sandbox_that_never_installed_says_it_did_not_start_and_why(tmp_path):
+    box = prepare(tmp_path)
+    (box / "logs/proxy.log").write_text("Traceback (most recent call last):\n"
+                                        "PermissionError: [Errno 13] Permission denied: '/ca/mitmproxy-ca.pem'\n")
+    (box / "logs/target.log").write_text("")
+    text = sandbox.format_report(sandbox.summarise(box))
+    assert "Nothing unexpected" not in text
+    assert "**The sandbox did not start, so nothing was tested.**" in text
+    assert "Last line of `logs/proxy.log`: `PermissionError: [Errno 13] Permission denied: '/ca/mitmproxy-ca.pem'`" in text
+
+
+def test_a_sandbox_that_did_not_start_and_left_no_output_says_so(tmp_path):
+    text = sandbox.format_report(sandbox.summarise(prepare(tmp_path)))
+    assert "**The sandbox did not start, so nothing was tested.**" in text
+    assert "No container left any output" in text
+
+
+def test_a_clean_run_that_installed_says_nothing_unexpected_was_seen(tmp_path):
+    box = prepare(tmp_path)
+    (box / "logs/install.log").write_text("== install: npm install\nadded 1 package\n== exit 0\n")
+    assert "**Nothing unexpected was seen in this run.**" in sandbox.format_report(sandbox.summarise(box))
+
+
 def test_the_services_whose_logs_are_kept_are_the_ones_in_the_compose_file():
     import yaml
     template = (ROOT / "assets" / "compose.yaml.tmpl").read_text()
