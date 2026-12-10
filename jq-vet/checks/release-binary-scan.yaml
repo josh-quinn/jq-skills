@@ -1,0 +1,14 @@
+# Known-vulnerable packages embedded in the release's executables. trivy reads the module
+# list that Go and Rust (cargo-auditable) binaries carry; it unpacks no archives.
+stage: release
+kind: tool
+when: [has_release_binary]
+requires: [trivy]
+run: [trivy, rootfs, --quiet, --scanners, vuln, --format, sarif, --output, "{out}/release-binary-scan.sarif", "{release}"]
+output: release-binary-scan.sarif
+parse: sarif
+notes: >-
+  Tested with trivy 0.77.0. `trivy rootfs` reads embedded Go module info; `trivy fs` does not.
+  It finds no packages in a Bun or Node single-file executable or in a binary built without
+  module info, so a PASS there means nothing was readable, not nothing vulnerable. The
+  binary-inspect agent check reads those.

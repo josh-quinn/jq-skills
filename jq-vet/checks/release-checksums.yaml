@@ -1,0 +1,14 @@
+# Each downloaded release asset against the release's checksum file (checksums.txt, SHA256SUMS,
+# *.sha256; GNU or BSD format), in pure Python. Nothing from the release runs.
+stage: release
+kind: tool
+when: [has_release]
+run: ["{python}", -I, "{vet}/scripts/release.py", checksums, "{release}", "{out}/release-checksums.sarif"]
+output: release-checksums.sarif
+parse: sarif
+timeout: 600
+notes: >-
+  A mismatch is critical and tagged malware: the file is not the one the project published.
+  No checksum file is medium, and an asset the file does not list is low. The checksum file
+  comes from the same release, so this catches a corrupted or swapped download, not a
+  compromised release; release-provenance covers that.

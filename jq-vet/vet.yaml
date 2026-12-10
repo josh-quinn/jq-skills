@@ -14,18 +14,23 @@ timeout: 900
 # The privacy, sandbox and ai-audit stages hold agent checks: the coding agent runs them with
 # a skill. The sandbox runs the target's code and an ai-audit can cost money and hours, so
 # only `deep` includes them. `ci` is everything that needs no agent, for a CI runner.
+# The release stage checks the assets `--release` downloads; its checks need has_release, so
+# without --release they are NA. The binary stage reads a release binary with an agent.
 default_profile: quick
 profiles:
   quick: [static]
-  ci: [reputation, static]
-  full: [reputation, static, privacy]
-  deep: [reputation, static, privacy, sandbox, ai-audit]
+  ci: [reputation, static, release]
+  full: [reputation, static, release, privacy]
+  deep: [reputation, static, release, privacy, binary, sandbox, ai-audit]
 
 # Facts a check can require in `when`. Each fact is true when any of its globs matches a file
 # under the target. Globs are relative to the target root: `*` and `?` stay inside one folder,
 # `**/` matches any number of folders, and a glob with no folder matches the root only.
 # Files under .git/ and node_modules/ are ignored unless the glob names that folder.
 # github_repo is also available: the target is a GitHub URL or a clone whose origin is GitHub.
+# So are these, from --release: has_release (a release was downloaded), has_release_binary (an
+# asset is an ELF, Mach-O or PE executable, by its magic bytes) and has_linux_binary (one is a
+# Linux x86-64 ELF).
 facts:
   has_lockfile:
     - "**/package-lock.json"
@@ -109,7 +114,22 @@ policy:
 # All other rules show only that code can do something (read env vars or files, open sockets,
 # spawn processes, minify, delete files) and stay medium with no tag. guarddog-npm, -pypi and
 # -go check the dependencies; the -code checks scan the target's own source with the same rules.
+#
+# release.py reports what it found as a rule; these entries grade the rules. A release asset
+# that differs from the published checksum, or whose attestation does not verify or names
+# another commit, is not what the project built from the tag, so it is malware. No checksum
+# file or no attestation is common and only weakens the evidence.
 classify:
+  - check: "release-*"
+    severity: critical
+    tags: [malware]
+    rules: [checksum-mismatch, provenance-invalid, provenance-commit-mismatch]
+  - check: "release-*"
+    severity: medium
+    rules: [checksum-file-missing, provenance-missing]
+  - check: "release-*"
+    severity: low
+    rules: [checksum-unlisted]
   - check: "guarddog-*"
     severity: high
     rules: &noisy

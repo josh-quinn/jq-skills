@@ -205,10 +205,10 @@ def test_profile_filters_stages_without_making_a_gap(tmp_path, src, isolated):
     assert by_check(results)["rep"]["status"] == "PASS"
 
 
-def test_the_ci_profile_runs_reputation_and_static_and_leaves_nothing_for_an_agent(tmp_path, src, isolated, capsys):
+def test_the_ci_profile_runs_reputation_static_and_release_and_leaves_nothing_for_an_agent(tmp_path, src, isolated, capsys):
     stub(isolated, "docker", "exit 0")
     write(src, "package.json", "{}")
-    assert vet.load_config([]).profiles["ci"] == ("reputation", "static")
+    assert vet.load_config([]).profiles["ci"] == ("reputation", "static", "release")
     plan = dry_plan(tmp_path, src, capsys, "--profile", "ci")["plan"]
     assert not [p for p in plan if p["status"] == "PENDING"]
     assert {p["check"]: p["reason"] for p in plan}["privacy-audit"] == "not in profile ci"
@@ -922,8 +922,8 @@ def test_privacy_runs_in_full_and_deep_and_the_sandbox_only_in_deep(tmp_path, sr
     stub(isolated, "docker", "exit 0")
     write(src, "package.json", "{}")
     assert dict(vet.load_config([]).profiles) == {
-        "quick": ("static",), "ci": ("reputation", "static"), "full": ("reputation", "static", "privacy"),
-        "deep": ("reputation", "static", "privacy", "sandbox", "ai-audit")}
+        "quick": ("static",), "ci": ("reputation", "static", "release"), "full": ("reputation", "static", "release", "privacy"),
+        "deep": ("reputation", "static", "release", "privacy", "binary", "sandbox", "ai-audit")}
 
     def plan(*args):
         return {p["check"]: p for p in dry_plan(tmp_path, src, capsys, *args)["plan"]}

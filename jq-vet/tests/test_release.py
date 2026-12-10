@@ -198,3 +198,157 @@ def test_a_failed_gh_call_is_a_release_error_naming_why(tmp_path, isolated):
     stub(isolated, "gh", "echo 'release not found' >&2; exit 1")
     with pytest.raises(release.ReleaseError, match="release not found"):
         release.view("o/n", "v9")
+
+
+# --- vet.py run --release --------------------------------------------------------
+
+import subprocess  # noqa: E402
+
+import vet  # noqa: E402
+from conftest import GIT  # noqa: E402
+from test_vet import by_check, snapshot  # noqa: E402
+
+FAKE_GH = f"""#!{sys.executable}
+import json, os, pathlib, re, shutil, sys
+assets = pathlib.Path(os.environ["FAKE_RELEASE"])
+args = sys.argv[1:]
+with (assets.parent / "gh.log").open("a") as f:
+    f.write(json.dumps(args) + "\\n")
+if args[:2] == ["release", "view"]:
+    print(json.dumps({{"tagName": "v1.0", "assets": [{{"name": p.name}} for p in sorted(assets.iterdir())]}}))
+elif args[:2] == ["release", "download"]:
+    dest = pathlib.Path(args[args.index("--dir") + 1])
+    for i, a in enumerate(args):
+        if a == "--pattern":
+            name = re.sub(r"\\\\(.)", r"\\1", args[i + 1])
+            shutil.copy(assets / name, dest / name)
+else:
+    sys.exit("unexpected gh call: " + " ".join(args))
+"""
+
+
+@pytest.fixture
+def tagged(tmp_path, src, isolated, monkeypatch):
+    """src with origin github.com/owner/tool, tag v1.0 on its first commit and a later commit at
+    HEAD, and a stub gh serving the release assets in tmp_path/assets. Returns v1.0's SHA."""
+    write(src, "go.mod", "module tool")
+    sha = snapshot(src)
+    subprocess.run([*GIT, "-C", str(src), "tag", "v1.0"], check=True)
+    write(src, "package.json", "{}")  # only at HEAD: a run at the tag must not see it
+    snapshot(src)
+    subprocess.run([*GIT, "-C", str(src), "remote", "add", "origin", "https://github.com/owner/tool"], check=True)
+    (tmp_path / "assets").mkdir()
+    monkeypatch.setenv("FAKE_RELEASE", str(tmp_path / "assets"))
+    gh = isolated / "gh"
+    gh.write_text(FAKE_GH)
+    gh.chmod(0o755)
+    return sha
+
+
+def assets(tmp_path, files: dict[str, bytes], sums: bool = True) -> None:
+    for name, data in files.items():
+        (tmp_path / "assets" / name).write_bytes(data)
+    if sums:
+        (tmp_path / "assets" / "checksums.txt").write_text("".join(f"{sha256(d)}  {n}\n" for n, d in files.items()))
+
+
+def run_release(tmp_path, src, *args: str) -> tuple[int, dict, Path]:
+    out = tmp_path / "out"
+    code = vet.main(["run", str(src), "--out", str(out), "--release", "v1.0", "--profile", "ci", *args])
+    return code, json.loads((out / "results.json").read_text()), out
+
+
+def test_a_release_run_vets_the_source_at_the_tag_and_downloads_assets_without_running_them(tmp_path, src, tagged):
+    assets(tmp_path, {"tool-linux": elf(0x3E), "tool-macos": b"\xcf\xfa\xed\xfe" + b"\0" * 28})
+    (tmp_path / "assets" / "tool-src.tar.gz").write_bytes(b"source")
+    code, results, out = run_release(tmp_path, src, "--only", "release-checksums")
+    assert code == 0
+    assert results["sha"] == tagged and not (out / "source" / "package.json").exists()
+    rel = results["release"]
+    assert rel["tag"] == "v1.0" and rel["skipped"] == ["tool-src.tar.gz"]
+    assert {a["name"]: a["format"] for a in rel["assets"]} == {"checksums.txt": None, "tool-linux": "elf", "tool-macos": "mach-o"}
+    assert rel["linux_binary"] == str(out / "release" / "tool-linux")
+    assert sorted(p.name for p in (out / "release").iterdir()) == ["checksums.txt", "tool-linux", "tool-macos"]
+    assert not any(p.stat().st_mode & 0o111 for p in (out / "release").iterdir())
+    facts = results["facts"]
+    assert (facts["has_release"], facts["has_release_binary"], facts["has_linux_binary"]) == (True, True, True)
+    assert by_check(results)["release-checksums"]["status"] == "PASS"
+    assert results["verdict"] == "NO_ISSUES_FOUND"
+    report = (out / "report.md").read_text()
+    assert "tag `v1.0`" in report and "tool-linux (elf, linux/amd64)" in report and "left out: tool-src.tar.gz" in report
+
+
+def test_a_tampered_asset_blocks_the_run(tmp_path, src, tagged):
+    assets(tmp_path, {"tool-linux": elf(0x3E)})
+    (tmp_path / "assets" / "tool-linux").write_bytes(elf(0x3E) + b"backdoor")
+    code, results, _ = run_release(tmp_path, src, "--only", "release-checksums", "--fail-on", "DO_NOT_USE")
+    assert code == vet.EXIT_FAILED and results["verdict"] == "DO_NOT_USE"
+    [finding] = by_check(results)["release-checksums"]["findings"]
+    assert (finding["rule"], finding["severity"], finding["tags"]) == ("checksum-mismatch", "critical", ["malware"])
+
+
+@pytest.mark.parametrize("rule, severity, tags", [
+    ("checksum-file-missing", "medium", []), ("checksum-unlisted", "low", []),
+    ("provenance-missing", "medium", []), ("provenance-invalid", "critical", ["malware"]),
+    ("provenance-commit-mismatch", "critical", ["malware"]), ("provenance-verified", "info", []),
+])
+def test_each_release_rule_is_graded_by_classify_data(rule, severity, tags):
+    check = "release-provenance" if rule.startswith("provenance") else "release-checksums"
+    f = vet.grade([vet.Finding(check, rule, vet.Severity.MEDIUM if rule != "provenance-verified" else vet.Severity.INFO,
+                               "m", "release/x")], vet.load_config([]))[0][0]
+    assert (f.severity.value, list(f.tags)) == (severity, tags)
+
+
+def test_asset_globs_choose_what_is_downloaded_and_archives_make_no_binary_fact(tmp_path, src, tagged):
+    assets(tmp_path, {"tool-linux": elf(0x3E), "tool.tar.gz": b"\x1f\x8b archive"})
+    code, results, out = run_release(tmp_path, src, "--only", "release-checksums", "--asset", "*.tar.gz", "--asset", "checksums.txt")
+    assert sorted(p.name for p in (out / "release").iterdir()) == ["checksums.txt", "tool.tar.gz"]
+    assert (results["facts"]["has_release_binary"], results["release"]["linux_binary"]) == (False, None)
+
+
+def test_release_checks_run_in_ci_full_and_deep_and_not_without_a_release(tmp_path, src, tagged, isolated, capsys):
+    assets(tmp_path, {"tool-linux": elf(0x3E)})
+    stub(isolated, "trivy", "exit 0")
+    plans = {}
+    for profile in ("quick", "ci", "deep"):
+        assert vet.main(["run", str(src), "--dry-run", "--json", "--profile", profile, "--release", "v1.0"]) == 0
+        plans[profile] = {p["check"]: p for p in json.loads(capsys.readouterr().out)["plan"]}
+    assert vet.main(["run", str(src), "--dry-run", "--json", "--profile", "ci"]) == 0
+    plans["no release"] = {p["check"]: p for p in json.loads(capsys.readouterr().out)["plan"]}
+    for check in ("release-checksums", "release-binary-scan"):
+        assert plans["quick"][check]["reason"] == "not in profile quick"
+        assert plans["ci"][check]["status"] == plans["deep"][check]["status"] == "RUN"
+        assert plans["no release"][check]["status"] == "NA"
+    assert plans["ci"]["release-provenance"]["reason"] == "GITHUB_TOKEN not set"
+
+
+@pytest.mark.parametrize("target, needle", [
+    ("file", "--release needs a GitHub repository"),
+    ("--asset", "--asset needs --release"),
+    ("-tag", "--release: '-tag' is not a tag"),
+])
+def test_release_options_are_checked_before_anything_is_fetched(tmp_path, src, capsys, target, needle):
+    snapshot(src)
+    args = {"file": ["--release", "v1"], "--asset": ["--asset", "*"], "-tag": ["--release=-tag"]}[target]
+    assert vet.main(["run", str(src), "--dry-run", *args]) == 2
+    assert needle in capsys.readouterr().err
+
+
+def test_a_release_gh_cannot_fetch_is_a_fetch_error(tmp_path, src, tagged, isolated, capsys):
+    stub(isolated, "gh", "echo 'release not found' >&2; exit 1")
+    assert vet.main(["run", str(src), "--out", str(tmp_path / "out"), "--release", "v9"]) == 2
+    assert "release not found" in capsys.readouterr().err
+
+
+def test_the_release_checks_get_the_release_folder_and_the_token_only_where_declared(tmp_path, src, tagged, isolated, monkeypatch):
+    assets(tmp_path, {"tool-linux": elf(0x3E)})
+    monkeypatch.setenv("GITHUB_TOKEN", "t0ken")
+    stub(isolated, "trivy", 'echo "$*" > "$TRIVY_LOG"; echo "token=$GITHUB_TOKEN" >> "$TRIVY_LOG"; '
+         'printf \'{"version":"2.1.0","runs":[{"tool":{"driver":{"name":"t"}},"results":[]}]}\' > "$8"')
+    monkeypatch.setenv("TRIVY_LOG", str(tmp_path / "trivy.log"))
+    code, results, out = run_release(tmp_path, src, "--only", "release-binary-scan")
+    assert by_check(results)["release-binary-scan"]["status"] == "PASS"
+    assert (tmp_path / "trivy.log").read_text().splitlines() == [
+        f"rootfs --quiet --scanners vuln --format sarif --output {out}/raw/release-binary-scan.sarif {out}/release",
+        "token="]
+    assert vet.load_config([]).checks["release-provenance"].env == ("GITHUB_TOKEN",)

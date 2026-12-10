@@ -32,14 +32,19 @@ from urllib.parse import unquote
 
 import yaml
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))  # python -I leaves the script's folder out
+import release  # noqa: E402
+
 SKILL_DIR = Path(__file__).resolve().parents[1]
 BUILTIN_CONFIG = SKILL_DIR / "vet.yaml"
 BUILTIN_CHECKS = SKILL_DIR / "checks"
 SANDBOX_SCRIPT = SKILL_DIR.parent / "jq-privacy-sandbox" / "scripts" / "sandbox.py"
 SANDBOX_CHECK = "sandbox"
 TOOL = "vet"
-PLACEHOLDERS = frozenset({"src", "out", "repo", "vet"})  # vet: this skill's folder
-TARGET_FACTS = frozenset({"github_repo"})
+# vet: this skill's folder; release: the downloaded assets; binary: the release's Linux x86-64
+# executable, or "none"; python: the interpreter running vet.py, for scripts in {vet}/scripts.
+PLACEHOLDERS = frozenset({"src", "out", "repo", "vet", "release", "binary", "python"})
+TARGET_FACTS = frozenset({"github_repo", "has_release", "has_release_binary", "has_linux_binary"})
 SKIP_DIRS = (".git", "node_modules")
 ADDITIVE_KEYS = ("suppress", "classify", "check_dirs")
 # Git never runs the target's hooks or fsmonitor command.
@@ -269,6 +274,7 @@ class Target:
     src: Path
     sha: str | None
     repo: str | None  # github.com/<owner>/<name>
+    tag: str | None = None  # --release: the source is cloned at this tag
 
 
 # --- config: parse YAML into the types above, rejecting bad input here ---------------
@@ -465,7 +471,8 @@ def build_check(cid: str, data: dict, where: str, stages: set[str], facts: set[s
     for key, text in templates:
         unknown = placeholders(text, f"{where}: {key}") - PLACEHOLDERS
         if unknown:
-            raise ConfigError(f"{where}: {key}: unknown placeholder {{{unknown.pop()}}} (use {{src}}, {{out}}, {{repo}}, {{vet}})")
+            raise ConfigError(f"{where}: {key}: unknown placeholder {{{unknown.pop()}}} "
+                              f"(use {', '.join('{' + p + '}' for p in sorted(PLACEHOLDERS))})")
     if Path(data["output"]).name != data["output"] or data["output"] in ("", ".", ".."):
         raise ConfigError(f"{where}: output: '{data['output']}' must be a plain file name")
     if "report" in data and (Path(data["report"]).is_absolute() or ".." in Path(data["report"]).parts):
@@ -539,33 +546,69 @@ def git_out(args: list[str]) -> str | None:
     return proc.stdout.strip() if proc.returncode == 0 and proc.stdout.strip() else None
 
 
-def fetch(spec: str, dest: Path) -> Target:
-    """Shallow-clone a URL or a local repository into dest, without hooks, submodules or LFS.
-    A local repository is cloned too, so only its committed HEAD is vetted and the original is
-    never touched. A folder that is not a git repository is refused: it has no committed state
-    to vet, and checks that write into the source (the agent stage does) would change it."""
+def locate(spec: str) -> tuple[str, str | None]:
+    """(what to clone, its origin URL). A folder that is not a git repository is refused: it has
+    no committed state to vet, and checks that write into the source (the agent stage does)
+    would change it."""
     if URL_RE.match(spec):
-        source, origin = spec, spec
-    else:
-        path = Path(spec).expanduser().resolve()
-        if not path.is_dir():
-            raise FetchError(f"{spec}: not a folder or a URL")
-        if not (path / ".git").exists():
-            raise FetchError(f"{spec}: not a git repository (no .git here), so there is no committed state to vet. "
-                             "Give the repository root or its git URL. For a folder with no history, commit a copy "
-                             "first: cp -R <folder> <copy> && git -C <copy> init -q && git -C <copy> add -A && "
-                             "git -C <copy> commit -qm snapshot")
-        source, origin = str(path), git_out(["-C", str(path), "config", "--get", "remote.origin.url"])
+        return spec, spec
+    path = Path(spec).expanduser().resolve()
+    if not path.is_dir():
+        raise FetchError(f"{spec}: not a folder or a URL")
+    if not (path / ".git").exists():
+        raise FetchError(f"{spec}: not a git repository (no .git here), so there is no committed state to vet. "
+                         "Give the repository root or its git URL. For a folder with no history, commit a copy "
+                         "first: cp -R <folder> <copy> && git -C <copy> init -q && git -C <copy> add -A && "
+                         "git -C <copy> commit -qm snapshot")
+    return str(path), git_out(["-C", str(path), "config", "--get", "remote.origin.url"])
+
+
+def github_repo(origin: str | None) -> str | None:
+    m = GITHUB_RE.search(origin or "")
+    return f"github.com/{m[1]}/{m[2]}" if m else None
+
+
+def fetch(spec: str, dest: Path, tag: str | None = None) -> Target:
+    """Shallow-clone a URL or a local repository into dest at HEAD, or at `tag`, without hooks,
+    submodules or LFS. A local repository is cloned too, so only its committed state is vetted
+    and the original is never touched."""
+    source, origin = locate(spec)
     if dest.exists():
         shutil.rmtree(dest)  # our own clone from an earlier run into the same --out
     env = {**os.environ, "GIT_LFS_SKIP_SMUDGE": "1", "GIT_TERMINAL_PROMPT": "0"}
-    proc = subprocess.run([*GIT, "clone", "--quiet", "--no-local", "--depth", "1", "--no-recurse-submodules",
+    at = [f"--branch={tag}"] if tag else []
+    proc = subprocess.run([*GIT, "clone", "--quiet", "--no-local", "--depth", "1", "--no-recurse-submodules", *at,
                            "--", source, str(dest)], capture_output=True, text=True, env=env, timeout=1800)
     if proc.returncode:
-        raise FetchError(f"git clone {spec} failed: {proc.stderr.strip()}")
-    m = GITHUB_RE.search(origin or "")
-    return Target(spec=spec, src=dest, sha=git_out(["-C", str(dest), "rev-parse", "HEAD"]),
-                  repo=f"github.com/{m[1]}/{m[2]}" if m else None)
+        raise FetchError(f"git clone {spec}{f' at {tag}' if tag else ''} failed: {proc.stderr.strip()}")
+    return Target(spec=spec, src=dest, sha=git_out(["-C", str(dest), "rev-parse", "HEAD"]), repo=github_repo(origin),
+                  tag=tag)
+
+
+def fetch_release(repo: str, tag: str, globs: list[str], dest: Path) -> dict:
+    """Download a GitHub release's assets into dest (never run) and say what each one is. With
+    no globs, every asset but source archives: the clone at the tag is the source."""
+    name = repo.removeprefix("github.com/")
+    try:
+        tag, names = release.view(name, tag)
+        chosen, skipped = release.choose(names, globs)
+        if not chosen:
+            raise FetchError(f"--release {tag}: no asset matches {', '.join(globs) or 'the default'} "
+                             f"(assets: {', '.join(names) or 'none'})")
+        if dest.exists():
+            shutil.rmtree(dest)  # our own download from an earlier run into the same --out
+        release.download(name, tag, chosen, dest)
+    except release.ReleaseError as e:
+        raise FetchError(f"--release {tag}: {e}") from e
+    assets = [{"name": n, **release.executable(dest / n)} for n in chosen]
+    linux = next((str(dest / a["name"]) for a in assets if a["platform"] == "linux/amd64"), None)
+    return {"tag": tag, "dir": str(dest), "assets": assets, "skipped": skipped, "linux_binary": linux}
+
+
+def release_facts(rel: dict | None) -> dict[str, bool]:
+    assets = rel["assets"] if rel else []
+    return {"has_release": rel is not None, "has_release_binary": any(a["format"] for a in assets),
+            "has_linux_binary": bool(rel and rel["linux_binary"])}
 
 
 def glob_regex(pattern: str) -> re.Pattern[str]:
@@ -1016,8 +1059,14 @@ def report_sections(results: list[CheckResult], checks: Mapping[str, Check], out
             for line in (f"## {stage.replace('-', ' ').capitalize()}", "", *items, "")]
 
 
+def release_line(rel: dict) -> str:
+    assets = ", ".join(a["name"] + (f" ({a['format']}{', ' + a['platform'] if a['platform'] else ''})" if a["format"] else "")
+                       for a in rel["assets"])
+    return f"- Release: tag `{rel['tag']}`; assets: {assets}" + (f"; left out: {', '.join(rel['skipped'])}" if rel["skipped"] else "")
+
+
 def render_report(target: Target, profile: str, facts: Mapping[str, bool], results: list[CheckResult],
-                  verdict: Verdict, policy: Policy, when: str, sections: list[str] = ()) -> str:
+                  verdict: Verdict, policy: Policy, when: str, sections: list[str] = (), rel: dict | None = None) -> str:
     merged = merge_findings(results)
     blockers = [m for m in merged if any(p.matches(m.finding) for p in policy.blocker)]
     decide_ = [m for m in merged if m not in blockers and any(p.matches(m.finding) for p in policy.decide)]
@@ -1025,7 +1074,9 @@ def render_report(target: Target, profile: str, facts: Mapping[str, bool], resul
     raw_count = sum(f.severity is not Severity.INFO for r in results for f in r.findings)
     gaps = [r for r in results if r.gap]
     lines = [f"# jq-vet verdict: {verdict.value}", "", VERDICT_TEXT[verdict], "",
-             f"- Target: `{target.spec}`" + (f" at `{target.sha}`" if target.sha else ""),
+             f"- Target: `{target.spec}`" + (f" at tag `{target.tag}`" if target.tag else "")
+             + (f" (`{target.sha}`)" if target.tag and target.sha else f" at `{target.sha}`" if target.sha else ""),
+             *([release_line(rel)] if rel else []),
              f"- Profile: {profile}; run {when}",
              "- Facts: " + ", ".join(f"{k}={'yes' if v else 'no'}" for k, v in facts.items()),
              f"- {raw_count} findings from all checks, {len(merged) - len(info)} after merging duplicates "
@@ -1056,7 +1107,8 @@ def render_report(target: Target, profile: str, facts: Mapping[str, bool], resul
 
 def summary(target: Target, profile: str, results: list[CheckResult], verdict: Verdict, report: Path) -> str:
     lines = [f"Verdict: {verdict.value}. {VERDICT_TEXT[verdict]}",
-             f"Target {target.spec}" + (f" at {target.sha[:12]}" if target.sha else "") + f", profile {profile}"]
+             f"Target {target.spec}" + (f" at tag {target.tag}" if target.tag else "")
+             + (f" ({target.sha[:12]})" if target.sha else "") + f", profile {profile}"]
     width = max((len(r.check) for r in results), default=0)
     lines += [f"  {r.check:<{width}}  {r.status.value:<8}  {r.reason}".rstrip() for r in results]
     lines.append(f"Report: {report}")
@@ -1102,7 +1154,7 @@ def write_run(out: Path, run: dict, target: Target, results: list[CheckResult], 
     (out / "results.json").write_text(to_json(doc) + "\n", encoding="utf-8")
     report = out / "report.md"
     report.write_text(render_report(target, run["profile"], run["facts"], results, verdict, cfg.policy, run["started"],
-                                    report_sections(results, cfg.checks, out)), encoding="utf-8")
+                                    report_sections(results, cfg.checks, out), run.get("release")), encoding="utf-8")
     print(to_json(doc) if as_json else summary(target, run["profile"], results, verdict, report))
     return verdict
 
@@ -1114,16 +1166,24 @@ def cmd_run(args) -> int:
     if profile not in cfg.profiles:
         raise ConfigError(f"--profile: unknown profile '{profile}' (profiles: {', '.join(cfg.profiles)})")
     stages = cfg.profiles[profile]
+    if args.asset and not args.release:
+        raise ConfigError("--asset needs --release")
+    if args.release and args.release.startswith("-"):
+        raise ConfigError(f"--release: '{args.release}' is not a tag")
+    repo = github_repo(locate(args.target)[1])
+    if args.release and not repo:
+        raise ConfigError("--release needs a GitHub repository: a github.com URL, or a clone whose origin is on GitHub")
 
-    def prepare(dest: Path):
-        target = fetch(args.target, dest)
-        facts = {**detect_facts(target.src, cfg.facts), "github_repo": target.repo is not None}
+    def prepare(root: Path):
+        rel = fetch_release(repo, args.release, args.asset, root / "release") if args.release else None
+        target = fetch(args.target, root / "source", rel["tag"] if rel else None)
+        facts = {**detect_facts(target.src, cfg.facts), "github_repo": target.repo is not None, **release_facts(rel)}
         steps = [(c, blocked(c, profile, stages, facts, os.environ, shutil.which)) for c in checks.values()]
-        return target, facts, steps
+        return target, rel, facts, steps
 
     if args.dry_run:
         with tempfile.TemporaryDirectory(prefix="vet-") as tmp:
-            target, facts, steps = prepare(Path(tmp) / "source")
+            target, rel, facts, steps = prepare(Path(tmp))
         def row(c: Check, r: CheckResult | None) -> dict:
             if r:
                 status, reason = r.status.value, r.reason
@@ -1136,9 +1196,12 @@ def cmd_run(args) -> int:
         plan = [row(c, r) for c, r in steps]
         if args.json:
             print(to_json({"target": target.spec, "sha": target.sha, "repo": target.repo, "profile": profile,
+                           "release": rel and {k: v for k, v in rel.items() if k not in ("dir", "linux_binary")},
                            "facts": facts, "plan": plan}))
         else:
             print(f"Target {target.spec}, profile {profile}")
+            if rel:
+                print(release_line(rel).removeprefix("- "))
             print("Facts: " + ", ".join(f"{k}={'yes' if v else 'no'}" for k, v in facts.items()))
             width = max((len(p["check"]) for p in plan), default=0)
             for p in plan:
@@ -1149,15 +1212,16 @@ def cmd_run(args) -> int:
     raw = out / "raw"
     raw.mkdir(parents=True, exist_ok=True)
     started = datetime.now(UTC).isoformat(timespec="seconds")
-    target, facts, steps = prepare(out / "source")
-    ctx = {"src": str(target.src), "out": str(raw), "repo": target.repo or "", "vet": str(SKILL_DIR)}
+    target, rel, facts, steps = prepare(out)
+    ctx = {"src": str(target.src), "out": str(raw), "repo": target.repo or "", "vet": str(SKILL_DIR),
+           "release": rel["dir"] if rel else "", "binary": (rel and rel["linux_binary"]) or "none", "python": sys.executable}
     results = []
     for check, skip in steps:
         execute = agent_check if check.kind is Kind.AGENT else run_check
         result = skip or execute(check, ctx, raw, target.src, cfg)
         print(f"vet: {check.id}: {result.status.value} {result.reason}".rstrip(), file=sys.stderr, flush=True)
         results.append(result)
-    run = {"target": target.spec, "source": str(target.src), "sha": target.sha, "repo": target.repo,
+    run = {"target": target.spec, "source": str(target.src), "sha": target.sha, "repo": target.repo, "release": rel,
            "profile": profile, "started": started, "facts": facts,
            "config_files": [str(Path(c).expanduser().resolve()) for c in args.config]}
     return exit_code(write_run(out, run, target, results, cfg, args.json), args.fail_on)
@@ -1217,7 +1281,8 @@ def cmd_finish(args) -> int:
     out = Path(args.out).expanduser().resolve()
     doc = read_run(out)
     cfg = load_config([Path(c) for c in doc["config_files"]])
-    target = Target(spec=doc["target"], src=Path(doc["source"]), sha=doc["sha"], repo=doc["repo"])
+    target = Target(spec=doc["target"], src=Path(doc["source"]), sha=doc["sha"], repo=doc["repo"],
+                    tag=(doc.get("release") or {}).get("tag"))
     results = [load_result(r) for r in doc["results"]]
     for i, r in enumerate(results):
         check = cfg.checks.get(r.check)
@@ -1252,6 +1317,10 @@ def main(argv: list[str] | None = None) -> int:
     for flag, text in (("--only", "run only these checks"), ("--skip", "turn these checks off"),
                        ("--enable", "turn these checks on")):
         run.add_argument(flag, action="append", default=[], metavar="IDS", help=f"{text} (comma-separated, repeatable)")
+    run.add_argument("--release", metavar="TAG", help="GitHub targets: vet the source at this release tag (or `latest`) "
+                     "and download its assets, never run, for the release stage")
+    run.add_argument("--asset", action="append", default=[], metavar="GLOB",
+                     help="with --release: download only assets matching this glob (repeatable; default: all but source archives)")
     run.add_argument("--out", help="output folder (default <data_dir>/vet/<target>/<date>)")
     run.add_argument("--dry-run", action="store_true", help="print the plan and stop")
     run.add_argument("--json", action="store_true", help="print JSON instead of the short summary")
