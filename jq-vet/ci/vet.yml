@@ -1,0 +1,157 @@
+# jq-vet on a throwaway GitHub runner, so the target never touches your machine. Push it to a
+# PRIVATE repository with ci/setup-vet-repo.sh, which fills in JQ_SKILLS_REPO and JQ_SKILLS_SHA.
+# Start it with: gh workflow run vet.yml -f target=https://github.com/<owner>/<name>
+# The rules this file must keep are tested by jq-vet/tests/test_ci_workflow.py (ADR 0008).
+name: jq-vet
+run-name: jq-vet ${{ inputs.target }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      target:
+        description: "Repository URL to vet (https://github.com, gitlab.com or codeberg.org)"
+        type: string
+        required: true
+      profile:
+        description: "ci: reputation and static; quick: static only"
+        type: choice
+        options: [ci, quick]
+        default: ci
+      sandbox:
+        description: "Also install and run the target in the Docker sandbox. Turning this on is your go-ahead to run its code on the runner."
+        type: boolean
+        default: false
+      sandbox_run:
+        description: "Commands to run in the sandbox after the install, one per line (empty: install only)"
+        type: string
+        required: false
+        default: ""
+      fail_on:
+        description: "Fail the job when the verdict is this or worse"
+        type: choice
+        options: [DO_NOT_USE, NEEDS_DECISION, CANT_TELL, NO_ISSUES_FOUND]
+        default: DO_NOT_USE
+
+permissions: {}
+
+concurrency:
+  group: jq-vet-${{ inputs.target }}
+  cancel-in-progress: false
+
+env:
+  # Filled in by setup-vet-repo.sh: the jq-skills repository and the commit to run.
+  JQ_SKILLS_REPO: OWNER/jq-skills
+  JQ_SKILLS_SHA: "0000000000000000000000000000000000000000"
+  VET_PY: jq-skills/jq-vet/scripts/vet.py
+  PYYAML: pyyaml==6.0.3
+  UV_VERSION: "0.13.4"
+  SCORECARD_VERSION: "5.7.0"
+  SCORECARD_SHA256: 3b08ec0a8681806c3e744ec9210742a502c7d66f06f25523b70f7128738235d3
+  OSV_SCANNER_VERSION: "2.7.1"
+  OSV_SCANNER_SHA256: fb7dab19a8bd9bbe5c3189f09d4b7ee1820c9553a23bac202648a56efd2f6ee8
+  TRIVY_VERSION: "0.77.0"
+  TRIVY_SHA256: c9504e6ff8184b91e8e7266c84ad8538f76347f1e5488e07cb083855883cd9a6
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  vet:
+    name: vet the target
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    steps:
+      - name: Check the target is a repository URL on a known forge
+        id: target
+        env:
+          TARGET: ${{ inputs.target }}
+        run: |
+          if [[ ! "$TARGET" =~ ^https://(github\.com|gitlab\.com|codeberg\.org)/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+(\.git)?/?$ ]]; then
+            echo "::error::target must be https://github.com/<owner>/<name> (or gitlab.com, codeberg.org)"
+            exit 1
+          fi
+
+      - name: Check out jq-skills at the pinned commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ env.JQ_SKILLS_REPO }}
+          ref: ${{ env.JQ_SKILLS_SHA }}
+          path: jq-skills
+          persist-credentials: false
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: ${{ env.UV_VERSION }}
+          require-checksums: "true"
+          enable-cache: "false"
+
+      - name: Install scorecard, osv-scanner and trivy at pinned versions
+        run: |
+          set -euo pipefail
+          bin="$RUNNER_TEMP/bin"
+          mkdir -p "$bin"
+          cd "$RUNNER_TEMP"
+          fetch() {
+            curl -fsSL --proto '=https' --tlsv1.2 -o "$2" "$1"
+            echo "$3  $2" | sha256sum -c -
+          }
+          fetch "https://github.com/ossf/scorecard/releases/download/v${SCORECARD_VERSION}/scorecard_${SCORECARD_VERSION}_linux_amd64.tar.gz" scorecard.tar.gz "$SCORECARD_SHA256"
+          tar -xzf scorecard.tar.gz -C "$bin" scorecard
+          fetch "https://github.com/google/osv-scanner/releases/download/v${OSV_SCANNER_VERSION}/osv-scanner_linux_amd64" "$bin/osv-scanner" "$OSV_SCANNER_SHA256"
+          chmod +x "$bin/osv-scanner"
+          fetch "https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}/trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz" trivy.tar.gz "$TRIVY_SHA256"
+          tar -xzf trivy.tar.gz -C "$bin" trivy
+          echo "$bin" >> "$GITHUB_PATH"
+
+      - name: Vet the target (reads it; nothing from it runs)
+        env:
+          TARGET: ${{ inputs.target }}
+          PROFILE: ${{ inputs.profile }}
+          SANDBOX: ${{ inputs.sandbox }}
+          # vet.py hands a token a check declares to that check only: here, scorecard.
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          args=(--profile "$PROFILE" --out "$RUNNER_TEMP/vet")
+          if [ "$SANDBOX" = "true" ]; then
+            args+=(--config jq-skills/jq-vet/ci/sandbox.yaml)
+          fi
+          uv run --no-project --python 3.12 --with "$PYYAML" python -I "$VET_PY" run "$TARGET" "${args[@]}"
+
+      - name: Run the target in the Docker sandbox
+        if: inputs.sandbox
+        env:
+          SANDBOX_RUN: ${{ inputs.sandbox_run }}
+        run: |
+          runs=()
+          while IFS= read -r cmd; do
+            if [ -n "$cmd" ]; then runs+=(--run "$cmd"); fi
+          done <<< "$SANDBOX_RUN"
+          uv run --no-project --python 3.12 --with "$PYYAML" python -I "$VET_PY" sandbox "$RUNNER_TEMP/vet" --profile work "${runs[@]}"
+
+      - name: Show the report as the job summary
+        if: always()
+        run: |
+          if [ -f "$RUNNER_TEMP/vet/report.md" ]; then
+            head -c 1000000 "$RUNNER_TEMP/vet/report.md" >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Upload the report (not the cloned source)
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: jq-vet-report
+          path: |
+            ${{ runner.temp }}/vet/report.md
+            ${{ runner.temp }}/vet/results.json
+            ${{ runner.temp }}/vet/raw/
+          retention-days: 14
+          if-no-files-found: warn
+
+      - name: Fail when the verdict is at least fail_on
+        env:
+          FAIL_ON: ${{ inputs.fail_on }}
+        run: uv run --no-project --python 3.12 --with "$PYYAML" python -I "$VET_PY" finish "$RUNNER_TEMP/vet" --fail-on "$FAIL_ON"
