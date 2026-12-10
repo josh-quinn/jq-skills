@@ -12,3 +12,4 @@ becomes "Superseded by NNNN".
 | [0004](0004-describe-vet-checks-as-yaml-data.md) | Describe jq-vet checks, facts and policy as layered YAML data | Accepted |
 | [0005](0005-block-jq-vet-only-on-signs-of-hostility.md) | Block jq-vet runs only on signs of hostility | Accepted |
 | [0006](0006-run-jq-vet-agent-checks-through-the-driving-agent.md) | Run jq-vet agent checks through the driving agent and a finish step | Accepted |
+| [0007](0007-run-the-privacy-audit-and-sandbox-as-jq-vet-agent-checks.md) | Run the privacy audit and the sandbox as jq-vet agent checks with structured output | Accepted |

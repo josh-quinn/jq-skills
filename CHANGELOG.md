@@ -17,7 +17,11 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Versions follow [SemVer
   vetted, and an advisory found by several scanners is reported once. Agent checks
   ([ADR 0006](docs/adr/0006-run-jq-vet-agent-checks-through-the-driving-agent.md)) let the
   coding agent run a skill and `vet.py finish` read its output; the first is Cloudflare's
-  `security-audit`, off by default and only in the new `deep` profile.
+  `security-audit`, off by default and only in the new `deep` profile. The `full` profile
+  adds a `privacy-audit` check (jq-privacy-audit, with JSON output checked against a shipped
+  schema), and `deep` adds a `sandbox` check (jq-privacy-sandbox in Docker, asked for every
+  time) ([ADR 0007](docs/adr/0007-run-the-privacy-audit-and-sandbox-as-jq-vet-agent-checks.md)).
+- `jq-privacy-sandbox` writes `sandbox-summary.json` beside `sandbox-report.md`.
 
 ## [0.3.0] - 2026-11-22
 
