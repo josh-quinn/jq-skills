@@ -35,6 +35,8 @@ import yaml
 SKILL_DIR = Path(__file__).resolve().parents[1]
 BUILTIN_CONFIG = SKILL_DIR / "vet.yaml"
 BUILTIN_CHECKS = SKILL_DIR / "checks"
+SANDBOX_SCRIPT = SKILL_DIR.parent / "jq-privacy-sandbox" / "scripts" / "sandbox.py"
+SANDBOX_CHECK = "sandbox"
 TOOL = "vet"
 PLACEHOLDERS = frozenset({"src", "out", "repo", "vet"})  # vet: this skill's folder
 TARGET_FACTS = frozenset({"github_repo"})
@@ -59,7 +61,11 @@ class FetchError(Exception):
 
 
 class RunDirError(Exception):
-    """`finish` was given a folder that holds no run."""
+    """`finish` or `sandbox` was given a folder that holds no run, or no run it can act on."""
+
+
+class SandboxError(Exception):
+    """`sandbox` could not prepare the sandbox or got no summary back from it."""
 
 
 class Kind(Enum):
@@ -1156,14 +1162,57 @@ def cmd_run(args) -> int:
     return exit_code(write_run(out, run, target, results, cfg, args.json), args.fail_on)
 
 
+def read_run(out: Path) -> dict:
+    path = out / "results.json"
+    if not path.is_file():
+        raise RunDirError(f"{out}: no results.json here; give the folder that `vet.py run` wrote")
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def sandbox_py(*args: str) -> subprocess.CompletedProcess:
+    return subprocess.run([sys.executable, "-I", str(SANDBOX_SCRIPT), *args], capture_output=True, text=True,
+                          stdin=subprocess.DEVNULL)
+
+
+def cmd_sandbox(args) -> int:
+    """Run a run's pending sandbox check with jq-privacy-sandbox and no agent, then finish the run.
+    Calling this is the go-ahead to run the target's code in Docker. In CI that is the person
+    who started the job with the sandbox on; an agent still asks the user first (ADR 0008)."""
+    out = Path(args.out).expanduser().resolve()
+    doc = read_run(out)
+    result = next((r for r in doc["results"] if r["check"] == SANDBOX_CHECK), None)
+    if not result or result["status"] != Status.PENDING.value:
+        state = f"{result['status']}, {result['reason']}" if result else "not in this run"
+        raise RunDirError(f"{out}: the {SANDBOX_CHECK} check is {state}; only a pending one can run "
+                          "(run with a profile that has the sandbox stage)")
+    if not SANDBOX_SCRIPT.is_file():
+        raise SandboxError(f"{SANDBOX_SCRIPT} not found: jq-privacy-sandbox must sit next to jq-vet")
+    check = load_config([Path(c) for c in doc["config_files"]]).checks[SANDBOX_CHECK]
+    prepared = sandbox_py("prepare", "--work", str(out / "sandbox"), "--target", doc["source"], "--mode", "registries",
+                          *(["--run", "\n".join(args.run)] if args.run else []),
+                          *(["--profile", args.profile] if args.profile else []))
+    if prepared.returncode:
+        raise SandboxError(f"sandbox.py prepare failed: {tail(prepared.stderr)}")
+    box = Path(json.loads(prepared.stdout)["sandbox"])
+    try:
+        ran = sandbox_py("run", str(box))
+        print(tail(ran.stdout + ran.stderr), file=sys.stderr)
+        summary = box / "sandbox-summary.json"
+        if not summary.is_file():
+            raise SandboxError(f"sandbox.py run wrote no sandbox-summary.json in {box} (exit {ran.returncode})")
+        shutil.copy(summary, out / "raw" / check.output)
+        if check.report and (box / "sandbox-report.md").is_file():
+            shutil.copy(box / "sandbox-report.md", out / "raw" / check.report)
+    finally:
+        sandbox_py("clean", str(box))
+    return cmd_finish(args)
+
+
 def cmd_finish(args) -> int:
     """Read the outputs of PENDING agent checks that now exist, and recompute the verdict with the
     run's own config layers. Safe to repeat."""
     out = Path(args.out).expanduser().resolve()
-    path = out / "results.json"
-    if not path.is_file():
-        raise RunDirError(f"{out}: no results.json here; give the folder that `vet.py run` wrote")
-    doc = json.loads(path.read_text(encoding="utf-8"))
+    doc = read_run(out)
     cfg = load_config([Path(c) for c in doc["config_files"]])
     target = Target(spec=doc["target"], src=Path(doc["source"]), sha=doc["sha"], repo=doc["repo"])
     results = [load_result(r) for r in doc["results"]]
@@ -1210,14 +1259,21 @@ def main(argv: list[str] | None = None) -> int:
     fin = sub.add_parser("finish", help="read the outputs of pending agent checks and recompute the verdict")
     fin.add_argument("out", help="the folder a run wrote (holds results.json)")
     fin.add_argument("--json", action="store_true", help="print JSON instead of the short summary")
-    for sp in (run, fin):
+    box = sub.add_parser("sandbox", help="run a run's pending sandbox check without an agent (this is the go-ahead "
+                                         "to run the target's code in Docker), then finish the run")
+    box.add_argument("out", help="the folder a run wrote (holds results.json)")
+    box.add_argument("--run", action="append", default=[], metavar="CMD",
+                     help="a command to run in the sandbox after the install (repeatable; default: install only)")
+    box.add_argument("--profile", choices=("work", "personal"), help="privacy profile for grading the hosts")
+    box.add_argument("--json", action="store_true", help="print JSON instead of the short summary")
+    for sp in (run, fin, box):
         sp.add_argument("--fail-on", choices=[v.value for v in reversed(Verdict)], metavar="VERDICT",
                         help=f"exit {EXIT_FAILED} when the verdict is this or worse "
                              f"({' < '.join(v.value for v in reversed(Verdict))}); default: exit 0")
     args = p.parse_args(argv)
     try:
-        return {"run": cmd_run, "list": cmd_list, "finish": cmd_finish}[args.cmd](args)
-    except (ConfigError, FetchError, RunDirError) as e:
+        return {"run": cmd_run, "list": cmd_list, "finish": cmd_finish, "sandbox": cmd_sandbox}[args.cmd](args)
+    except (ConfigError, FetchError, RunDirError, SandboxError) as e:
         print(f"vet: {e}", file=sys.stderr)
         return 2
 

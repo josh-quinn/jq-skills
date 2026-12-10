@@ -873,6 +873,93 @@ def test_a_sandbox_that_never_ran_the_tool_is_an_error_not_a_pass(tmp_path, src,
     assert needle in r["reason"]
 
 
+FAKE_SANDBOX = """
+import json, pathlib, sys
+here = pathlib.Path(sys.argv[0])
+cmd, rest = sys.argv[1], sys.argv[2:]
+with here.with_suffix(".log").open("a") as f:
+    f.write(json.dumps([cmd, *rest]) + "\\n")
+if cmd == "prepare":
+    box = pathlib.Path(rest[rest.index("--work") + 1]) / "sandbox-1"
+    box.mkdir(parents=True)
+    print(json.dumps({"sandbox": str(box)}))
+elif cmd == "run":
+    box = pathlib.Path(rest[0])
+    (box / "sandbox-summary.json").write_text(here.with_suffix(".json").read_text())
+    (box / "sandbox-report.md").write_text("# Sandbox run")
+"""
+
+
+@pytest.fixture
+def fake_sandbox(tmp_path, monkeypatch):
+    """vet.py's sandbox.py replaced by a script that logs its calls and 'runs' to the summary it is given."""
+    script = write(tmp_path, "fake/sandbox.py", FAKE_SANDBOX)
+    monkeypatch.setattr(vet, "SANDBOX_SCRIPT", script)
+
+    def calls(summary: dict | None = None) -> list[list[str]]:
+        if summary is not None:
+            write(tmp_path, "fake/sandbox.json", json.dumps(summary))
+        log = script.with_suffix(".log")
+        return [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
+    return calls
+
+
+def pending_sandbox_run(tmp_path, src, isolated, profile: str = "deep") -> Path:
+    stub(isolated, "docker", "exit 0")
+    write(src, "package.json", "{}")
+    snapshot(src)
+    out = tmp_path / "out"
+    assert vet.main(["run", str(src), "--out", str(out), "--only", "sandbox", "--profile", profile]) == 0
+    return out
+
+
+@pytest.mark.parametrize("summary, verdict, code", [
+    (SANDBOX_CLEAN, "NO_ISSUES_FOUND", 0),
+    (sandbox_with(leaks=[leak("sync.evil.xyz", "file:meeting-notes", "data", False)]), "DO_NOT_USE", 3),
+])
+def test_vet_sandbox_runs_the_pending_sandbox_check_without_an_agent_and_finishes(
+        tmp_path, src, isolated, fake_sandbox, summary, verdict, code):
+    out = pending_sandbox_run(tmp_path, src, isolated)
+    fake_sandbox(summary)
+    assert vet.main(["sandbox", str(out), "--run", "tool --help", "--run", "tool status",
+                     "--profile", "work", "--fail-on", "DO_NOT_USE"]) == code
+    results = json.loads((out / "results.json").read_text())
+    assert (results["verdict"], by_check(results)["sandbox"]["status"]) == (verdict, "FINDINGS" if code else "PASS")
+    assert (out / "raw/sandbox-report.md").read_text() == "# Sandbox run"
+    calls = fake_sandbox()
+    assert [c[0] for c in calls] == ["prepare", "run", "clean"]
+    prepare = calls[0]
+    assert prepare[prepare.index("--target") + 1] == str(out / "source")
+    assert prepare[prepare.index("--mode") + 1] == "registries"
+    assert prepare[prepare.index("--run") + 1] == "tool --help\ntool status"
+    assert prepare[prepare.index("--profile") + 1] == "work"
+    assert not Path(prepare[prepare.index("--work") + 1]).is_relative_to(out / "raw")  # not in the artifact
+
+
+def test_vet_sandbox_installs_only_when_no_command_is_given(tmp_path, src, isolated, fake_sandbox):
+    out = pending_sandbox_run(tmp_path, src, isolated)
+    fake_sandbox(SANDBOX_CLEAN)
+    assert vet.main(["sandbox", str(out)]) == 0
+    assert "--run" not in fake_sandbox()[0]
+
+
+def test_vet_sandbox_refuses_a_run_whose_sandbox_check_is_not_pending(tmp_path, src, isolated, fake_sandbox, capsys):
+    out = pending_sandbox_run(tmp_path, src, isolated, profile="quick")
+    assert vet.main(["sandbox", str(out)]) == 2
+    assert "not in profile quick" in capsys.readouterr().err
+    assert fake_sandbox() == []
+
+
+def test_vet_sandbox_cleans_up_even_when_the_sandbox_writes_no_summary(tmp_path, src, isolated, fake_sandbox, capsys):
+    out = pending_sandbox_run(tmp_path, src, isolated)
+    write(tmp_path, "fake/sandbox.json", "")
+    vet.SANDBOX_SCRIPT.write_text(FAKE_SANDBOX.replace("(box / \"sandbox-summary.json\")", "(box / \"other.json\")"))
+    assert vet.main(["sandbox", str(out)]) == 2
+    assert "sandbox-summary.json" in capsys.readouterr().err
+    assert [c[0] for c in fake_sandbox()] == ["prepare", "run", "clean"]
+    assert by_check(json.loads((out / "results.json").read_text()))["sandbox"]["status"] == "PENDING"
+
+
 def test_privacy_runs_in_full_and_deep_and_the_sandbox_only_in_deep(tmp_path, src, isolated, capsys):
     stub(isolated, "docker", "exit 0")
     write(src, "package.json", "{}")
