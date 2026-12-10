@@ -11,7 +11,13 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Versions follow [SemVer
   but off). It picks checks from facts about the repo, records every check's result including
   those that could not run, and writes `report.md` and `results.json` with a verdict from a
   configurable policy. Checks are YAML files; config layers are described in
-  [ADR 0004](docs/adr/0004-describe-vet-checks-as-yaml-data.md).
+  [ADR 0004](docs/adr/0004-describe-vet-checks-as-yaml-data.md). Only malware blocks; critical
+  CVEs need a decision ([ADR 0005](docs/adr/0005-block-jq-vet-only-on-signs-of-hostility.md)).
+  guarddog also scans the target's own code, local repositories are cloned so only HEAD is
+  vetted, and an advisory found by several scanners is reported once. Agent checks
+  ([ADR 0006](docs/adr/0006-run-jq-vet-agent-checks-through-the-driving-agent.md)) let the
+  coding agent run a skill and `vet.py finish` read its output; the first is Cloudflare's
+  `security-audit`, off by default and only in the new `deep` profile.
 
 ## [0.3.0] - 2026-11-22
 

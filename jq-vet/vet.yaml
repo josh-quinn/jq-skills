@@ -11,10 +11,13 @@ data_dir: ~/.local/share/jq-tools
 timeout: 900
 
 # A profile is the list of stages it runs. A check's stage must be one of these.
+# ai-audit checks are run by the coding agent with a skill and can cost money and hours, so
+# only `deep` includes them; `full` never does.
 default_profile: quick
 profiles:
   quick: [static]
   full: [reputation, static]
+  deep: [reputation, static, ai-audit]
 
 # Facts a check can require in `when`. Each fact is true when any of its globs matches a file
 # under the target. Globs are relative to the target root: `*` and `?` stay inside one folder,

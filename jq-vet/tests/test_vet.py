@@ -219,10 +219,10 @@ def test_profile_filters_stages_without_making_a_gap(tmp_path, src, isolated):
 
 
 def test_reserved_kind_is_skipped_as_a_gap(tmp_path, src, capsys):
-    cfg = layer(tmp_path, {"checks": {"later": {**tool("x"), "kind": "agent"}}})
+    cfg = layer(tmp_path, {"checks": {"later": {**tool("x"), "kind": "sandbox"}}})
     plan = {p["check"]: p for p in dry_plan(tmp_path, src, capsys, "--config", str(cfg), "--only", "later")["plan"]}
     assert plan["later"]["status"] == "SKIPPED"
-    assert "agent" in plan["later"]["reason"]
+    assert "sandbox" in plan["later"]["reason"]
 
 
 def test_dry_run_runs_nothing_and_writes_no_report(tmp_path, src, isolated, capsys):
@@ -471,6 +471,93 @@ def test_findings_without_a_package_are_never_merged(tmp_path, src, isolated):
     assert sorted(m["checks"] for m in results["merged_findings"]) == [["a"], ["b"]]
 
 
+# --- agent checks -----------------------------------------------------------------
+
+
+def agent(output: str = "agent.sarif", **extra) -> dict:
+    return {"stage": "static", "kind": "agent", "skill": "demo-skill", "output": output, "parse": "sarif",
+            "prompt": "Audit {src} and write SARIF to {out}/" + output + " using {vet}/templates.", **extra}
+
+
+def test_an_agent_check_is_pending_with_its_rendered_prompt_until_finished(tmp_path, src, isolated):
+    stub(isolated, "clean", f"printf '%s' '{CLEAN_SARIF}' > \"$1\"")
+    code, results, out = run_vet(tmp_path, src, {"ai": agent(), "t": tool("clean")})
+    r = by_check(results)["ai"]
+    assert r["status"] == "PENDING"
+    assert "demo-skill" in r["reason"] and f"finish {out}" in r["reason"]
+    assert r["prompt"] == f"Audit {out / 'source'} and write SARIF to {out / 'raw'}/agent.sarif using {vet.SKILL_DIR}/templates."
+    assert results["verdict"] == "CANT_TELL"  # pending is a coverage gap
+    report = (out / "report.md").read_text()
+    assert "## Pending agent checks" in report and r["prompt"] in report
+
+
+@pytest.mark.parametrize("sarif, status, verdict", [
+    (HIGH_SARIF, "FINDINGS", "NEEDS_DECISION"),
+    (CLEAN_SARIF, "PASS", "NO_ISSUES_FOUND"),
+])
+def test_finish_parses_the_agents_output_and_recomputes_the_verdict(tmp_path, src, isolated, sarif, status, verdict):
+    _, _, out = run_vet(tmp_path, src, {"ai": agent()})
+    write(out, "raw/agent.sarif", sarif)  # what the agent writes
+    assert vet.main(["finish", str(out)]) == 0
+    results = json.loads((out / "results.json").read_text())
+    assert (by_check(results)["ai"]["status"], results["verdict"]) == (status, verdict)
+    assert "## Pending agent checks" not in (out / "report.md").read_text()
+    before = (out / "results.json").read_text(), (out / "report.md").read_text()
+    assert vet.main(["finish", str(out)]) == 0  # idempotent
+    assert ((out / "results.json").read_text(), (out / "report.md").read_text()) == before
+
+
+def test_finish_keeps_a_check_pending_without_output_and_errors_on_bad_output(tmp_path, src, isolated):
+    _, _, out = run_vet(tmp_path, src, {"ai": agent(), "ai2": agent("two.sarif")})
+    write(out, "raw/two.sarif", "not json")
+    assert vet.main(["finish", str(out)]) == 0
+    rs = by_check(json.loads((out / "results.json").read_text()))
+    assert rs["ai"]["status"] == "PENDING"
+    assert rs["ai2"]["status"] == "ERROR" and "two.sarif" in rs["ai2"]["reason"]
+
+
+def test_finish_applies_the_runs_config_layers(tmp_path, src, isolated):
+    extra = {"suppress": [{"check": "ai", "rule": "R1", "reason": "accepted by the owner"}]}
+    _, _, out = run_vet(tmp_path, src, {"ai": agent()}, extra=extra)
+    write(out, "raw/agent.sarif", HIGH_SARIF)
+    assert vet.main(["finish", str(out)]) == 0
+    results = json.loads((out / "results.json").read_text())
+    assert by_check(results)["ai"]["suppressed"][0]["reason"] == "accepted by the owner"
+    assert results["verdict"] == "NO_ISSUES_FOUND"
+
+
+def test_finish_on_a_folder_without_results_is_a_clear_error(tmp_path, capsys):
+    assert vet.main(["finish", str(tmp_path / "nowhere")]) == 2
+    assert "results.json" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("fragment, needle", [
+    ({k: v for k, v in agent().items() if k != "skill"}, "skill"),
+    ({k: v for k, v in agent().items() if k != "prompt"}, "prompt"),
+    (agent(prompt="Audit {nowhere}"), "nowhere"),
+    ({k: v for k, v in tool("x").items() if k != "run"}, "run"),
+])
+def test_each_kind_needs_its_own_fields(tmp_path, src, capsys, fragment, needle):
+    cfg = layer(tmp_path, {"checks": {"odd": fragment}}, name="kinds.yaml")
+    assert vet.main(["run", str(src), "--dry-run", "--config", str(cfg)]) == 2
+    err = capsys.readouterr().err
+    assert "odd" in err and needle in err
+
+
+def test_security_audit_ships_off_and_only_in_the_deep_profile(tmp_path, src, isolated, capsys):
+    stub(isolated, "node", "exit 0")
+    def plan(*args):
+        return {p["check"]: p for p in dry_plan(tmp_path, src, capsys, *args)["plan"]}["security-audit"]
+    assert plan("--profile", "deep")["reason"] == "disabled"
+    assert plan("--profile", "full", "--enable", "security-audit")["reason"] == "not in profile full"
+    deep = plan("--profile", "deep", "--enable", "security-audit")
+    assert deep["status"] == "PENDING"
+    assert "security-audit" in deep["reason"]
+    prompt = vet.load_config([]).checks["security-audit"].prompt
+    assert "{src}/THREAT-MODEL.md" in prompt and "{vet}/templates/THREAT-MODEL.md" in prompt
+    assert (vet.SKILL_DIR / "templates" / "THREAT-MODEL.md").is_file()
+
+
 # --- verdict --------------------------------------------------------------------
 
 
@@ -601,7 +688,7 @@ def test_list_shows_every_shipped_check_and_whether_its_tools_are_installed(caps
     out = capsys.readouterr().out
     for check in ("scorecard", "osv-scanner", "semgrep", "trivy-fs", "zizmor", "gitleaks",
                   "guarddog-npm", "guarddog-pypi", "guarddog-go",
-                  "guarddog-npm-code", "guarddog-pypi-code", "guarddog-go-code"):
+                  "guarddog-npm-code", "guarddog-pypi-code", "guarddog-go-code", "security-audit"):
         assert check in out
     gitleaks = next(line for line in out.splitlines() if line.startswith("gitleaks"))
     assert "off" in gitleaks

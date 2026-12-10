@@ -4,7 +4,8 @@
 Pipeline: fetch -> detect facts -> plan -> run -> verdict -> report. Each check is a YAML
 file (checks/<id>.yaml); vet.yaml holds the facts, profiles and policy. Config is parsed
 into the types below when it is loaded, and the rest of the script trusts them. Every
-check runs and records a result; the verdict is computed once, at the end.
+check runs and records a result; the verdict is computed once, at the end. Agent checks are
+left PENDING for the coding agent; `finish` reads their output and recomputes the verdict.
 
 Run with: uv run --no-project --with pyyaml python -I vet.py run <target> [options]
 """
@@ -35,7 +36,7 @@ SKILL_DIR = Path(__file__).resolve().parents[1]
 BUILTIN_CONFIG = SKILL_DIR / "vet.yaml"
 BUILTIN_CHECKS = SKILL_DIR / "checks"
 TOOL = "vet"
-PLACEHOLDERS = frozenset({"src", "out", "repo"})
+PLACEHOLDERS = frozenset({"src", "out", "repo", "vet"})  # vet: this skill's folder
 TARGET_FACTS = frozenset({"github_repo"})
 SKIP_DIRS = (".git", "node_modules")
 ADDITIVE_KEYS = ("suppress", "classify", "check_dirs")
@@ -56,9 +57,13 @@ class FetchError(Exception):
     """The target could not be fetched, so nothing can be checked."""
 
 
+class RunDirError(Exception):
+    """`finish` was given a folder that holds no run."""
+
+
 class Kind(Enum):
-    TOOL = "tool"
-    AGENT = "agent"  # reserved for a later step
+    TOOL = "tool"  # vet.py runs a command
+    AGENT = "agent"  # the coding agent driving vet.py runs a skill, then `vet.py finish`
     SANDBOX = "sandbox"  # reserved for a later step
 
 
@@ -69,6 +74,7 @@ class Status(Enum):
     SKIPPED = "SKIPPED"
     NA = "NA"
     TIMEOUT = "TIMEOUT"
+    PENDING = "PENDING"  # an agent check whose output is not written yet
 
 
 class Severity(Enum):
@@ -102,10 +108,12 @@ class Check:
     id: str
     stage: str
     kind: Kind
-    run: tuple[str, ...]  # argv template; never a shell string
     output: str  # file name under {out}
     parse: str
     timeout: int
+    run: tuple[str, ...] = ()  # kind tool: argv template; never a shell string
+    skill: str = ""  # kind agent: the skill the agent loads
+    prompt: str = ""  # kind agent: what the agent does, with the same placeholders as run
     when: tuple[str, ...] = ()
     requires: tuple[str, ...] = ()
     env: tuple[str, ...] = ()
@@ -216,6 +224,7 @@ class CheckResult:
     output: str | None = None
     stderr_tail: str = ""
     gap: bool = False  # should have run but could not; makes the verdict CANT_TELL
+    prompt: str = ""  # an agent check's rendered prompt
 
 
 @dataclass(frozen=True)
@@ -314,8 +323,9 @@ def parse_classification(data, where: str) -> Classification:
 
 
 CHECK_FIELDS: dict[str, type] = {"id": str, "stage": str, "kind": str, "when": list, "requires": list, "env": list,
-                                 "run": list, "output": str, "parse": str, "timeout": int, "enabled": bool,
-                                 "stdout": bool, "notes": str}
+                                 "run": list, "skill": str, "prompt": str, "output": str, "parse": str,
+                                 "timeout": int, "enabled": bool, "stdout": bool, "notes": str}
+KIND_FIELDS = {Kind.TOOL: ("run",), Kind.AGENT: ("skill", "prompt"), Kind.SANDBOX: ("run",)}
 
 
 def validate_check_fragment(data, where: str) -> dict:
@@ -396,13 +406,13 @@ def placeholders(arg: str, where: str) -> set[str]:
 
 
 def build_check(cid: str, data: dict, where: str, stages: set[str], facts: set[str], timeout: int) -> Check:
-    missing = [k for k in ("stage", "run", "output", "parse") if k not in data]
-    if missing:
-        raise ConfigError(f"{where}: missing {', '.join(missing)}")
     try:
         kind = Kind(data.get("kind", "tool"))
     except ValueError as e:
         raise ConfigError(f"{where}: kind: unknown kind '{data['kind']}' (use {', '.join(k.value for k in Kind)})") from e
+    missing = [k for k in ("stage", *KIND_FIELDS[kind], "output", "parse") if not data.get(k)]
+    if missing:
+        raise ConfigError(f"{where}: missing {', '.join(missing)} (needed by kind {kind.value})")
     if data["stage"] not in stages:
         raise ConfigError(f"{where}: stage: '{data['stage']}' is in no profile (stages: {', '.join(sorted(stages))})")
     for fact in data.get("when", []):
@@ -410,18 +420,18 @@ def build_check(cid: str, data: dict, where: str, stages: set[str], facts: set[s
             raise ConfigError(f"{where}: when: unknown fact '{fact}' (facts: {', '.join(sorted(facts))})")
     if data["parse"] not in PARSERS:
         raise ConfigError(f"{where}: parse: unknown parser '{data['parse']}' (use {', '.join(PARSERS)})")
-    if not data["run"]:
-        raise ConfigError(f"{where}: run: empty command")
-    for arg in data["run"]:
-        unknown = placeholders(arg, f"{where}: run") - PLACEHOLDERS
+    templates = [("run", arg) for arg in data.get("run", [])] + ([("prompt", data["prompt"])] if "prompt" in data else [])
+    for key, text in templates:
+        unknown = placeholders(text, f"{where}: {key}") - PLACEHOLDERS
         if unknown:
-            raise ConfigError(f"{where}: run: unknown placeholder {{{unknown.pop()}}} (use {{src}}, {{out}}, {{repo}})")
+            raise ConfigError(f"{where}: {key}: unknown placeholder {{{unknown.pop()}}} (use {{src}}, {{out}}, {{repo}}, {{vet}})")
     if Path(data["output"]).name != data["output"] or data["output"] in ("", ".", ".."):
         raise ConfigError(f"{where}: output: '{data['output']}' must be a plain file name")
     check_timeout = data.get("timeout", timeout)
     if check_timeout <= 0:
         raise ConfigError(f"{where}: timeout: must be more than 0 seconds")
-    return Check(id=cid, stage=data["stage"], kind=kind, run=tuple(data["run"]), output=data["output"],
+    return Check(id=cid, stage=data["stage"], kind=kind, run=tuple(data.get("run", ())), skill=data.get("skill", ""),
+                 prompt=data.get("prompt", ""), output=data["output"],
                  parse=data["parse"], timeout=check_timeout, when=tuple(data.get("when", ())),
                  requires=tuple(data.get("requires", ())), env=tuple(data.get("env", ())),
                  enabled=data.get("enabled", True), stdout=data.get("stdout", False), notes=data.get("notes", ""))
@@ -563,7 +573,7 @@ def blocked(check: Check, profile: str, stages: tuple[str, ...], facts: Mapping[
     for fact in check.when:
         if not facts[fact]:
             return result(Status.NA, f"needs {fact}")
-    if check.kind is not Kind.TOOL:
+    if check.kind is Kind.SANDBOX:
         return result(Status.SKIPPED, f"kind {check.kind.value} is not supported by this runner yet", gap=True)
     for binary in check.requires:
         if which(binary) is None:
@@ -602,6 +612,20 @@ def outcome(kept: list[Finding], dropped: list[Suppressed]) -> tuple[Status, str
     return (Status.FINDINGS if real else Status.PASS), reason
 
 
+def read_output(check: Check, output: Path, src: Path, cfg: Config) -> CheckResult:
+    """Parse and grade a check's output file. The status comes from this file alone."""
+    def result(status: Status, reason: str, findings=(), suppressed=(), gap: bool = False) -> CheckResult:
+        return CheckResult(check=check.id, stage=check.stage, status=status, reason=reason, findings=list(findings),
+                           suppressed=list(suppressed), output=str(output), gap=gap)
+
+    try:
+        findings = PARSERS[check.parse](output, check.id, src)
+    except (ValueError, KeyError, TypeError, AttributeError, IndexError) as e:
+        return result(Status.ERROR, f"could not parse {check.output}: {type(e).__name__}: {e}", gap=True)
+    kept, dropped = grade(findings, cfg)
+    return result(*outcome(kept, dropped), kept, dropped)
+
+
 def run_check(check: Check, ctx: Mapping[str, str], raw: Path, src: Path, cfg: Config) -> CheckResult:
     """Run one tool. Its status comes from its output file, not its exit code."""
     output = raw / check.output
@@ -609,29 +633,36 @@ def run_check(check: Check, ctx: Mapping[str, str], raw: Path, src: Path, cfg: C
     argv = [arg.format_map(ctx) for arg in check.run]
     started = time.monotonic()
 
-    def done(status: Status, reason: str, stderr: str = "", findings=(), suppressed=(), gap: bool = False) -> CheckResult:
-        return CheckResult(check=check.id, stage=check.stage, status=status, reason=reason, findings=list(findings),
-                           suppressed=list(suppressed), duration_s=round(time.monotonic() - started, 1),
-                           output=str(output) if output.exists() else None, stderr_tail=stderr, gap=gap)
+    def done(status: Status, reason: str, stderr: str = "") -> CheckResult:
+        return CheckResult(check=check.id, stage=check.stage, status=status, reason=reason, stderr_tail=stderr,
+                           duration_s=round(time.monotonic() - started, 1), gap=True)
 
     try:
         proc = subprocess.run(argv, cwd=raw, capture_output=True, timeout=check.timeout, stdin=subprocess.DEVNULL)
     except subprocess.TimeoutExpired as e:
-        return done(Status.TIMEOUT, f"stopped after {check.timeout}s", tail(e.stderr), gap=True)
+        return done(Status.TIMEOUT, f"stopped after {check.timeout}s", tail(e.stderr))
     except OSError as e:
-        return done(Status.ERROR, f"could not start {argv[0]}: {e}", gap=True)
+        return done(Status.ERROR, f"could not start {argv[0]}: {e}")
     stderr = tail(proc.stderr) or ("" if check.stdout else tail(proc.stdout))
     if check.stdout and proc.stdout.strip():
         output.write_bytes(proc.stdout)
     if not output.exists():
-        return done(Status.ERROR, f"no {check.output} written (exit {proc.returncode})", stderr, gap=True)
-    try:
-        findings = PARSERS[check.parse](output, check.id, src)
-    except (ValueError, KeyError, TypeError, AttributeError, IndexError) as e:
-        return done(Status.ERROR, f"could not parse {check.output}: {type(e).__name__}: {e}", stderr, gap=True)
-    kept, dropped = grade(findings, cfg)
-    status, reason = outcome(kept, dropped)
-    return done(status, reason, stderr, kept, dropped)
+        return done(Status.ERROR, f"no {check.output} written (exit {proc.returncode})", stderr)
+    return replace(read_output(check, output, src, cfg), stderr_tail=stderr, duration_s=round(time.monotonic() - started, 1))
+
+
+def pending_reason(check: Check, out: Path | str) -> str:
+    return f"run by agent via skill {check.skill}; then `vet.py finish {out}`"
+
+
+def agent_check(check: Check, ctx: Mapping[str, str], raw: Path, src: Path, cfg: Config) -> CheckResult:
+    """An agent check is not run here. Until the agent writes its output it is PENDING, a gap,
+    and carries the rendered prompt the agent follows."""
+    output = raw / check.output
+    if output.exists():
+        return read_output(check, output, src, cfg)
+    return CheckResult(check=check.id, stage=check.stage, status=Status.PENDING, reason=pending_reason(check, raw.parent),
+                       output=str(output), gap=True, prompt=check.prompt.format_map(ctx))
 
 
 # --- parsers: tool output -> findings ---------------------------------------------------
@@ -834,6 +865,12 @@ def render_report(target: Target, profile: str, facts: Mapping[str, bool], resul
              "(the same advisory for the same package, from any check)", ""]
     lines += ["## Blockers", "", *(capped([merged_line(m) for m in blockers], "blockers") or ["None."]), ""]
     lines += ["## Needs a decision", "", *(capped([merged_line(m) for m in decide_], "findings") or ["None."]), ""]
+    pending = [r for r in results if r.status is Status.PENDING]
+    if pending:
+        lines += ["## Pending agent checks", "", "The coding agent runs these, not vet.py. For each: load the skill, "
+                  "follow the prompt, then run the finish command in the reason.", ""]
+        for r in pending:
+            lines += [f"### {r.check}", "", f"- {r.reason}", "", "```text", r.prompt.strip(), "```", ""]
     lines += ["## Checks", "", "| Check | Stage | Status | Reason | Seconds |", "|---|---|---|---|---|"]
     lines += [f"| {r.check} | {r.stage} | {r.status.value} | {r.reason or '-'} | {r.duration_s} |" for r in results]
     lines += ["", "## Coverage gaps", ""]
@@ -878,6 +915,29 @@ def ids(values: list[str]) -> list[str]:
     return [i.strip() for v in values for i in v.split(",") if i.strip()]
 
 
+def load_finding(d: dict) -> Finding:
+    return Finding(check=d["check"], rule=d["rule"], severity=Severity(d["severity"]), message=d["message"],
+                   location=d["location"], tags=tuple(d["tags"]), package=d["package"], aliases=tuple(d["aliases"]))
+
+
+def load_result(d: dict) -> CheckResult:
+    return CheckResult(**{**d, "status": Status(d["status"]), "findings": [load_finding(f) for f in d["findings"]],
+                          "suppressed": [Suppressed(load_finding(s["finding"]), s["reason"]) for s in d["suppressed"]]})
+
+
+def write_run(out: Path, run: dict, target: Target, results: list[CheckResult], cfg: Config, as_json: bool) -> None:
+    """Compute the verdict once and write results.json and report.md. `run` holds what the run
+    recorded about itself (target, profile, facts, config files)."""
+    verdict = decide(results, cfg.policy)
+    doc = {**run, "verdict": verdict.value, "results": [asdict(r) for r in results],
+           "merged_findings": [merged_json(m) for m in merge_findings(results)]}
+    (out / "results.json").write_text(to_json(doc) + "\n", encoding="utf-8")
+    report = out / "report.md"
+    report.write_text(render_report(target, run["profile"], run["facts"], results, verdict, cfg.policy, run["started"]),
+                      encoding="utf-8")
+    print(to_json(doc) if as_json else summary(target, run["profile"], results, verdict, report))
+
+
 def cmd_run(args) -> int:
     cfg = load_config(args.config)
     checks = select(cfg.checks, ids(args.only), ids(args.skip), ids(args.enable))
@@ -895,8 +955,16 @@ def cmd_run(args) -> int:
     if args.dry_run:
         with tempfile.TemporaryDirectory(prefix="vet-") as tmp:
             target, facts, steps = prepare(Path(tmp) / "source")
-        plan = [{"check": c.id, "stage": c.stage, "status": r.status.value if r else "RUN", "reason": r.reason if r else ""}
-                for c, r in steps]
+        def row(c: Check, r: CheckResult | None) -> dict:
+            if r:
+                status, reason = r.status.value, r.reason
+            elif c.kind is Kind.AGENT:
+                status, reason = Status.PENDING.value, pending_reason(c, args.out or "<out dir>")
+            else:
+                status, reason = "RUN", ""
+            return {"check": c.id, "stage": c.stage, "status": status, "reason": reason}
+
+        plan = [row(c, r) for c, r in steps]
         if args.json:
             print(to_json({"target": target.spec, "sha": target.sha, "repo": target.repo, "profile": profile,
                            "facts": facts, "plan": plan}))
@@ -913,21 +981,38 @@ def cmd_run(args) -> int:
     raw.mkdir(parents=True, exist_ok=True)
     started = datetime.now(UTC).isoformat(timespec="seconds")
     target, facts, steps = prepare(out / "source")
-    ctx = {"src": str(target.src), "out": str(raw), "repo": target.repo or ""}
+    ctx = {"src": str(target.src), "out": str(raw), "repo": target.repo or "", "vet": str(SKILL_DIR)}
     results = []
     for check, skip in steps:
-        result = skip or run_check(check, ctx, raw, target.src, cfg)
+        execute = agent_check if check.kind is Kind.AGENT else run_check
+        result = skip or execute(check, ctx, raw, target.src, cfg)
         print(f"vet: {check.id}: {result.status.value} {result.reason}".rstrip(), file=sys.stderr, flush=True)
         results.append(result)
-    verdict = decide(results, cfg.policy)
-    doc = {"target": target.spec, "source": str(target.src), "sha": target.sha, "repo": target.repo,
-           "profile": profile, "started": started, "facts": facts, "verdict": verdict.value,
-           "results": [asdict(r) for r in results],
-           "merged_findings": [merged_json(m) for m in merge_findings(results)]}
-    (out / "results.json").write_text(to_json(doc) + "\n", encoding="utf-8")
-    report = out / "report.md"
-    report.write_text(render_report(target, profile, facts, results, verdict, cfg.policy, started), encoding="utf-8")
-    print(to_json(doc) if args.json else summary(target, profile, results, verdict, report))
+    run = {"target": target.spec, "source": str(target.src), "sha": target.sha, "repo": target.repo,
+           "profile": profile, "started": started, "facts": facts,
+           "config_files": [str(Path(c).expanduser().resolve()) for c in args.config]}
+    write_run(out, run, target, results, cfg, args.json)
+    return 0
+
+
+def cmd_finish(args) -> int:
+    """Read the outputs of PENDING agent checks that now exist, and recompute the verdict with the
+    run's own config layers. Safe to repeat."""
+    out = Path(args.out).expanduser().resolve()
+    path = out / "results.json"
+    if not path.is_file():
+        raise RunDirError(f"{out}: no results.json here; give the folder that `vet.py run` wrote")
+    doc = json.loads(path.read_text(encoding="utf-8"))
+    cfg = load_config([Path(c) for c in doc["config_files"]])
+    target = Target(spec=doc["target"], src=Path(doc["source"]), sha=doc["sha"], repo=doc["repo"])
+    results = [load_result(r) for r in doc["results"]]
+    for i, r in enumerate(results):
+        check = cfg.checks.get(r.check)
+        if r.status is Status.PENDING and check and (out / "raw" / check.output).exists():
+            results[i] = read_output(check, out / "raw" / check.output, target.src, cfg)
+            print(f"vet: {r.check}: {results[i].status.value} {results[i].reason}".rstrip(), file=sys.stderr)
+    run = {k: v for k, v in doc.items() if k not in ("verdict", "results", "merged_findings")}
+    write_run(out, run, target, results, cfg, args.json)
     return 0
 
 
@@ -938,7 +1023,8 @@ def cmd_list(args) -> int:
     print("Profiles: " + "; ".join(f"{name} = {', '.join(stages)}" for name, stages in cfg.profiles.items()))
     width = max(len(cid) for cid in cfg.checks)
     for c in cfg.checks.values():
-        tools = ", ".join(f"{b} {'installed' if shutil.which(b) else 'MISSING'}" for b in c.requires) or "-"
+        tools = ", ".join([*([f"agent with skill {c.skill}"] if c.kind is Kind.AGENT else []),
+                           *(f"{b} {'installed' if shutil.which(b) else 'MISSING'}" for b in c.requires)]) or "-"
         needs = " ".join([*(f"when={w}" for w in c.when), *(f"env={e}" for e in c.env)])
         print(f"{c.id:<{width}}  {c.stage:<10}  {'on' if c.enabled else 'off':<3}  {tools}  {needs}".rstrip())
     return 0
@@ -960,10 +1046,13 @@ def main(argv: list[str] | None = None) -> int:
     for sp in (run, lst):
         sp.add_argument("--config", action="append", default=[], type=Path, metavar="FILE",
                         help="extra config layer, applied after the user config (repeatable)")
+    fin = sub.add_parser("finish", help="read the outputs of pending agent checks and recompute the verdict")
+    fin.add_argument("out", help="the folder a run wrote (holds results.json)")
+    fin.add_argument("--json", action="store_true", help="print JSON instead of the short summary")
     args = p.parse_args(argv)
     try:
-        return cmd_run(args) if args.cmd == "run" else cmd_list(args)
-    except (ConfigError, FetchError) as e:
+        return {"run": cmd_run, "list": cmd_list, "finish": cmd_finish}[args.cmd](args)
+    except (ConfigError, FetchError, RunDirError) as e:
         print(f"vet: {e}", file=sys.stderr)
         return 2
 
