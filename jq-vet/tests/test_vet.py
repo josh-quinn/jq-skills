@@ -291,6 +291,86 @@ def test_scorecard_scores_become_findings_with_the_aggregate_reported(tmp_path, 
     assert "4.2" in (out / "report.md").read_text()
 
 
+# --- guarddog source scan and intent rules ------------------------------------------
+
+
+GUARDDOG_SCAN = FIXTURES / "guarddog-scan.json"
+
+
+def run_shipped(tmp_path, src, check_id: str, *args) -> dict:
+    out = tmp_path / "out"
+    assert vet.main(["run", str(src), "--out", str(out), "--only", check_id, *args]) == 0
+    return json.loads((out / "results.json").read_text())
+
+
+def graded(result: dict) -> dict:
+    return {f["rule"]: (f["severity"], "malware" in f["tags"]) for f in result["findings"]}
+
+
+def test_guarddog_code_scan_tags_intent_rules_as_malware_and_leaves_capabilities_medium(tmp_path, src, isolated):
+    write(src, "lib/run.js", "x")
+    stub(isolated, "uvx", f"cat {GUARDDOG_SCAN}")
+    results = run_shipped(tmp_path, src, "guarddog-npm-code")
+    r = by_check(results)["guarddog-npm-code"]
+    grades = graded(r)
+    assert grades["threat-runtime-obfuscation-base64exec"] == ("high", True)
+    assert grades["capability-network-outbound"] == ("medium", False)
+    assert grades["threat-runtime-environment-read"] == ("medium", False)  # a capability, not intent
+    assert grades["typosquatting"] == ("medium", False)
+    assert "threat-process-download-exec" not in grades  # no hits
+    assert "threat-runtime-keylogging" not in grades
+    assert grades["did-not-run:threat-runtime-keylogging"] == ("info", False)  # noted, not flagged
+    base64 = next(f for f in r["findings"] if f["rule"] == "threat-runtime-obfuscation-base64exec")
+    assert base64["location"] == "lib/run.js:3"
+    assert results["verdict"] == "DO_NOT_USE"
+
+
+def test_guarddog_dependency_hits_on_intent_rules_are_malware_too(tmp_path, src, isolated):
+    write(src, "package.json", "{}")
+    sarif = {"version": "2.1.0", "runs": [{"tool": {"driver": {"name": "GuardDog", "rules": [
+        {"id": "threat-process-download-exec", "defaultConfiguration": {"level": "warning"}}]}},
+        "results": [{"ruleId": "threat-process-download-exec", "level": "warning",
+                     "message": {"text": "evil-dep fetches a script and runs it"}}]}]}
+    stub(isolated, "uvx", f"printf '%s' '{json.dumps(sarif)}'")
+    results = run_shipped(tmp_path, src, "guarddog-npm")
+    assert graded(by_check(results)["guarddog-npm"]) == {"threat-process-download-exec": ("high", True)}
+    assert results["verdict"] == "DO_NOT_USE"
+
+
+def test_a_config_layer_can_reclassify_a_rule_and_later_layers_win(tmp_path, src, isolated):
+    write(src, "index.js", "x")
+    stub(isolated, "uvx", f"cat {GUARDDOG_SCAN}")
+    cfg = layer(tmp_path, {"classify": [{"check": "guarddog-npm-code", "rules": ["threat-runtime-obfuscation-*"],
+                                         "severity": "low", "tags": ["reviewed"]}]})
+    results = run_shipped(tmp_path, src, "guarddog-npm-code", "--config", str(cfg))
+    r = by_check(results)["guarddog-npm-code"]
+    base64 = next(f for f in r["findings"] if f["rule"] == "threat-runtime-obfuscation-base64exec")
+    assert (base64["severity"], base64["tags"]) == ("low", ["reviewed"])
+    assert results["verdict"] == "NO_ISSUES_FOUND"
+
+
+@pytest.mark.parametrize("entry, needle", [
+    ({"rules": ["x"]}, "check"),
+    ({"check": "c"}, "rules"),
+    ({"check": "c", "rules": ["x"], "severity": "dire"}, "dire"),
+    ({"check": "c", "rules": ["x"], "colour": "red"}, "colour"),
+])
+def test_bad_classify_entry_is_a_config_error_naming_the_file(tmp_path, src, capsys, entry, needle):
+    cfg = layer(tmp_path, {"classify": [entry]}, name="classes.yaml")
+    assert vet.main(["run", str(src), "--dry-run", "--config", str(cfg)]) == 2
+    err = capsys.readouterr().err
+    assert "classes.yaml" in err and needle in err
+
+
+def test_code_scan_checks_follow_the_languages_in_the_target(tmp_path, src, capsys):
+    write(src, "web/src/app.tsx", "x")
+    write(src, "tools/gen.go", "package main")
+    plan = {p["check"]: p for p in dry_plan(tmp_path, src, capsys)["plan"]}
+    assert plan["guarddog-npm-code"]["reason"] == "uvx not installed"
+    assert plan["guarddog-go-code"]["reason"] == "uvx not installed"
+    assert (plan["guarddog-pypi-code"]["status"], plan["guarddog-pypi-code"]["reason"]) == ("NA", "needs has_python_code")
+
+
 # --- verdict --------------------------------------------------------------------
 
 
@@ -420,7 +500,8 @@ def test_list_shows_every_shipped_check_and_whether_its_tools_are_installed(caps
     assert vet.main(["list"]) == 0
     out = capsys.readouterr().out
     for check in ("scorecard", "osv-scanner", "semgrep", "trivy-fs", "zizmor", "gitleaks",
-                  "guarddog-npm", "guarddog-pypi", "guarddog-go"):
+                  "guarddog-npm", "guarddog-pypi", "guarddog-go",
+                  "guarddog-npm-code", "guarddog-pypi-code", "guarddog-go-code"):
         assert check in out
     gitleaks = next(line for line in out.splitlines() if line.startswith("gitleaks"))
     assert "off" in gitleaks

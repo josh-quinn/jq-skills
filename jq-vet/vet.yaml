@@ -1,8 +1,8 @@
 # jq-vet built-in defaults. Every key here can be changed by a later layer:
 #   this file <- $TOOLS_CONFIG/vet/config.yaml (default ~/.config/jq-tools) <- each --config FILE
 #   <- command-line flags.
-# Dicts merge key by key; `suppress` and `check_dirs` lists add up across layers; any other
-# list is replaced by the later layer.
+# Dicts merge key by key; `suppress`, `classify` and `check_dirs` lists add up across layers;
+# any other list is replaced by the later layer.
 
 # Runs go to <data_dir>/vet/<target>/<date>/ unless --out is given.
 data_dir: ~/.local/share/jq-tools
@@ -46,6 +46,11 @@ facts:
   has_npm_pkg: [package.json]
   has_python_pkg: [requirements.txt]
   has_go_module: [go.mod]
+  # Source in a language guarddog has malware rules for, anywhere in the target.
+  has_js_code: ["**/package.json", "**/*.js", "**/*.mjs", "**/*.cjs", "**/*.jsx", "**/*.ts", "**/*.mts",
+                "**/*.cts", "**/*.tsx"]
+  has_python_code: ["**/*.py", "**/pyproject.toml", "**/setup.cfg"]
+  has_go_code: ["**/*.go"]
   has_actions:
     - ".github/workflows/*.yml"
     - ".github/workflows/*.yaml"
@@ -66,6 +71,49 @@ policy:
     - tag: malware
   decide:
     - severity: high
+
+# Re-grade findings by rule before the verdict. An entry matches a finding when `check` (a
+# shell-style pattern) matches its check and any of `rules` matches its rule; it then sets
+# `severity` (if given) and adds `tags`. The last matching entry wins, so a later layer can
+# re-grade what this file sets. Entries from every layer add up.
+#
+# guarddog reports every rule hit as medium. The rules below show intent to harm (stealing
+# data, fetching and running code, hiding code, running code at install time, persistence),
+# so they are tagged malware and block. The other rules show only that code can do something
+# (read env vars or files, open sockets, spawn processes, minify, delete files) and stay
+# medium with no tag. guarddog-npm, -pypi and -go check the dependencies; the -code checks
+# scan the target's own source with the same rules.
+classify:
+  - check: "guarddog-*"
+    severity: high
+    tags: [malware]
+    rules:
+      - threat-network-exfiltration
+      - threat-network-exfil-sysinfo
+      - threat-network-exfil-messenger
+      - threat-network-dns-exfil
+      - threat-network-reverse-shell
+      - threat-process-download-exec
+      - threat-runtime-dynamic-loader
+      - threat-process-cryptomining
+      - threat-process-powershell-encoded
+      - threat-process-injection-dll
+      - threat-process-memory
+      - threat-process-hooks
+      - threat-npm-preinstall-script
+      - threat-npm-dependency-confusion
+      - threat-setup-network-in-install
+      - threat-setup-import-aliasing
+      - threat-runtime-obfuscation-base64exec
+      - threat-runtime-obfuscation-chr
+      - threat-runtime-obfuscation-dynamic-eval
+      - threat-runtime-obfuscation-hidden-code
+      - threat-runtime-obfuscation-import-exec
+      - threat-runtime-obfuscation-steganography
+      - threat-runtime-obfuscation-log-suppress
+      - threat-runtime-keylogging
+      - threat-runtime-self-propagation
+      - threat-filesystem-autostart
 
 # Findings to drop from the verdict; they still appear in the report with the reason.
 #   - {check: semgrep, rule: "python.lang.*", path: "tests/*", reason: "test code, never shipped"}

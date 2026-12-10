@@ -38,7 +38,7 @@ TOOL = "vet"
 PLACEHOLDERS = frozenset({"src", "out", "repo"})
 TARGET_FACTS = frozenset({"github_repo"})
 SKIP_DIRS = (".git", "node_modules")
-ADDITIVE_KEYS = ("suppress", "check_dirs")
+ADDITIVE_KEYS = ("suppress", "classify", "check_dirs")
 # Git never runs the target's hooks or fsmonitor command.
 GIT = ["git", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false"]
 URL_RE = re.compile(r"^(https?|ssh|git|file)://|^[\w.-]+@[\w.-]+:")
@@ -151,6 +151,22 @@ class Suppression:
 
 
 @dataclass(frozen=True)
+class Classification:
+    """Re-grades a check's findings by rule: sets the severity (if given) and adds tags."""
+
+    check: str
+    rules: tuple[str, ...]
+    severity: Severity | None = None
+    tags: tuple[str, ...] = ()
+
+    def matches(self, f: Finding) -> bool:
+        return fnmatch.fnmatchcase(f.check, self.check) and any(fnmatch.fnmatchcase(f.rule, r) for r in self.rules)
+
+    def apply(self, f: Finding) -> Finding:
+        return replace(f, severity=self.severity or f.severity, tags=tuple(dict.fromkeys((*f.tags, *self.tags))))
+
+
+@dataclass(frozen=True)
 class Policy:
     blocker: tuple[Matcher, ...]
     decide: tuple[Matcher, ...]
@@ -163,6 +179,7 @@ class Config:
     profiles: Mapping[str, tuple[str, ...]]
     facts: Mapping[str, tuple[str, ...]]
     policy: Policy
+    classify: tuple[Classification, ...]  # later layers first; the first match wins
     suppress: tuple[Suppression, ...]
     checks: Mapping[str, Check]
 
@@ -269,6 +286,19 @@ def parse_suppression(data, where: str) -> Suppression:
     return Suppression(**{k: expect(v, str, f"{where}.{k}") for k, v in data.items()})
 
 
+def parse_classification(data, where: str) -> Classification:
+    expect(data, dict, where)
+    no_unknown_keys(data, {"check", "rules", "severity", "tags"}, where)
+    if "check" not in data:
+        raise ConfigError(f"{where}: 'check' is required")
+    rules = str_list(data.get("rules", []), f"{where}.rules")
+    if not rules:
+        raise ConfigError(f"{where}: 'rules' needs at least one rule pattern")
+    return Classification(check=expect(data["check"], str, f"{where}.check"), rules=rules,
+                          severity=parse_severity(data["severity"], f"{where}.severity") if "severity" in data else None,
+                          tags=str_list(data.get("tags", []), f"{where}.tags"))
+
+
 CHECK_FIELDS: dict[str, type] = {"id": str, "stage": str, "kind": str, "when": list, "requires": list, "env": list,
                                  "run": list, "output": str, "parse": str, "timeout": int, "enabled": bool,
                                  "stdout": bool, "notes": str}
@@ -286,7 +316,7 @@ def validate_check_fragment(data, where: str) -> dict:
 
 
 LAYER_KEYS = {"data_dir": str, "timeout": int, "default_profile": str, "profiles": dict, "facts": dict,
-              "policy": dict, "suppress": list, "check_dirs": list, "checks": dict}
+              "policy": dict, "classify": list, "suppress": list, "check_dirs": list, "checks": dict}
 
 
 def read_layer(path: Path) -> dict:
@@ -306,6 +336,8 @@ def read_layer(path: Path) -> dict:
         parse_policy(data["policy"], f"{where}: policy")
     for i, entry in enumerate(data.get("suppress") or []):
         parse_suppression(entry, f"{where}: suppress[{i}]")
+    for i, entry in enumerate(data.get("classify") or []):
+        parse_classification(entry, f"{where}: classify[{i}]")
     for cid, frag in (data.get("checks") or {}).items():
         validate_check_fragment(frag, f"{where}: checks.{cid}")
     if "check_dirs" in data:
@@ -409,6 +441,7 @@ def load_config(extra: list[Path]) -> Config:
 
     return Config(data_dir=Path(merged["data_dir"]).expanduser(), default_profile=merged["default_profile"],
                   profiles=profiles, facts=facts, policy=parse_policy(merged["policy"], "policy"),
+                  classify=tuple(parse_classification(c, "classify") for c in reversed(merged.get("classify", []))),
                   suppress=tuple(parse_suppression(s, "suppress") for s in merged.get("suppress", [])),
                   checks=checks)
 
@@ -526,8 +559,28 @@ def tail(data: bytes | str | None) -> str:
     return "\n".join(text.strip().splitlines()[-TAIL_LINES:])
 
 
-def run_check(check: Check, ctx: Mapping[str, str], raw: Path, src: Path,
-              suppress: tuple[Suppression, ...]) -> CheckResult:
+def grade(findings: list[Finding], cfg: Config) -> tuple[list[Finding], list[Suppressed]]:
+    """Re-grade each finding (the last matching classify entry wins), then drop suppressed ones."""
+    kept, dropped = [], []
+    for f in findings:
+        f = next((c.apply(f) for c in cfg.classify if c.matches(f)), f)
+        rule = next((s for s in cfg.suppress if s.matches(f)), None)
+        if rule:
+            dropped.append(Suppressed(f, rule.reason))
+        else:
+            kept.append(f)
+    return kept, dropped
+
+
+def outcome(kept: list[Finding], dropped: list[Suppressed]) -> tuple[Status, str]:
+    real = [f for f in kept if f.severity is not Severity.INFO]
+    counts = ", ".join(f"{n} {s.value}" for s in Severity if (n := sum(f.severity is s for f in real)))
+    reason = "; ".join(part for part in (f"{len(real)} findings ({counts})" if real else "",
+                                         f"{len(dropped)} suppressed" if dropped else "") if part)
+    return (Status.FINDINGS if real else Status.PASS), reason
+
+
+def run_check(check: Check, ctx: Mapping[str, str], raw: Path, src: Path, cfg: Config) -> CheckResult:
     """Run one tool. Its status comes from its output file, not its exit code."""
     output = raw / check.output
     output.unlink(missing_ok=True)  # never read a stale result from an earlier run
@@ -554,19 +607,9 @@ def run_check(check: Check, ctx: Mapping[str, str], raw: Path, src: Path,
         findings = PARSERS[check.parse](output, check.id, src)
     except (ValueError, KeyError, TypeError, AttributeError, IndexError) as e:
         return done(Status.ERROR, f"could not parse {check.output}: {type(e).__name__}: {e}", stderr, gap=True)
-
-    kept, dropped = [], []
-    for f in findings:
-        rule = next((s for s in suppress if s.matches(f)), None)
-        if rule:
-            dropped.append(Suppressed(f, rule.reason))
-        else:
-            kept.append(f)
-    real = [f for f in kept if f.severity is not Severity.INFO]
-    counts = ", ".join(f"{n} {s.value}" for s in Severity if (n := sum(f.severity is s for f in real)))
-    reason = "; ".join(part for part in (f"{len(real)} findings ({counts})" if real else "",
-                                         f"{len(dropped)} suppressed" if dropped else "") if part)
-    return done(Status.FINDINGS if real else Status.PASS, reason, stderr, kept, dropped)
+    kept, dropped = grade(findings, cfg)
+    status, reason = outcome(kept, dropped)
+    return done(status, reason, stderr, kept, dropped)
 
 
 # --- parsers: tool output -> findings ---------------------------------------------------
@@ -655,7 +698,27 @@ def parse_scorecard(path: Path, check_id: str, src: Path) -> list[Finding]:
     return findings
 
 
-PARSERS: dict[str, Callable[[Path, str, Path], list[Finding]]] = {"sarif": parse_sarif, "scorecard": parse_scorecard}
+def parse_guarddog(path: Path, check_id: str, src: Path) -> list[Finding]:
+    """guarddog `scan --output-format json`: every rule hit is a medium finding. Which rules show
+    intent is decided by `classify` in vet.yaml, not here. A rule that failed to run is a note."""
+    doc = json.loads(path.read_text(encoding="utf-8"))
+    findings = []
+    for rule, hits in doc["results"].items():
+        if isinstance(hits, str):  # metadata rules report one message
+            findings.append(Finding(check_id, rule, Severity.MEDIUM, hits, ""))
+        for hit in hits if isinstance(hits, list) else ():
+            findings.append(Finding(check_id, rule, Severity.MEDIUM, hit.get("message") or rule, hit.get("location") or ""))
+    findings += [Finding(check_id, f"did-not-run:{rule}", Severity.INFO, f"guarddog rule {rule} did not run: {error}", "")
+                 for rule, error in (doc.get("errors") or {}).items()]
+    score = doc.get("risk_score") or {}
+    if "score" in score:
+        findings.append(Finding(check_id, "risk-score", Severity.INFO,
+                                f"guarddog risk score {score['score']}/10 ({score.get('label', '')})", ""))
+    return findings
+
+
+PARSERS: dict[str, Callable[[Path, str, Path], list[Finding]]] = {"sarif": parse_sarif, "scorecard": parse_scorecard,
+                                                                  "guarddog": parse_guarddog}
 
 
 # --- verdict and report -----------------------------------------------------------------
@@ -783,7 +846,7 @@ def cmd_run(args) -> int:
     ctx = {"src": str(target.src), "out": str(raw), "repo": target.repo or ""}
     results = []
     for check, skip in steps:
-        result = skip or run_check(check, ctx, raw, target.src, cfg.suppress)
+        result = skip or run_check(check, ctx, raw, target.src, cfg)
         print(f"vet: {check.id}: {result.status.value} {result.reason}".rstrip(), file=sys.stderr, flush=True)
         results.append(result)
     verdict = decide(results, cfg.policy)

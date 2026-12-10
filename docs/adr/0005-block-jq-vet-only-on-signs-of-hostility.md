@@ -19,7 +19,12 @@ high severity or worse (critical CVEs included) to `NEEDS_DECISION`.
 
 The `malware` tag marks evidence of intent, not capability. It comes from OSV
 malicious-package advisories (`MAL-` ids) and from scanner rules that `vet.yaml` lists as
-intent signals.
+intent signals under `classify:`. guarddog's rules are the first such list: hits on rules for
+exfiltration, download-and-execute, code hiding, install-time code and persistence are tagged
+`malware`. Rules that only show what code can do (read env vars, open sockets, spawn
+processes) stay medium. The list is one `classify` entry for `guarddog-*`, so it applies to
+both guarddog's dependency checks and its scans of the target's own code. A later config layer
+can re-grade any rule.
 
 ## Consequences
 

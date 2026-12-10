@@ -1,0 +1,18 @@
+# Malware heuristics on the target's own JavaScript and TypeScript source, using guarddog's npm rules.
+# guarddog-npm looks at the dependencies; this looks at the code the author wrote. Which rule
+# hits count as malware is set by `classify` in vet.yaml.
+stage: static
+kind: tool
+when: [has_js_code]
+requires: [uvx]
+run: [uvx, -q, --python, "3.12", guarddog@3.2.0, npm, scan, "{src}", --output-format, json]
+stdout: true
+output: guarddog-npm-code.json
+parse: guarddog
+timeout: 1800
+notes: >-
+  guarddog 3.2.0 via uvx on Python 3.12, `scan` on the local clone, JSON (guarddog has no
+  SARIF for scan). It reads every file under the target except folders it skips by name (test,
+  tests, dist, build, migrations, .github, venv), inside its own network-blocking sandbox. It
+  downloads a list of popular package names from packages.ecosyste.ms for its typosquatting
+  rule; nothing about the target is sent.
