@@ -764,7 +764,9 @@ def parse_guarddog(path: Path, check_id: str, src: Path) -> list[Finding]:
         if isinstance(hits, str):  # metadata rules report one message
             findings.append(Finding(check_id, rule, Severity.MEDIUM, hits, ""))
         for hit in hits if isinstance(hits, list) else ():
-            findings.append(Finding(check_id, rule, Severity.MEDIUM, hit.get("message") or rule, hit.get("location") or ""))
+            matched = " ".join(str(hit.get("match") or "").split())
+            message = (hit.get("message") or rule) + (f" (matched: {matched[:120]})" if matched else "")
+            findings.append(Finding(check_id, rule, Severity.MEDIUM, message, hit.get("location") or ""))
     findings += [Finding(check_id, f"did-not-run:{rule}", Severity.INFO, f"guarddog rule {rule} did not run: {error}", "")
                  for rule, error in (doc.get("errors") or {}).items()]
     score = doc.get("risk_score") or {}

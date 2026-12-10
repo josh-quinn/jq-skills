@@ -19,12 +19,20 @@ high severity or worse (critical CVEs included) to `NEEDS_DECISION`.
 
 The `malware` tag marks evidence of intent, not capability. It comes from OSV
 malicious-package advisories (`MAL-` ids) and from scanner rules that `vet.yaml` lists as
-intent signals under `classify:`. guarddog's rules are the first such list: hits on rules for
-exfiltration, download-and-execute, code hiding, install-time code and persistence are tagged
-`malware`. Rules that only show what code can do (read env vars, open sockets, spawn
-processes) stay medium. The list is one `classify` entry for `guarddog-*`, so it applies to
-both guarddog's dependency checks and its scans of the target's own code. A later config layer
-can re-grade any rule.
+intent signals under `classify:`. guarddog's rules are the first such list, in three tiers:
+
+- **malware** (high, blocks): rules whose patterns are specific to attacks, such as system
+  info sent out, messenger webhooks, DNS exfiltration, reverse shells, code downloaded and
+  loaded at run time, eval of self-decoding payloads, install-time code, keyloggers and worms.
+- **decide** (high, no tag): rules named for intent whose patterns are plain substrings. Real
+  runs on three legitimate repositories hit them in ordinary code: documentation IP addresses
+  in tests, `.bashrc` in a test string, Go's `Exec(`, minified vendored bundles, and any
+  `downloadFile(` call.
+- **capability** (medium, the default): rules that only show what code can do, such as
+  reading env vars, opening sockets or spawning processes.
+
+Each tier is one `classify` entry for `guarddog-*`, so it applies to guarddog's dependency
+checks and to its scans of the target's own code. A later config layer can re-grade any rule.
 
 ## Consequences
 

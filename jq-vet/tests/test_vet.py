@@ -366,7 +366,8 @@ def test_guarddog_code_scan_tags_intent_rules_as_malware_and_leaves_capabilities
     results = run_shipped(tmp_path, src, "guarddog-npm-code")
     r = by_check(results)["guarddog-npm-code"]
     grades = graded(r)
-    assert grades["threat-runtime-obfuscation-base64exec"] == ("high", True)
+    assert grades["threat-network-exfil-sysinfo"] == ("high", True)
+    assert grades["threat-runtime-obfuscation-base64exec"] == ("high", False)  # also matches Go's `Exec(`
     assert grades["capability-network-outbound"] == ("medium", False)
     assert grades["threat-runtime-environment-read"] == ("medium", False)  # a capability, not intent
     assert grades["typosquatting"] == ("medium", False)
@@ -375,25 +376,38 @@ def test_guarddog_code_scan_tags_intent_rules_as_malware_and_leaves_capabilities
     assert grades["did-not-run:threat-runtime-keylogging"] == ("info", False)  # noted, not flagged
     base64 = next(f for f in r["findings"] if f["rule"] == "threat-runtime-obfuscation-base64exec")
     assert base64["location"] == "lib/run.js:3"
+    assert "matched: eval(" in base64["message"]  # the evidence, not only the rule's description
     assert results["verdict"] == "DO_NOT_USE"
+
+
+def guarddog_sarif(*rules: str) -> str:
+    return json.dumps({"version": "2.1.0", "runs": [{"tool": {"driver": {"name": "GuardDog", "rules": [
+        {"id": r, "defaultConfiguration": {"level": "warning"}} for r in rules]}},
+        "results": [{"ruleId": r, "level": "warning", "message": {"text": f"evil-dep: {r}"}} for r in rules]}]})
 
 
 def test_guarddog_dependency_hits_on_intent_rules_are_malware_too(tmp_path, src, isolated):
     write(src, "package.json", "{}")
-    sarif = {"version": "2.1.0", "runs": [{"tool": {"driver": {"name": "GuardDog", "rules": [
-        {"id": "threat-process-download-exec", "defaultConfiguration": {"level": "warning"}}]}},
-        "results": [{"ruleId": "threat-process-download-exec", "level": "warning",
-                     "message": {"text": "evil-dep fetches a script and runs it"}}]}]}
-    stub(isolated, "uvx", f"printf '%s' '{json.dumps(sarif)}'")
+    stub(isolated, "uvx", f"printf '%s' '{guarddog_sarif('threat-runtime-dynamic-loader')}'")
     results = run_shipped(tmp_path, src, "guarddog-npm")
-    assert graded(by_check(results)["guarddog-npm"]) == {"threat-process-download-exec": ("high", True)}
+    assert graded(by_check(results)["guarddog-npm"]) == {"threat-runtime-dynamic-loader": ("high", True)}
     assert results["verdict"] == "DO_NOT_USE"
+
+
+def test_guarddog_download_exec_needs_a_decision_but_does_not_block(tmp_path, src, isolated):
+    # guarddog 3.2.0's rule also matches any `downloadFile(` call (a case-insensitive PowerShell
+    # pattern), so on its own it is not evidence of intent.
+    write(src, "package.json", "{}")
+    stub(isolated, "uvx", f"printf '%s' '{guarddog_sarif('threat-process-download-exec')}'")
+    results = run_shipped(tmp_path, src, "guarddog-npm")
+    assert graded(by_check(results)["guarddog-npm"]) == {"threat-process-download-exec": ("high", False)}
+    assert results["verdict"] == "NEEDS_DECISION"
 
 
 def test_a_config_layer_can_reclassify_a_rule_and_later_layers_win(tmp_path, src, isolated):
     write(src, "index.js", "x")
     stub(isolated, "uvx", f"cat {GUARDDOG_SCAN}")
-    cfg = layer(tmp_path, {"classify": [{"check": "guarddog-npm-code", "rules": ["threat-runtime-obfuscation-*"],
+    cfg = layer(tmp_path, {"classify": [{"check": "guarddog-npm-code", "rules": ["threat-*"],
                                          "severity": "low", "tags": ["reviewed"]}]})
     results = run_shipped(tmp_path, src, "guarddog-npm-code", "--config", str(cfg))
     r = by_check(results)["guarddog-npm-code"]

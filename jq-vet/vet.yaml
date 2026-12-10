@@ -80,23 +80,26 @@ policy:
 # `severity` (if given) and adds `tags`. The last matching entry wins, so a later layer can
 # re-grade what this file sets. Entries from every layer add up.
 #
-# guarddog reports every rule hit as medium. The rules below show intent to harm (stealing
-# data, fetching and running code, hiding code, running code at install time, persistence),
-# so they are tagged malware and block. The other rules show only that code can do something
-# (read env vars or files, open sockets, spawn processes, minify, delete files) and stay
-# medium with no tag. guarddog-npm, -pypi and -go check the dependencies; the -code checks
-# scan the target's own source with the same rules.
+# guarddog reports every rule hit as medium. The first entry lists rules that show intent to
+# harm (stealing data, fetching and running code, hiding code, running code at install time,
+# worms, keyloggers), so they are tagged malware and block. The second lists rules that point
+# at intent but match plain substrings that ordinary code also has, so they need a decision:
+# in real runs they fired on documentation IP addresses in tests (network-exfiltration),
+# `.bashrc` in a test string (filesystem-autostart), Go's `Exec(` (base64exec), `Eval(` in a
+# test (steganography), minified vendored bundles (log-suppress) and any `downloadFile(` call
+# (download-exec, through a case-insensitive PowerShell pattern). All other rules show only
+# that code can do something (read env vars or files, open sockets, spawn processes, minify,
+# delete files) and stay medium with no tag. guarddog-npm, -pypi and -go check the
+# dependencies; the -code checks scan the target's own source with the same rules.
 classify:
   - check: "guarddog-*"
     severity: high
     tags: [malware]
     rules:
-      - threat-network-exfiltration
       - threat-network-exfil-sysinfo
       - threat-network-exfil-messenger
       - threat-network-dns-exfil
       - threat-network-reverse-shell
-      - threat-process-download-exec
       - threat-runtime-dynamic-loader
       - threat-process-cryptomining
       - threat-process-powershell-encoded
@@ -107,15 +110,20 @@ classify:
       - threat-npm-dependency-confusion
       - threat-setup-network-in-install
       - threat-setup-import-aliasing
-      - threat-runtime-obfuscation-base64exec
       - threat-runtime-obfuscation-chr
       - threat-runtime-obfuscation-dynamic-eval
       - threat-runtime-obfuscation-hidden-code
       - threat-runtime-obfuscation-import-exec
-      - threat-runtime-obfuscation-steganography
-      - threat-runtime-obfuscation-log-suppress
       - threat-runtime-keylogging
       - threat-runtime-self-propagation
+  - check: "guarddog-*"
+    severity: high
+    rules:
+      - threat-network-exfiltration
+      - threat-process-download-exec
+      - threat-runtime-obfuscation-base64exec
+      - threat-runtime-obfuscation-steganography
+      - threat-runtime-obfuscation-log-suppress
       - threat-filesystem-autostart
 
 # Findings to drop from the verdict; they still appear in the report with the reason.
