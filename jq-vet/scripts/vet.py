@@ -43,6 +43,7 @@ ADDITIVE_KEYS = ("suppress", "classify", "check_dirs")
 GIT = ["git", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false"]
 URL_RE = re.compile(r"^(https?|ssh|git|file)://|^[\w.-]+@[\w.-]+:")
 GITHUB_RE = re.compile(r"github\.com[/:]([\w.-]+)/([\w.-]+?)(?:\.git)?/?$")
+PACKAGE_RE = re.compile(r"(?<![\w@./-])((?:@[\w.-]+/)?\w[\w./-]*@v?\d[\w.+-]*)")
 TAIL_LINES = 20
 REPORT_LIMIT = 50
 
@@ -121,6 +122,19 @@ class Finding:
     message: str
     location: str
     tags: tuple[str, ...] = ()
+    package: str = ""  # name@version, for findings about a dependency
+    aliases: tuple[str, ...] = ()  # other ids for the same advisory (CVE, GHSA)
+
+
+@dataclass(frozen=True)
+class Merged:
+    """One problem as reported by one or more checks: the same advisory (by id or alias) for the
+    same package. `finding` carries the worst severity and every tag."""
+
+    finding: Finding
+    checks: tuple[str, ...]
+    ids: tuple[str, ...]
+    locations: tuple[str, ...]
 
 
 @dataclass(frozen=True)
@@ -686,7 +700,11 @@ def parse_sarif(path: Path, check_id: str, src: Path) -> list[Finding]:
                 severity, tags = Severity.CRITICAL, (*tags, "malware")
             message = ((res.get("message") or {}).get("text")
                        or (rule.get("shortDescription") or {}).get("text") or rule_id)
-            findings.append(Finding(check_id, rule_id, severity, message.strip(), sarif_location(res, src), tags))
+            texts = [message, *((loc.get("message") or {}).get("text") or "" for loc in res.get("locations") or [])]
+            package = next((m[1] for t in texts if (m := PACKAGE_RE.search(t))), "")
+            aliases = tuple(str(a) for a in rule.get("deprecatedIds") or [] if a != rule_id)
+            findings.append(Finding(check_id, rule_id, severity, message.strip(), sarif_location(res, src), tags,
+                                    package, aliases))
     return findings
 
 
@@ -732,8 +750,34 @@ PARSERS: dict[str, Callable[[Path, str, Path], list[Finding]]] = {"sarif": parse
 # --- verdict and report -----------------------------------------------------------------
 
 
+def merge_findings(results: list[CheckResult]) -> list[Merged]:
+    """Fold reports of the same advisory for the same package into one entry, worst first.
+    Findings without a package are never merged."""
+    groups: list[list[Finding]] = []
+    by_package: dict[str, list[tuple[set[str], list[Finding]]]] = {}
+    for f in (f for r in results for f in r.findings):
+        if not f.package:
+            groups.append([f])
+            continue
+        ids = {f.rule, *f.aliases}
+        clusters = by_package.setdefault(f.package.lower(), [])
+        hit = [c for c in clusters if c[0] & ids]
+        clusters[:] = [c for c in clusters if not c[0] & ids]
+        clusters.append((ids.union(*(c[0] for c in hit)), [*(g for c in hit for g in c[1]), f]))
+    groups += [members for clusters in by_package.values() for _, members in clusters]
+    merged = []
+    for members in groups:
+        worst = max(members, key=lambda f: RANK[f.severity])
+        tags = tuple(dict.fromkeys(t for f in members for t in f.tags))
+        merged.append(Merged(finding=replace(worst, tags=tags),
+                             checks=tuple(dict.fromkeys(sorted(f.check for f in members))),
+                             ids=tuple(dict.fromkeys(i for f in members for i in (f.rule, *f.aliases))),
+                             locations=tuple(dict.fromkeys(f.location for f in members if f.location))))
+    return sorted(merged, key=lambda m: -RANK[m.finding.severity])
+
+
 def decide(results: list[CheckResult], policy: Policy) -> Verdict:
-    live = [f for r in results for f in r.findings]
+    live = [m.finding for m in merge_findings(results)]
     if any(m.matches(f) for m in policy.blocker for f in live):
         return Verdict.DO_NOT_USE
     if any(m.matches(f) for m in policy.decide for f in live):
@@ -753,6 +797,21 @@ def finding_line(f: Finding) -> str:
     return f"- [{f.severity.value}] {f.check} `{f.rule}`{where}: {message[:300]}"
 
 
+def merged_line(m: Merged) -> str:
+    f = m.finding
+    also = f" (also {', '.join(i for i in m.ids if i != f.rule)})" if len(m.ids) > 1 else ""
+    package = f" in {f.package}" if f.package else ""
+    where = f" ({', '.join(m.locations[:3])}{', ...' if len(m.locations) > 3 else ''})" if m.locations else ""
+    message = " ".join(f.message.split())
+    return f"- [{f.severity.value}] {', '.join(m.checks)} `{f.rule}`{also}{package}{where}: {message[:300]}"
+
+
+def merged_json(m: Merged) -> dict:
+    f = m.finding
+    return {"rule": f.rule, "ids": m.ids, "package": f.package, "severity": f.severity, "tags": f.tags,
+            "checks": m.checks, "locations": m.locations, "message": f.message}
+
+
 def capped(lines: list[str], what: str) -> list[str]:
     if len(lines) <= REPORT_LIMIT:
         return lines
@@ -761,17 +820,20 @@ def capped(lines: list[str], what: str) -> list[str]:
 
 def render_report(target: Target, profile: str, facts: Mapping[str, bool], results: list[CheckResult],
                   verdict: Verdict, policy: Policy, when: str) -> str:
-    live = sorted((f for r in results for f in r.findings), key=lambda f: -RANK[f.severity])
-    blockers = [f for f in live if any(m.matches(f) for m in policy.blocker)]
-    decide_ = [f for f in live if f not in blockers and any(m.matches(f) for m in policy.decide)]
-    info = [f for f in live if f.severity is Severity.INFO]
+    merged = merge_findings(results)
+    blockers = [m for m in merged if any(p.matches(m.finding) for p in policy.blocker)]
+    decide_ = [m for m in merged if m not in blockers and any(p.matches(m.finding) for p in policy.decide)]
+    info = [m for m in merged if m.finding.severity is Severity.INFO]
+    raw_count = sum(f.severity is not Severity.INFO for r in results for f in r.findings)
     gaps = [r for r in results if r.gap]
     lines = [f"# jq-vet verdict: {verdict.value}", "", VERDICT_TEXT[verdict], "",
              f"- Target: `{target.spec}`" + (f" at `{target.sha}`" if target.sha else ""),
              f"- Profile: {profile}; run {when}",
-             "- Facts: " + ", ".join(f"{k}={'yes' if v else 'no'}" for k, v in facts.items()), ""]
-    lines += ["## Blockers", "", *(capped([finding_line(f) for f in blockers], "blockers") or ["None."]), ""]
-    lines += ["## Needs a decision", "", *(capped([finding_line(f) for f in decide_], "findings") or ["None."]), ""]
+             "- Facts: " + ", ".join(f"{k}={'yes' if v else 'no'}" for k, v in facts.items()),
+             f"- {raw_count} findings from all checks, {len(merged) - len(info)} after merging duplicates "
+             "(the same advisory for the same package, from any check)", ""]
+    lines += ["## Blockers", "", *(capped([merged_line(m) for m in blockers], "blockers") or ["None."]), ""]
+    lines += ["## Needs a decision", "", *(capped([merged_line(m) for m in decide_], "findings") or ["None."]), ""]
     lines += ["## Checks", "", "| Check | Stage | Status | Reason | Seconds |", "|---|---|---|---|---|"]
     lines += [f"| {r.check} | {r.stage} | {r.status.value} | {r.reason or '-'} | {r.duration_s} |" for r in results]
     lines += ["", "## Coverage gaps", ""]
@@ -779,7 +841,7 @@ def render_report(target: Target, profile: str, facts: Mapping[str, bool], resul
                                                           if r.stderr_tail and r.status is not Status.SKIPPED else "")
               for r in gaps] or ["None: every applicable check ran."]
     if info:
-        lines += ["", "## Information", "", *capped([finding_line(f) for f in info], "notes")]
+        lines += ["", "## Information", "", *capped([merged_line(m) for m in info], "notes")]
     suppressed = [s for r in results for s in r.suppressed]
     lines += ["", "## Suppressed", ""]
     lines += capped([f"{finding_line(s.finding)}\n  - suppressed: {s.reason}" for s in suppressed], "suppressions") or ["None."]
@@ -860,7 +922,8 @@ def cmd_run(args) -> int:
     verdict = decide(results, cfg.policy)
     doc = {"target": target.spec, "source": str(target.src), "sha": target.sha, "repo": target.repo,
            "profile": profile, "started": started, "facts": facts, "verdict": verdict.value,
-           "results": [asdict(r) for r in results]}
+           "results": [asdict(r) for r in results],
+           "merged_findings": [merged_json(m) for m in merge_findings(results)]}
     (out / "results.json").write_text(to_json(doc) + "\n", encoding="utf-8")
     report = out / "report.md"
     report.write_text(render_report(target, profile, facts, results, verdict, cfg.policy, started), encoding="utf-8")

@@ -424,6 +424,53 @@ def test_code_scan_checks_follow_the_languages_in_the_target(tmp_path, src, caps
     assert (plan["guarddog-pypi-code"]["status"], plan["guarddog-pypi-code"]["reason"]) == ("NA", "needs has_python_code")
 
 
+# --- duplicates across checks -------------------------------------------------------
+
+
+def osv_like(rule: str, aliases: list[str], package: str, score: str) -> str:
+    return json.dumps({"version": "2.1.0", "runs": [{"tool": {"driver": {"name": "osv", "rules": [
+        {"id": rule, "deprecatedIds": aliases, "properties": {"security-severity": score}}]}}, "results": [
+        {"ruleId": rule, "ruleIndex": 0, "message": {"text": f"Package '{package}' is vulnerable to '{rule}'."},
+         "locations": [{"physicalLocation": {"artifactLocation": {"uri": "bun.lock"}}}]}]}]})
+
+
+def trivy_like(hits: list[tuple[str, str, str]]) -> str:
+    """hits: (rule id, package@version, CVSS score). trivy names the package only in the location message."""
+    return json.dumps({"version": "2.1.0", "runs": [{"tool": {"driver": {"name": "trivy", "rules": [
+        {"id": rule, "properties": {"security-severity": score}} for rule, _, score in hits]}}, "results": [
+        {"ruleId": rule, "ruleIndex": i, "message": {"text": f"Package: {pkg.split('@')[0]}\nInstalled Version: {pkg.split('@')[1]}"},
+         "locations": [{"physicalLocation": {"artifactLocation": {"uri": "bun.lock"}, "region": {"startLine": 49}},
+                        "message": {"text": f"bun.lock: {pkg}"}}]} for i, (rule, pkg, _) in enumerate(hits)]}]})
+
+
+def test_the_same_advisory_for_the_same_package_from_two_checks_is_reported_once(tmp_path, src, isolated):
+    stub(isolated, "osv-stub", f"printf '%s' '{osv_like('CVE-2026-1', ['CVE-2026-1', 'GHSA-aaaa-bbbb-cccc'], 'axios@1.16.0', '7.5')}' > \"$1\"")
+    # trivy knows this advisory only by its GHSA id, rates it critical, and also has the same CVE id
+    # for a different package, which must stay a separate entry.
+    hits = [("GHSA-aaaa-bbbb-cccc", "axios@1.16.0", "9.1"), ("CVE-2026-1", "follow-redirects@1.16.0", "7.0")]
+    stub(isolated, "trivy-stub", f"printf '%s' '{trivy_like(hits)}' > \"$1\"")
+    _, results, out = run_vet(tmp_path, src, {"osv": tool("osv-stub", "osv.sarif"), "trivy": tool("trivy-stub", "trivy.sarif")})
+    rs = by_check(results)
+    assert len(rs["osv"]["findings"]) == 1 and len(rs["trivy"]["findings"]) == 2  # raw results intact
+    merged = {(m["package"], tuple(m["checks"])): m for m in results["merged_findings"]}
+    assert set(merged) == {("axios@1.16.0", ("osv", "trivy")), ("follow-redirects@1.16.0", ("trivy",))}
+    axios = merged[("axios@1.16.0", ("osv", "trivy"))]
+    assert axios["severity"] == "critical"  # the worst report wins
+    assert set(axios["ids"]) == {"CVE-2026-1", "GHSA-aaaa-bbbb-cccc"}
+    report = (out / "report.md").read_text()
+    decide_section = report.split("## Needs a decision")[1].split("##")[0]
+    entries = [line for line in decide_section.splitlines() if line.startswith("- [")]
+    assert len(entries) == 2
+    assert any("osv, trivy" in line and "axios@1.16.0" in line for line in entries)
+    assert "3 findings from all checks, 2 after merging duplicates" in report
+
+
+def test_findings_without_a_package_are_never_merged(tmp_path, src, isolated):
+    stub(isolated, "finds", f"printf '%s' '{HIGH_SARIF}' > \"$1\"")
+    _, results, _ = run_vet(tmp_path, src, {"a": tool("finds", "a.sarif"), "b": tool("finds", "b.sarif")})
+    assert sorted(m["checks"] for m in results["merged_findings"]) == [["a"], ["b"]]
+
+
 # --- verdict --------------------------------------------------------------------
 
 
