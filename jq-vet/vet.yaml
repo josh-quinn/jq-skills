@@ -1,0 +1,80 @@
+# jq-vet built-in defaults. Every key here can be changed by a later layer:
+#   this file <- $TOOLS_CONFIG/vet/config.yaml (default ~/.config/jq-tools) <- each --config FILE
+#   <- command-line flags.
+# Dicts merge key by key; `suppress` and `check_dirs` lists add up across layers; any other
+# list is replaced by the later layer.
+
+# Runs go to <data_dir>/vet/<target>/<date>/ unless --out is given.
+data_dir: ~/.local/share/jq-tools
+
+# Seconds a check may run before it is stopped and marked TIMEOUT. A check can set its own.
+timeout: 900
+
+# A profile is the list of stages it runs. A check's stage must be one of these.
+default_profile: quick
+profiles:
+  quick: [static]
+  full: [reputation, static]
+
+# Facts a check can require in `when`. Each fact is true when any of its globs matches a file
+# under the target. Globs are relative to the target root: `*` and `?` stay inside one folder,
+# `**/` matches any number of folders, and a glob with no folder matches the root only.
+# Files under .git/ and node_modules/ are ignored unless the glob names that folder.
+# github_repo is also available: the target is a GitHub URL or a clone whose origin is GitHub.
+facts:
+  has_lockfile:
+    - "**/package-lock.json"
+    - "**/npm-shrinkwrap.json"
+    - "**/yarn.lock"
+    - "**/pnpm-lock.yaml"
+    - "**/bun.lock"
+    - "**/go.mod"
+    - "**/Cargo.lock"
+    - "**/poetry.lock"
+    - "**/uv.lock"
+    - "**/Pipfile.lock"
+    - "**/pdm.lock"
+    - "**/requirements*.txt"
+    - "**/Gemfile.lock"
+    - "**/composer.lock"
+    - "**/pubspec.lock"
+    - "**/mix.lock"
+    - "**/gradle.lockfile"
+    - "**/pom.xml"
+    - "**/packages.lock.json"
+  # guarddog verify reads one manifest at the root, so these facts look at the root only.
+  has_npm_pkg: [package.json]
+  has_python_pkg: [requirements.txt]
+  has_go_module: [go.mod]
+  has_actions:
+    - ".github/workflows/*.yml"
+    - ".github/workflows/*.yaml"
+    - "**/action.yml"
+    - "**/action.yaml"
+
+# How findings become a verdict. A matcher matches a finding when every key it names matches:
+#   severity: this level or worse (critical > high > medium > low > info)
+#   tag: one of the finding's tags         check / rule: shell-style pattern (MAL-*)
+# Any blocker match -> DO_NOT_USE; else any decide match -> NEEDS_DECISION; else any check that
+# should have run but could not (error, timeout, tool or env var missing) -> CANT_TELL;
+# else NO_ISSUES_FOUND.
+policy:
+  blocker:
+    - tag: malware
+    - severity: critical
+  decide:
+    - severity: high
+
+# Findings to drop from the verdict; they still appear in the report with the reason.
+#   - {check: semgrep, rule: "python.lang.*", path: "tests/*", reason: "test code, never shipped"}
+# check and reason are required; rule and path are shell-style patterns (path matches the
+# finding's location, file:line).
+suppress: []
+
+# More folders of check files (one <id>.yaml per check), relative to the config file that
+# lists them. The built-in checks/ folder is always loaded.
+check_dirs: []
+
+# Per-check overrides by id, merged onto the check's file, e.g. {semgrep: {enabled: false}}.
+# A full definition here adds a new check without a file.
+checks: {}

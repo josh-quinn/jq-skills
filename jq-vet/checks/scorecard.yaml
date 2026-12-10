@@ -1,0 +1,15 @@
+# OpenSSF Scorecard: how the project is run (reviews, branch protection, dangerous workflows).
+# Reads the GitHub API, so it needs a token; nothing from the target is run.
+stage: reputation
+kind: tool
+when: [github_repo]
+requires: [scorecard]
+env: [GITHUB_TOKEN]
+run: [scorecard, "--repo={repo}", --format=json, --show-details, "--output={out}/scorecard.json"]
+output: scorecard.json
+parse: scorecard
+timeout: 600
+notes: >-
+  Tested with scorecard 5.7.0 (brew install scorecard). A check scoring 3 or less is a medium
+  finding; Dangerous-Workflow or Binary-Artifacts scoring 3 or less is high. The aggregate score
+  is reported as an info finding.

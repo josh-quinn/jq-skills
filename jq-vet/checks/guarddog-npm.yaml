@@ -1,0 +1,14 @@
+# Malicious-package heuristics on the npm dependencies listed in the root package.json.
+stage: static
+kind: tool
+when: [has_npm_pkg]
+requires: [uvx]
+run: [uvx, -q, --python, "3.12", guarddog@3.2.0, npm, verify, "{src}/package.json", --output-format, sarif]
+stdout: true
+output: guarddog-npm.sarif
+parse: sarif
+timeout: 1800
+notes: >-
+  guarddog 3.2.0 via uvx on Python 3.12 (its pygit2 dependency has no wheel for newer
+  Pythons). Downloads each dependency from the npm registry to inspect it; runs none of it.
+  guarddog writes SARIF to stdout only.

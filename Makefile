@@ -3,13 +3,13 @@
 PY = uv run --no-project --with pyyaml --with pytest
 
 test:
-	$(PY) pytest -q jq-privacy-common/tests jq-privacy-sandbox/tests jq-openssf-common/tests jq-repo-setup/tests
+	$(PY) pytest -q jq-privacy-common/tests jq-privacy-sandbox/tests jq-openssf-common/tests jq-repo-setup/tests jq-vet/tests
 	zsh jq-repo-setup/tests/test-git-init-prompt.zsh
 	sh jq-repo-setup/tests/test-install-shell.sh
 
 # Line coverage of the helper scripts (the number to quote for the OpenSSF test_most criterion).
 coverage:
-	uv run -q --no-project --with pyyaml --with pytest --with pytest-cov pytest -q jq-privacy-common/tests jq-privacy-sandbox/tests jq-openssf-common/tests jq-repo-setup/tests --cov=jq-privacy-common/scripts --cov=jq-privacy-sandbox/scripts --cov=jq-privacy-sandbox/assets --cov=jq-openssf-common/scripts --cov=jq-repo-setup/scripts --cov-report=term
+	uv run -q --no-project --with pyyaml --with pytest --with pytest-cov pytest -q jq-privacy-common/tests jq-privacy-sandbox/tests jq-openssf-common/tests jq-repo-setup/tests jq-vet/tests --cov=jq-privacy-common/scripts --cov=jq-privacy-sandbox/scripts --cov=jq-privacy-sandbox/assets --cov=jq-openssf-common/scripts --cov=jq-repo-setup/scripts --cov=jq-vet/scripts --cov-report=term
 	@rm -f .coverage
 
 lint:

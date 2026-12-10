@@ -1,0 +1,13 @@
+{
+  "date": "2026-12-10T00:00:00Z",
+  "repo": {"name": "github.com/example/tool", "commit": "0123456789abcdef"},
+  "scorecard": {"version": "v5.7.0"},
+  "score": 4.2,
+  "checks": [
+    {"name": "Maintained", "score": 10, "reason": "30 commits in the last 90 days"},
+    {"name": "Code-Review", "score": 3, "reason": "few changes were reviewed"},
+    {"name": "Dangerous-Workflow", "score": 0, "reason": "dangerous workflow patterns detected"},
+    {"name": "Binary-Artifacts", "score": 9, "reason": "one binary"},
+    {"name": "Fuzzing", "score": -1, "reason": "internal error"}
+  ]
+}

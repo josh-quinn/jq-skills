@@ -1,0 +1,449 @@
+import json
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+import yaml
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+import vet  # noqa: E402
+
+FIXTURES = Path(__file__).resolve().parent / "fixtures"
+CLEAN_SARIF = '{"version": "2.1.0", "runs": [{"tool": {"driver": {"name": "stub"}}, "results": []}]}'
+HIGH_SARIF = json.dumps({"version": "2.1.0", "runs": [{"tool": {"driver": {"name": "stub"}}, "results": [
+    {"ruleId": "R1", "level": "error", "message": {"text": "bad thing"},
+     "locations": [{"physicalLocation": {"artifactLocation": {"uri": "src/app.js"}, "region": {"startLine": 3}}}]}]}]})
+
+
+@pytest.fixture(autouse=True)
+def isolated(tmp_path, monkeypatch):
+    """No real config, no real scanners, no tokens: only the stubs a test writes are on PATH."""
+    monkeypatch.setenv("TOOLS_CONFIG", str(tmp_path / "jq-tools"))
+    monkeypatch.delenv("GITHUB_TOKEN", raising=False)
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    monkeypatch.setenv("PATH", f"{bindir}:/usr/bin:/bin")
+    return bindir
+
+
+@pytest.fixture
+def src(tmp_path):
+    d = tmp_path / "target"
+    d.mkdir()
+    return d
+
+
+def write(base: Path, rel: str, text: str = "") -> Path:
+    p = base / rel
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(text, encoding="utf-8")
+    return p
+
+
+def stub(bindir: Path, name: str, body: str) -> None:
+    p = bindir / name
+    p.write_text("#!/bin/sh\n" + body + "\n", encoding="utf-8")
+    p.chmod(0o755)
+
+
+def layer(tmp_path: Path, data: dict, name: str = "layer.yaml") -> Path:
+    return write(tmp_path, name, yaml.safe_dump(data))
+
+
+def tool(cmd: str, output: str = "out.sarif", **extra) -> dict:
+    """An inline check that runs a stub as `<cmd> <output path> <src>`."""
+    return {"stage": "static", "kind": "tool", "run": [cmd, "{out}/" + output, "{src}"],
+            "output": output, "parse": "sarif", "requires": [cmd], **extra}
+
+
+def run_vet(tmp_path, src, checks: dict, *args, extra: dict | None = None):
+    """Run only the given inline checks; return (exit code, results.json, out dir)."""
+    cfg = layer(tmp_path, {"checks": checks, **(extra or {})})
+    out = tmp_path / "out"
+    code = vet.main(["run", str(src), "--out", str(out), "--config", str(cfg),
+                     "--only", ",".join(checks), *args])
+    results = json.loads((out / "results.json").read_text()) if (out / "results.json").exists() else None
+    return code, results, out
+
+
+def by_check(results: dict) -> dict:
+    return {r["check"]: r for r in results["results"]}
+
+
+def dry_plan(tmp_path, src, capsys, *args) -> dict:
+    assert vet.main(["run", str(src), "--dry-run", "--json", *args]) == 0
+    doc = json.loads(capsys.readouterr().out)
+    return doc
+
+
+# --- facts --------------------------------------------------------------------
+
+
+def test_facts_come_from_globs_and_skip_node_modules_and_git_unless_named(tmp_path, src, capsys):
+    write(src, "package-lock.json", "{}")
+    write(src, ".github/workflows/ci.yml", "on: push")
+    write(src, "node_modules/dep/go.mod", "module x")
+    write(src, ".git/hidden.txt")
+    write(src, "node_modules/dep/marker.txt")
+    cfg = layer(tmp_path, {"facts": {"has_marker": ["**/marker.txt"],
+                                     "has_nm_marker": ["node_modules/**/marker.txt"],
+                                     "has_git_hidden": ["**/hidden.txt"]}})
+    doc = dry_plan(tmp_path, src, capsys, "--config", str(cfg))
+    facts = doc["facts"]
+    assert facts["has_lockfile"] is True
+    assert facts["has_actions"] is True
+    assert facts["has_go_module"] is False  # only inside node_modules
+    assert facts["has_marker"] is False
+    assert facts["has_nm_marker"] is True
+    assert facts["has_git_hidden"] is False
+    assert facts["github_repo"] is False
+
+
+def test_github_repo_fact_and_repo_placeholder_come_from_a_clones_origin(tmp_path, src, isolated):
+    subprocess.run(["git", "init", "-q", str(src)], check=True)
+    subprocess.run(["git", "-C", str(src), "remote", "add", "origin", "git@github.com:example/tool.git"], check=True)
+    stub(isolated, "echo-repo", 'printf \'%s\' "$2" > "$1.repo"; printf \'%s\' \'' + CLEAN_SARIF + '\' > "$1"')
+    check = {**tool("echo-repo"), "run": ["echo-repo", "{out}/out.sarif", "{repo}"], "when": ["github_repo"]}
+    code, results, out = run_vet(tmp_path, src, {"repo-check": check})
+    assert code == 0
+    assert results["facts"]["github_repo"] is True
+    assert results["repo"] == "github.com/example/tool"
+    assert (out / "raw" / "out.sarif.repo").read_text() == "github.com/example/tool"
+
+
+def test_a_url_target_is_cloned_and_its_commit_recorded(tmp_path, isolated):
+    origin = tmp_path / "origin"
+    write(origin, "go.mod", "module x")
+    for cmd in (["init", "-q"], ["add", "."], ["-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-qm", "init"]):
+        subprocess.run(["git", "-C", str(origin), *cmd], check=True)
+    sha = subprocess.run(["git", "-C", str(origin), "rev-parse", "HEAD"], capture_output=True, text=True, check=True).stdout.strip()
+    stub(isolated, "clean", f"printf '%s' '{CLEAN_SARIF}' > \"$1\"")
+    code, results, out = run_vet(tmp_path, f"file://{origin}", {"c": tool("clean", when=["has_go_module"])})
+    assert code == 0
+    assert results["sha"] == sha
+    assert (out / "source" / "go.mod").exists()
+    assert by_check(results)["c"]["status"] == "PASS"
+
+
+# --- plan ---------------------------------------------------------------------
+
+
+def test_check_is_not_applicable_when_a_fact_is_absent(tmp_path, src, isolated):
+    stub(isolated, "clean", f"printf '%s' '{CLEAN_SARIF}' > \"$1\"")
+    code, results, _ = run_vet(tmp_path, src, {"go-only": tool("clean", when=["has_go_module"])})
+    r = by_check(results)["go-only"]
+    assert (r["status"], r["reason"]) == ("NA", "needs has_go_module")
+    assert results["verdict"] == "NO_ISSUES_FOUND"
+
+
+def test_missing_binary_is_skipped_the_run_continues_and_the_verdict_cant_tell(tmp_path, src, isolated):
+    stub(isolated, "clean", f"printf '%s' '{CLEAN_SARIF}' > \"$1\"")
+    code, results, out = run_vet(tmp_path, src, {"absent": tool("not-installed-anywhere"), "present": tool("clean")})
+    rs = by_check(results)
+    assert (rs["absent"]["status"], rs["absent"]["reason"]) == ("SKIPPED", "not-installed-anywhere not installed")
+    assert rs["present"]["status"] == "PASS"
+    assert results["verdict"] == "CANT_TELL"
+    assert "not-installed-anywhere not installed" in (out / "report.md").read_text()
+
+
+def test_missing_env_is_skipped_as_a_gap(tmp_path, src, isolated):
+    stub(isolated, "clean", f"printf '%s' '{CLEAN_SARIF}' > \"$1\"")
+    code, results, _ = run_vet(tmp_path, src, {"needs-token": tool("clean", env=["VET_TEST_TOKEN"])})
+    r = by_check(results)["needs-token"]
+    assert (r["status"], r["reason"]) == ("SKIPPED", "VET_TEST_TOKEN not set")
+    assert results["verdict"] == "CANT_TELL"
+
+
+def test_profile_filters_stages_without_making_a_gap(tmp_path, src, isolated):
+    stub(isolated, "clean", f"printf '%s' '{CLEAN_SARIF}' > \"$1\"")
+    checks = {"rep": tool("clean", stage="reputation"), "stat": tool("clean")}
+    code, results, _ = run_vet(tmp_path, src, checks, "--profile", "quick")
+    rs = by_check(results)
+    assert (rs["rep"]["status"], rs["rep"]["reason"]) == ("SKIPPED", "not in profile quick")
+    assert rs["stat"]["status"] == "PASS"
+    assert results["verdict"] == "NO_ISSUES_FOUND"
+    _, results, _ = run_vet(tmp_path, src, checks, "--profile", "full")
+    assert by_check(results)["rep"]["status"] == "PASS"
+
+
+def test_reserved_kind_is_skipped_as_a_gap(tmp_path, src, capsys):
+    cfg = layer(tmp_path, {"checks": {"later": {**tool("x"), "kind": "agent"}}})
+    plan = {p["check"]: p for p in dry_plan(tmp_path, src, capsys, "--config", str(cfg), "--only", "later")["plan"]}
+    assert plan["later"]["status"] == "SKIPPED"
+    assert "agent" in plan["later"]["reason"]
+
+
+def test_dry_run_runs_nothing_and_writes_no_report(tmp_path, src, isolated, capsys):
+    marker = tmp_path / "ran"
+    stub(isolated, "toucher", f"touch {marker}")
+    cfg = layer(tmp_path, {"checks": {"t": tool("toucher")}})
+    out = tmp_path / "out"
+    assert vet.main(["run", str(src), "--dry-run", "--config", str(cfg), "--only", "t", "--out", str(out)]) == 0
+    printed = capsys.readouterr().out
+    assert "t" in printed and "RUN" in printed
+    assert not marker.exists()
+    assert not (out / "results.json").exists()
+
+
+def test_only_skip_and_enable_select_checks(tmp_path, src, capsys):
+    def reasons(*args):
+        return {p["check"]: p["reason"] for p in dry_plan(tmp_path, src, capsys, *args)["plan"]}
+
+    assert reasons()["gitleaks"] == "disabled"  # shipped off
+    assert reasons("--enable", "gitleaks")["gitleaks"] == "gitleaks not installed"
+    only = reasons("--only", "semgrep")
+    assert only["semgrep"] == "uvx not installed"
+    assert {c for c, r in only.items() if r == "disabled"} == set(only) - {"semgrep"}
+    assert reasons("--skip", "semgrep,trivy-fs")["trivy-fs"] == "disabled"
+
+
+def test_unknown_check_id_on_the_command_line_is_a_config_error(src, capsys):
+    assert vet.main(["run", str(src), "--dry-run", "--only", "no-such-check"]) == 2
+    assert "no-such-check" in capsys.readouterr().err
+
+
+# --- run ----------------------------------------------------------------------
+
+
+def test_missing_output_is_an_error_with_stderr_and_the_next_check_still_runs(tmp_path, src, isolated):
+    stub(isolated, "broken", "echo 'scanner fell over' >&2; exit 2")
+    stub(isolated, "clean", f"printf '%s' '{CLEAN_SARIF}' > \"$1\"")
+    code, results, out = run_vet(tmp_path, src, {"a-broken": tool("broken"), "b-clean": tool("clean")})
+    rs = by_check(results)
+    assert rs["a-broken"]["status"] == "ERROR"
+    assert "scanner fell over" in rs["a-broken"]["stderr_tail"]
+    assert rs["b-clean"]["status"] == "PASS"
+    assert results["verdict"] == "CANT_TELL"
+    assert "a-broken" in (out / "report.md").read_text()
+
+
+def test_unparseable_output_is_an_error(tmp_path, src, isolated):
+    stub(isolated, "garbage", "echo 'not json' > \"$1\"")
+    _, results, _ = run_vet(tmp_path, src, {"g": tool("garbage")})
+    assert by_check(results)["g"]["status"] == "ERROR"
+
+
+def test_timeout(tmp_path, src, isolated):
+    stub(isolated, "slow", "sleep 5")
+    _, results, _ = run_vet(tmp_path, src, {"slow": tool("slow", timeout=1)})
+    assert by_check(results)["slow"]["status"] == "TIMEOUT"
+    assert results["verdict"] == "CANT_TELL"
+
+
+def test_exit_code_is_ignored_when_output_is_valid(tmp_path, src, isolated):
+    stub(isolated, "finds", f"printf '%s' '{HIGH_SARIF}' > \"$1\"; exit 1")
+    _, results, _ = run_vet(tmp_path, src, {"f": tool("finds")})
+    r = by_check(results)["f"]
+    assert r["status"] == "FINDINGS"
+    assert r["reason"] == "1 findings (1 high)"
+    assert r["findings"][0]["severity"] == "high"
+    assert r["findings"][0]["location"] == "src/app.js:3"
+    assert results["verdict"] == "NEEDS_DECISION"
+
+
+def test_stdout_output_is_saved_as_the_output_file(tmp_path, src, isolated):
+    stub(isolated, "talker", f"printf '%s' '{HIGH_SARIF}'")
+    check = {**tool("talker"), "run": ["talker", "{src}"], "stdout": True}
+    _, results, out = run_vet(tmp_path, src, {"t": check})
+    assert by_check(results)["t"]["status"] == "FINDINGS"
+    assert json.loads((out / "raw" / "out.sarif").read_text())["runs"]
+
+
+def test_a_stale_output_from_an_earlier_run_is_not_reused(tmp_path, src, isolated):
+    stub(isolated, "broken", "exit 2")
+    write(tmp_path, "out/raw/out.sarif", CLEAN_SARIF)
+    _, results, _ = run_vet(tmp_path, src, {"b": tool("broken")})
+    assert by_check(results)["b"]["status"] == "ERROR"
+
+
+# --- parsing --------------------------------------------------------------------
+
+
+def test_sarif_severity_mapping(src):
+    findings = vet.parse_sarif(FIXTURES / "mixed.sarif", "x", src)
+    sev = {f.rule: f.severity.value for f in findings}
+    assert sev == {
+        "cvss-critical": "critical", "cvss-high": "high", "cvss-medium": "medium", "cvss-low": "low",
+        "cvss-zero": "info", "level-error": "high", "level-note": "medium", "plain": "medium",
+        "result-cvss": "critical", "MAL-2025-1234": "critical",
+    }
+    mal = next(f for f in findings if f.rule.startswith("MAL-"))
+    assert "malware" in mal.tags
+    crit = next(f for f in findings if f.rule == "cvss-critical")
+    assert crit.location == "package-lock.json:12"
+
+
+def test_sarif_absolute_uris_under_src_become_relative(tmp_path, src):
+    doc = {"runs": [{"tool": {"driver": {"name": "t"}}, "results": [{"ruleId": "r", "message": {"text": "m"},
+            "locations": [{"physicalLocation": {"artifactLocation": {"uri": f"file://{src}/a/b.py"}, "region": {"startLine": 7}}}]}]}]}
+    p = write(tmp_path, "abs.sarif", json.dumps(doc))
+    assert vet.parse_sarif(p, "x", src)[0].location == "a/b.py:7"
+
+
+def test_scorecard_scores_become_findings_with_the_aggregate_reported(tmp_path, src, isolated):
+    stub(isolated, "scorecard-stub", f"cp {FIXTURES / 'scorecard.json'} \"$1\"")
+    check = {**tool("scorecard-stub", output="scorecard.json"), "parse": "scorecard", "stage": "reputation"}
+    _, results, out = run_vet(tmp_path, src, {"sc": check}, "--profile", "full")
+    findings = {f["rule"]: f["severity"] for f in by_check(results)["sc"]["findings"]}
+    assert findings == {"aggregate": "info", "Code-Review": "medium", "Dangerous-Workflow": "high"}
+    assert results["verdict"] == "NEEDS_DECISION"
+    assert "4.2" in (out / "report.md").read_text()
+
+
+# --- verdict --------------------------------------------------------------------
+
+
+def _result(status=vet.Status.PASS, findings=(), gap=False):
+    return vet.CheckResult(check="c", stage="static", status=status, reason="", findings=list(findings), gap=gap)
+
+
+def _finding(severity, tags=(), rule="r"):
+    return vet.Finding(check="c", rule=rule, severity=vet.Severity(severity), message="m", location="", tags=tuple(tags))
+
+
+@pytest.mark.parametrize("results, expected", [
+    ([_result(vet.Status.FINDINGS, [_finding("low", ["malware"])])], vet.Verdict.DO_NOT_USE),
+    ([_result(vet.Status.FINDINGS, [_finding("critical")]), _result(vet.Status.ERROR, gap=True)], vet.Verdict.DO_NOT_USE),
+    ([_result(vet.Status.FINDINGS, [_finding("high")]), _result(vet.Status.TIMEOUT, gap=True)], vet.Verdict.NEEDS_DECISION),
+    ([_result(vet.Status.FINDINGS, [_finding("medium")]), _result(vet.Status.SKIPPED, gap=True)], vet.Verdict.CANT_TELL),
+    ([_result(vet.Status.FINDINGS, [_finding("medium")]), _result(vet.Status.SKIPPED), _result(vet.Status.NA)], vet.Verdict.NO_ISSUES_FOUND),
+    ([], vet.Verdict.NO_ISSUES_FOUND),
+])
+def test_default_policy_verdict_ordering(results, expected):
+    assert vet.decide(results, vet.load_config([]).policy) == expected
+
+
+def test_policy_is_data_a_layer_can_make_medium_a_blocker(tmp_path, src, isolated):
+    stub(isolated, "finds", f"printf '%s' '{HIGH_SARIF}' > \"$1\"")
+    _, results, _ = run_vet(tmp_path, src, {"f": tool("finds")},
+                            extra={"policy": {"blocker": [{"severity": "medium"}]}})
+    assert results["verdict"] == "DO_NOT_USE"
+
+
+# --- suppressions ---------------------------------------------------------------
+
+
+def test_suppression_without_reason_is_a_config_error_naming_the_file(tmp_path, src, capsys):
+    cfg = layer(tmp_path, {"suppress": [{"check": "semgrep", "rule": "x"}]}, name="noreason.yaml")
+    assert vet.main(["run", str(src), "--dry-run", "--config", str(cfg)]) == 2
+    err = capsys.readouterr().err
+    assert "noreason.yaml" in err and "reason" in err
+
+
+def test_suppressed_finding_drops_out_of_the_verdict_and_is_reported(tmp_path, src, isolated):
+    stub(isolated, "finds", f"printf '%s' '{HIGH_SARIF}' > \"$1\"")
+    extra = {"suppress": [{"check": "f", "rule": "R1", "path": "src/*", "reason": "test fixture, not shipped"}]}
+    _, results, out = run_vet(tmp_path, src, {"f": tool("finds")}, extra=extra)
+    r = by_check(results)["f"]
+    assert r["status"] == "PASS"
+    assert r["findings"] == []
+    assert r["suppressed"][0]["reason"] == "test fixture, not shipped"
+    assert results["verdict"] == "NO_ISSUES_FOUND"
+    assert "test fixture, not shipped" in (out / "report.md").read_text()
+
+
+def test_suppressions_from_every_layer_add_up(tmp_path, src, isolated):
+    two = json.loads(HIGH_SARIF)
+    two["runs"][0]["results"].append({**two["runs"][0]["results"][0], "ruleId": "R2"})
+    stub(isolated, "finds", f"printf '%s' '{json.dumps(two)}' > \"$1\"")
+    write(tmp_path, "jq-tools/vet/config.yaml",
+          yaml.safe_dump({"suppress": [{"check": "f", "rule": "R1", "reason": "user layer"}]}))
+    extra = {"suppress": [{"check": "f", "rule": "R2", "reason": "file layer"}]}
+    _, results, _ = run_vet(tmp_path, src, {"f": tool("finds")}, extra=extra)
+    assert {s["reason"] for s in by_check(results)["f"]["suppressed"]} == {"user layer", "file layer"}
+    assert results["verdict"] == "NO_ISSUES_FOUND"
+
+
+def test_suppression_path_must_match(tmp_path, src, isolated):
+    stub(isolated, "finds", f"printf '%s' '{HIGH_SARIF}' > \"$1\"")
+    extra = {"suppress": [{"check": "f", "rule": "R1", "path": "lib/*", "reason": "elsewhere"}]}
+    _, results, _ = run_vet(tmp_path, src, {"f": tool("finds")}, extra=extra)
+    assert results["verdict"] == "NEEDS_DECISION"
+
+
+# --- config layers ----------------------------------------------------------------
+
+
+def test_user_config_disables_a_check_and_a_config_file_re_enables_it(tmp_path, src, capsys):
+    write(tmp_path, "jq-tools/vet/config.yaml", yaml.safe_dump({"checks": {"semgrep": {"enabled": False}}}))
+    plan = {p["check"]: p for p in dry_plan(tmp_path, src, capsys)["plan"]}
+    assert (plan["semgrep"]["status"], plan["semgrep"]["reason"]) == ("SKIPPED", "disabled")
+    cfg = layer(tmp_path, {"checks": {"semgrep": {"enabled": True}}})
+    plan = {p["check"]: p for p in dry_plan(tmp_path, src, capsys, "--config", str(cfg))["plan"]}
+    assert plan["semgrep"]["reason"] != "disabled"
+    # the override merged into the built-in definition rather than replacing it
+    assert vet.load_config([cfg]).checks["semgrep"].run == vet.load_config([]).checks["semgrep"].run
+
+
+def test_later_config_files_win(tmp_path, src, capsys):
+    off = layer(tmp_path, {"checks": {"semgrep": {"enabled": False}}}, name="off.yaml")
+    on = layer(tmp_path, {"checks": {"semgrep": {"enabled": True}}}, name="on.yaml")
+    plan = {p["check"]: p for p in dry_plan(tmp_path, src, capsys, "--config", str(on), "--config", str(off))["plan"]}
+    assert plan["semgrep"]["reason"] == "disabled"
+
+
+def test_check_dirs_add_a_check_by_dropping_a_file(tmp_path, src, capsys):
+    write(tmp_path, "more/extra.yaml", yaml.safe_dump(tool("extra-tool")))
+    cfg = layer(tmp_path, {"check_dirs": ["more"]})
+    plan = {p["check"]: p for p in dry_plan(tmp_path, src, capsys, "--config", str(cfg))["plan"]}
+    assert plan["extra"]["reason"] == "extra-tool not installed"
+
+
+@pytest.mark.parametrize("override, needle", [
+    ({"when": ["has_unicorns"]}, "has_unicorns"),
+    ({"kind": "magic"}, "magic"),
+    ({"stage": "nowhere"}, "nowhere"),
+    ({"parse": "xml"}, "xml"),
+    ({"run": ["tool", "{nope}"]}, "nope"),
+    ({"timeout": "soon"}, "timeout"),
+])
+def test_bad_check_config_is_rejected_naming_the_key(tmp_path, src, capsys, override, needle):
+    cfg = layer(tmp_path, {"checks": {"semgrep": override}}, name="bad.yaml")
+    assert vet.main(["run", str(src), "--dry-run", "--config", str(cfg)]) == 2
+    err = capsys.readouterr().err
+    assert needle in err and "semgrep" in err
+
+
+def test_inline_check_missing_required_keys_is_rejected(tmp_path, src, capsys):
+    cfg = layer(tmp_path, {"checks": {"half": {"stage": "static"}}})
+    assert vet.main(["run", str(src), "--dry-run", "--config", str(cfg)]) == 2
+    assert "half" in capsys.readouterr().err
+
+
+# --- shipped registry -------------------------------------------------------------
+
+
+def test_list_shows_every_shipped_check_and_whether_its_tools_are_installed(capsys):
+    assert vet.main(["list"]) == 0
+    out = capsys.readouterr().out
+    for check in ("scorecard", "osv-scanner", "semgrep", "trivy-fs", "zizmor", "gitleaks",
+                  "guarddog-npm", "guarddog-pypi", "guarddog-go"):
+        assert check in out
+    gitleaks = next(line for line in out.splitlines() if line.startswith("gitleaks"))
+    assert "off" in gitleaks
+
+
+def test_shipped_checks_are_skipped_not_errors_when_their_tools_are_missing(tmp_path, src, capsys):
+    write(src, "package-lock.json", "{}")
+    out = tmp_path / "out"
+    assert vet.main(["run", str(src), "--out", str(out), "--profile", "full"]) == 0
+    results = json.loads((out / "results.json").read_text())
+    statuses = {r["check"]: r["status"] for r in results["results"]}
+    assert statuses["osv-scanner"] == "SKIPPED"
+    assert statuses["scorecard"] == "NA"
+    assert statuses["zizmor"] == "NA"
+    assert "ERROR" not in statuses.values()
+    assert results["verdict"] == "CANT_TELL"
+    report = (out / "report.md").read_text()
+    assert report.splitlines()[0].startswith("# ") and "CANT_TELL" in report.splitlines()[0]
+    assert "Coverage gaps" in report
+
+
+def test_default_out_dir_is_under_data_dir_and_does_not_overwrite(tmp_path, src):
+    cfg = layer(tmp_path, {"data_dir": str(tmp_path / "data")})
+    assert vet.main(["run", str(src), "--config", str(cfg), "--only", "semgrep"]) == 0
+    assert vet.main(["run", str(src), "--config", str(cfg), "--only", "semgrep"]) == 0
+    runs = sorted((tmp_path / "data" / "vet" / "target").iterdir())
+    assert len(runs) == 2
+    assert all((r / "report.md").exists() for r in runs)

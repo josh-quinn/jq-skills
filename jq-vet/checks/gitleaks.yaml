@@ -1,0 +1,11 @@
+# Secrets committed to the target. Off by default: a third party's leaked secrets are their
+# problem, not a risk to you from running their code. Turn it on with --enable gitleaks.
+stage: static
+kind: tool
+enabled: false
+requires: [gitleaks]
+run: [gitleaks, dir, --no-banner, --redact, --exit-code, "0", --report-format, sarif,
+      --report-path, "{out}/gitleaks.sarif", "{src}"]
+output: gitleaks.sarif
+parse: sarif
+notes: Tested with gitleaks 8.30.1. Off because the target's leaked secrets are not the user's risk.
