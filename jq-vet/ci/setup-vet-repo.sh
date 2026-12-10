@@ -6,7 +6,8 @@
 #   jq-vet/ci/setup-vet-repo.sh <owner>/<name>
 #
 # JQ_SKILLS_SHA and JQ_SKILLS_REPO override the commit and the repository (<owner>/<name>) to pin.
-# Needs gh, logged in with the repo and workflow scopes.
+# Needs gh, logged in, and git push access to GitHub. The push uses SSH when this checkout's origin
+# does, and otherwise https, where gh's token needs the workflow scope.
 set -eu
 
 die() {
@@ -42,27 +43,35 @@ fi
 gh api -X PUT "repos/$repo/actions/permissions/workflow" -f default_workflow_permissions=read \
 	-F can_approve_pull_request_reviews=false >/dev/null
 
+# Push with git the way this jq-skills checkout pushes: over SSH a key needs no extra scope,
+# over https gh's token needs the workflow scope to change a workflow file.
+case $(git -C "$root" remote get-url origin) in
+https://*) url=https://github.com/$repo.git ;;
+*) url=git@github.com:$repo.git ;;
+esac
+branch=$(gh repo view "$repo" --json defaultBranchRef --jq .defaultBranchRef.name)
+branch=${branch:-main}
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
-sed -e "s#^  JQ_SKILLS_REPO: .*#  JQ_SKILLS_REPO: $skills#" \
-	-e "s#^  JQ_SKILLS_SHA: .*#  JQ_SKILLS_SHA: \"$sha\"#" "$here/vet.yml" >"$tmp/vet.yml"
-grep -q "^  JQ_SKILLS_SHA: \"$sha\"\$" "$tmp/vet.yml" || die "could not pin the SHA in vet.yml"
-
+git clone -q --depth 1 "$url" "$tmp/repo" 2>"$tmp/clone.err" || die "could not clone $url: $(cat "$tmp/clone.err")"
 path=.github/workflows/vet.yml
-remote=$(gh api "repos/$repo/contents/$path" --jq .sha 2>/dev/null) || remote=""
-if [ "$remote" = "$(git hash-object "$tmp/vet.yml")" ]; then
+mkdir -p "$tmp/repo/.github/workflows"
+sed -e "s#^  JQ_SKILLS_REPO: .*#  JQ_SKILLS_REPO: $skills#" \
+	-e "s#^  JQ_SKILLS_SHA: .*#  JQ_SKILLS_SHA: \"$sha\"#" "$here/vet.yml" >"$tmp/repo/$path"
+grep -q "^  JQ_SKILLS_SHA: \"$sha\"\$" "$tmp/repo/$path" || die "could not pin the SHA in vet.yml"
+git -C "$tmp/repo" checkout -q -B "$branch"
+git -C "$tmp/repo" add "$path"
+if git -C "$tmp/repo" diff --cached --quiet 2>/dev/null; then
 	echo "$repo: $path is up to date (jq-skills $sha)"
 else
-	content=$(base64 <"$tmp/vet.yml" | tr -d '\n')
-	set -- -X PUT "repos/$repo/contents/$path" -f message="ci: run jq-vet from $skills at $sha" -f content="$content"
-	if [ -n "$remote" ]; then set -- "$@" -f sha="$remote"; fi
-	if ! out=$(gh api "$@" 2>&1); then
+	git -C "$tmp/repo" -c core.hooksPath=/dev/null commit -qm "ci: run jq-vet from $skills at $sha"
+	if ! out=$(git -C "$tmp/repo" push -q origin "HEAD:refs/heads/$branch" 2>&1); then
 		case $out in
-		*workflow*scope* | *scope*workflow*) die "GitHub needs the workflow scope to push a workflow: run gh auth refresh -h github.com -s workflow, then run this again" ;;
+		*workflow*) die "GitHub needs the workflow scope to push a workflow over https: run gh auth refresh -h github.com -s workflow, then run this again" ;;
 		*) die "could not push $path: $out" ;;
 		esac
 	fi
-	echo "$repo: pushed $path (jq-skills $sha)"
+	echo "$repo: pushed $path to $branch (jq-skills $sha)"
 fi
 
 cat <<EOF

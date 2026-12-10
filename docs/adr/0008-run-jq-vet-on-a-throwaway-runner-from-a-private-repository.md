@@ -67,7 +67,8 @@ from a private repository that `jq-vet/ci/setup-vet-repo.sh` creates.
 - The workflow can run only commits of jq-skills that are pushed. After changing jq-skills, the
   owner runs the setup script again to move the pin. The scanner pins move only by hand, and the
   lint checks their shape, not their freshness.
-- Pushing a workflow file needs the `workflow` scope on the owner's `gh` token.
+- The setup script pushes with git, over SSH when the jq-skills checkout uses SSH. Over https,
+  pushing a workflow file needs the `workflow` scope on the owner's `gh` token.
 
 ## Alternatives considered
 

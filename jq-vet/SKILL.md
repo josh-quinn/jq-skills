@@ -110,8 +110,9 @@ ADR 0008, and `tests/test_ci_workflow.py` fails when the template breaks one.
    `<this skill's directory>/ci/setup-vet-repo.sh <owner>/<name>`. The script creates the
    repository as private if it does not exist, and refuses one that is public. It pushes the
    workflow pinned to the jq-skills commit checked out here. That commit must be pushed before
-   a run. `gh` needs the `workflow` scope (`gh auth refresh -h github.com -s workflow`). This
-   creates a repository on the user's account, so ask before you run it.
+   a run. It pushes with git over SSH when this checkout's origin uses SSH. Over https, `gh`
+   needs the `workflow` scope (`gh auth refresh -h github.com -s workflow`). This creates a
+   repository on the user's account, so ask before you run it.
 2. Start a run: `gh workflow run vet.yml -R <owner>/<name> -f target=<repository URL>`. The
    target must be an `https://` URL of a repository on github.com, gitlab.com or codeberg.org.
    The inputs are `profile` (`ci`, the default, or `quick`), `fail_on` (default `DO_NOT_USE`),
