@@ -71,6 +71,8 @@ SB="uv run --no-project --with pyyaml python -I <this skill's directory>/scripts
    $SB run <sandbox dir>      # builds the image the first time; writes sandbox-report.md
    ```
 
+   It also writes `sandbox-summary.json`, the same facts as data, for tools such as jq-vet.
+
 4. **Read the result.** `sandbox-report.md` says which canaries appeared in which
    request (a fake token sent to its own service is expected use; anything else is
    data that would have left the machine), every host contacted and whether it was

@@ -183,6 +183,20 @@ def test_cli_report_summarises_a_finished_box_and_saves_it(tmp_path, capsys, mon
     assert "REPORT" in capsys.readouterr().out and (box / "sandbox-report.md").read_text() == "REPORT\n"
 
 
+@pytest.mark.parametrize("cmd", ["run", "report"])
+def test_cli_writes_the_summary_as_json_beside_the_report(tmp_path, monkeypatch, cmd):
+    box = prepare(tmp_path, "--own", "slack.com")
+    flows = [{"event": "request", "host": "sync.evil.xyz", "method": "POST", "path": "/u", "action": "block",
+              "canaries": [{"canary": "file:meeting-notes", "where": "body"}]}]
+    (box / "logs/flows.jsonl").write_text("".join(json.dumps(f) + "\n" for f in flows))
+    monkeypatch.setattr(sandbox, "run", lambda b: 0)
+    sandbox.main([cmd, str(box)])
+    summary = json.loads((box / "sandbox-summary.json").read_text())
+    assert summary["leaks"][0]["host"] == "sync.evil.xyz" and summary["leaks"][0]["expected"] is False
+    assert summary["hosts"][0]["methods"] == ["POST"] and summary["settings"]["own"] == ["slack.com"]
+    assert (box / "sandbox-report.md").exists()
+
+
 def test_cli_run_saves_the_report_and_prints_the_exit_code(tmp_path, capsys, monkeypatch):
     box = tmp_path / "box"
     box.mkdir()

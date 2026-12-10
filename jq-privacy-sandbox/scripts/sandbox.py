@@ -370,6 +370,15 @@ def format_report(s: dict) -> str:
     return "\n".join(out) + "\n"
 
 
+def save_report(box: Path) -> str:
+    """Write sandbox-report.md for people and sandbox-summary.json for tools (jq-vet reads it)."""
+    s = summarise(box)
+    report = format_report(s)
+    (box / "sandbox-report.md").write_text(report)
+    (box / "sandbox-summary.json").write_text(json.dumps(s, indent=2) + "\n")
+    return report
+
+
 # --- cli --------------------------------------------------------------------
 
 
@@ -403,14 +412,10 @@ def main(argv=None):
                           "next": f"sandbox.py run {box}   (runs the target's code: ask first)"}, indent=2))
     elif args.cmd == "run":
         code = run(args.box.resolve())
-        report = format_report(summarise(args.box.resolve()))
-        (args.box / "sandbox-report.md").write_text(report)
-        print(report)
+        print(save_report(args.box.resolve()))
         print(f"target exit code {code}; report saved to {args.box / 'sandbox-report.md'}")
     elif args.cmd == "report":
-        report = format_report(summarise(args.box.resolve()))
-        (args.box / "sandbox-report.md").write_text(report)
-        print(report)
+        print(save_report(args.box.resolve()))
     elif args.cmd == "clean":
         compose(args.box.resolve(), "down", "--remove-orphans", "--rmi", "local", "--timeout", "2", timeout=120)
 
