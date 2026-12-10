@@ -36,6 +36,8 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Versions follow [SemVer
   shows it in the report, so a sandbox that fails to start says why.
 - `jq-privacy-sandbox` no longer reports "Nothing unexpected was seen" when the install never
   ran: the headline says the sandbox did not start, with the last line a container logged.
+- `vet.py sandbox` exits 4 when the sandbox it was asked to run ends `ERROR`, after writing the
+  results, so a CI job that asked for the sandbox fails instead of passing without it.
 
 ## [0.3.0] - 2026-11-22
 

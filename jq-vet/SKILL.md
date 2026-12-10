@@ -46,6 +46,8 @@ Other options: `--only ids`, `--skip ids`, `--enable ids` (comma-separated), `--
 (repeatable), `--out DIR`, `--json`. `run` and `finish` also take `--fail-on VERDICT`: they exit
 3 when the verdict is that bad or worse (NO_ISSUES_FOUND < CANT_TELL < NEEDS_DECISION <
 DO_NOT_USE). Without it they exit 0 whatever the verdict. Bad config or a failed fetch exits 2.
+`sandbox` takes `--fail-on` too, and exits 4 when the sandbox it was asked to run ends `ERROR`
+(it did not start, or never got the tool running), after writing the results. Exit 4 wins over 3.
 
 ## Read the result
 
@@ -123,7 +125,8 @@ ADR 0008, and `tests/test_ci_workflow.py` fails when the template breaks one.
 With `sandbox` on, the run adds the sandbox stage and then runs
 `vet.py sandbox <out dir> [--run CMD]...`. This command installs the target in
 jq-privacy-sandbox's Docker sandbox, with registries forwarded and the work privacy profile. It
-then runs each line of `sandbox_run` (none means install only) and finishes the run. No agent
+then runs each line of `sandbox_run` (none means install only) and finishes the run. If the
+sandbox did not run, the step fails (exit 4); the report is still shown and uploaded. No agent
 takes part. The person who starts the run with `sandbox` on gives the go-ahead. Outside CI, the
 sandbox stays an agent check: ask the user before every run, as described under "Agent checks".
 

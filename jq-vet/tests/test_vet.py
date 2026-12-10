@@ -943,6 +943,17 @@ def test_vet_sandbox_installs_only_when_no_command_is_given(tmp_path, src, isola
     assert "--run" not in fake_sandbox()[0]
 
 
+@pytest.mark.parametrize("fail_on", [[], ["--fail-on", "CANT_TELL"]])
+def test_vet_sandbox_fails_when_the_sandbox_it_was_asked_to_run_did_not_run(
+        tmp_path, src, isolated, fake_sandbox, fail_on):
+    out = pending_sandbox_run(tmp_path, src, isolated)
+    fake_sandbox(sandbox_with(logs=logs(install=None, run=None)))
+    assert vet.main(["sandbox", str(out), *fail_on]) == vet.EXIT_SANDBOX_ERROR == 4
+    results = json.loads((out / "results.json").read_text())
+    assert (results["verdict"], by_check(results)["sandbox"]["status"]) == ("CANT_TELL", "ERROR")
+    assert "did not start" in (out / "report.md").read_text()
+
+
 def test_vet_sandbox_refuses_a_run_whose_sandbox_check_is_not_pending(tmp_path, src, isolated, fake_sandbox, capsys):
     out = pending_sandbox_run(tmp_path, src, isolated, profile="quick")
     assert vet.main(["sandbox", str(out)]) == 2

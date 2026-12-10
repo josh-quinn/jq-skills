@@ -103,6 +103,7 @@ class Verdict(Enum):
 
 VERDICT_RANK = {v: n for n, v in enumerate(reversed(Verdict))}  # NO_ISSUES_FOUND 0 .. DO_NOT_USE 3
 EXIT_FAILED = 3  # --fail-on: the verdict is at least as bad as the one given
+EXIT_SANDBOX_ERROR = 4  # `vet.py sandbox`: the sandbox it was asked to run ended ERROR (wins over 3)
 
 
 def exit_code(verdict: Verdict, fail_on: str | None) -> int:
@@ -1205,7 +1206,9 @@ def cmd_sandbox(args) -> int:
             shutil.copy(box / "sandbox-report.md", out / "raw" / check.report)
     finally:
         sandbox_py("clean", str(box))
-    return cmd_finish(args)
+    code = cmd_finish(args)
+    status = next(r["status"] for r in read_run(out)["results"] if r["check"] == SANDBOX_CHECK)
+    return EXIT_SANDBOX_ERROR if status == Status.ERROR.value else code
 
 
 def cmd_finish(args) -> int:
