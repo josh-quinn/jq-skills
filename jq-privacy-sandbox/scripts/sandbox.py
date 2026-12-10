@@ -85,7 +85,26 @@ def default_install(kind: str, package: str | None) -> str:
         if eco == "pypi":
             return f"pip install --no-cache-dir {shlex.quote(spec)}"
         privacy.die(f"--package takes npm:<name> or pypi:<name>, not {package!r}")
-    return {"node": "npm install --no-audit --no-fund", "python": "pip install --no-cache-dir .", "generic": "true"}[kind]
+    return {"node": "npm install --no-audit --no-fund", "python": "pip install --no-cache-dir .", "generic": "true",
+            "binary": "true"}[kind]
+
+
+# ELF e_machine -> the Docker platform that runs it. The container is Linux, so nothing else runs.
+ELF_PLATFORMS = {0x3E: "linux/amd64", 0xB7: "linux/arm64"}
+
+
+def linux_platform(binary: Path) -> str:
+    """The platform a Linux executable runs on, read from its ELF header; die for anything else."""
+    with binary.open("rb") as f:
+        head = f.read(20)
+    if head[:4] != b"\x7fELF" or len(head) < 20:
+        privacy.die(f"{binary} is not a Linux executable (ELF); the sandbox is a Linux container, "
+                    "so a macOS (Mach-O) or Windows (PE) binary cannot run in it")
+    machine = struct.unpack("<H" if head[5] == 1 else ">H", head[18:20])[0]
+    if machine not in ELF_PLATFORMS:
+        privacy.die(f"{binary} is an ELF for machine {machine}; the sandbox runs only "
+                    + ", ".join(f"{m:#x} ({p})" for m, p in ELF_PLATFORMS.items()))
+    return ELF_PLATFORMS[machine]
 
 
 def allow_list(mode: str, policy: privacy.Policy, extra: list[str]) -> list[str]:
@@ -99,16 +118,22 @@ def allow_list(mode: str, policy: privacy.Policy, extra: list[str]) -> list[str]
 
 def prepare(args) -> Path:
     work = Path(args.work).expanduser().resolve()
+    binary = Path(args.binary).expanduser().resolve() if args.binary else None
+    platform = linux_platform(binary) if binary else None
     n = 1
     while (work / f"sandbox-{n}").exists():
         n += 1
     box = work / f"sandbox-{n}"
     for d in ("sandbox", "home", "logs", "ca", "empty"):
         (box / d).mkdir(parents=True)
-    target = Path(args.target).expanduser().resolve() if args.target else box / "empty"
+    if binary:  # a copy in its own folder, mounted as the target: the download itself stays untouched
+        (box / "binary").mkdir()
+        shutil.copyfile(binary, box / "binary" / binary.name)
+        (box / "binary" / binary.name).chmod(0o755)
+    target = Path(args.target).expanduser().resolve() if args.target else box / ("binary" if binary else "empty")
     if not target.is_dir():
         privacy.die(f"{target} is not a folder")
-    kind = args.kind or (detect(target) if args.target else "generic")
+    kind = args.kind or ("binary" if binary else detect(target) if args.target else "generic")
 
     cfg = privacy.load_config()
     profile, source = privacy.resolve_profile(cfg, args.profile)
@@ -171,10 +196,11 @@ sleep {args.linger}
     shutil.copy(ASSETS / "Dockerfile", box / "Dockerfile")
     project = "privacy-sandbox-" + privacy.slug(work.parent.name)[:30] + f"-{n}"
     compose = Template((ASSETS / "compose.yaml.tmpl").read_text()).substitute(
-        project=project, allow=",".join(allow), target=str(target), uid=os.getuid(), gid=os.getgid())
+        project=project, allow=",".join(allow), target=str(target), uid=os.getuid(), gid=os.getgid(),
+        platform=f"platform: {platform}" if platform else "")
     (box / "compose.yaml").write_text(compose)
     (box / "settings.json").write_text(json.dumps({
-        "target": str(target), "package": args.package, "kind": kind, "mode": args.mode, "allow": allow,
+        "target": str(binary or target), "package": args.package, "kind": kind, "mode": args.mode, "allow": allow,
         "profile": profile, "own": own, "install": install, "run": run, "timeout": args.timeout,
     }, indent=2))
     return box
@@ -420,6 +446,7 @@ def main(argv=None):
     src = p.add_mutually_exclusive_group(required=True)
     src.add_argument("--target", help="folder with the tool's source")
     src.add_argument("--package", help="npm:<name>[@version] or pypi:<name>[==version], installed inside")
+    src.add_argument("--binary", help="one Linux executable (ELF), copied in with no install; run it as ./<its name>")
     p.add_argument("--kind", choices=("node", "python", "generic"))
     p.add_argument("--install", help="install command (default: by kind)")
     p.add_argument("--run", help="command that exercises the tool, run after install")

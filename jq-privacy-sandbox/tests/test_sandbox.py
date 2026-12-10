@@ -104,7 +104,7 @@ def prepare(tmp_path, *extra):
     target.mkdir()
     (target / "package.json").write_text("{}")
     args = sandbox.argparse.Namespace(**{
-        "work": str(tmp_path / "work"), "target": str(target), "package": None, "kind": None, "install": None,
+        "work": str(tmp_path / "work"), "target": str(target), "package": None, "binary": None, "kind": None, "install": None,
         "run": None, "mcp": None, "calls": None, "mode": "registries", "allow": None, "own": None, "profile": None,
         "timeout": 60, "linger": 1,
     })
@@ -124,6 +124,56 @@ def test_prepare_plants_canaries_and_writes_compose(tmp_path):
     assert "internal: true" in compose and re.search(r"\bregistry\.npmjs\.org\b", compose)
     assert str(tmp_path / "tool") in compose
     assert json.loads((box / "settings.json").read_text())["install"] == "npm install --no-audit --no-fund"
+
+
+def elf(machine: int) -> bytes:
+    """The first 64 bytes of a 64-bit little-endian Linux executable for the given e_machine."""
+    return b"\x7fELF\x02\x01\x01" + b"\0" * 9 + struct.pack("<HH", 2, machine) + b"\0" * 44
+
+
+def prepare_binary(tmp_path, name: str, data: bytes, *extra: str) -> Path:
+    binary = tmp_path / "release" / name
+    binary.parent.mkdir(exist_ok=True)
+    binary.write_bytes(data)
+    sandbox.main(["prepare", "--work", str(tmp_path / "work"), "--binary", str(binary), "--run", f"./{name} --help", *extra])
+    return tmp_path / "work" / "sandbox-1"
+
+
+@pytest.mark.parametrize("machine, platform", [(0x3E, "linux/amd64"), (0xB7, "linux/arm64")])
+def test_a_linux_binary_is_copied_in_and_run_on_its_own_platform_without_an_install(tmp_path, capsys, machine, platform):
+    import yaml
+    box = prepare_binary(tmp_path, "tool-linux", elf(machine))
+    settings = json.loads((box / "settings.json").read_text())
+    assert (settings["kind"], settings["install"], settings["run"]) == ("binary", "true", "./tool-linux --help")
+    target = yaml.safe_load((box / "compose.yaml").read_text())["services"]["target"]
+    assert target["platform"] == platform
+    mounted = Path(target["volumes"][0].split(":")[0])
+    copy = mounted / "tool-linux"
+    assert copy.read_bytes() == elf(machine) and copy.stat().st_mode & 0o111
+    assert mounted.is_relative_to(box)  # a copy: the downloaded file is never made executable or mounted
+
+
+@pytest.mark.parametrize("data, needle", [
+    (b"\xcf\xfa\xed\xfe" + b"\0" * 60, "not a Linux executable"),
+    (b"MZ" + b"\0" * 62, "not a Linux executable"),
+    (elf(0x28), "machine 40"),  # 32-bit ARM: no platform to run it on
+], ids=["mach-o", "pe", "elf-arm32"])
+def test_a_binary_the_linux_container_cannot_run_is_refused(tmp_path, data, needle):
+    with pytest.raises(SystemExit) as e:
+        prepare_binary(tmp_path, "tool", data)
+    assert needle in str(e.value) and not (tmp_path / "work" / "sandbox-1").exists()
+
+
+def test_a_source_target_keeps_the_hosts_platform(tmp_path):
+    import yaml
+    target = yaml.safe_load((prepare(tmp_path) / "compose.yaml").read_text())["services"]["target"]
+    assert "platform" not in target
+
+
+def test_binary_and_target_are_alternatives(tmp_path, capsys):
+    with pytest.raises(SystemExit):
+        sandbox.main(["prepare", "--work", str(tmp_path), "--target", str(tmp_path), "--binary", str(tmp_path / "x")])
+    assert "not allowed with" in capsys.readouterr().err
 
 
 def test_block_mode_forwards_nothing(tmp_path):
@@ -272,7 +322,7 @@ def test_the_proxy_runs_as_the_user_who_owns_the_folders_it_writes(tmp_path):
 
 def test_the_services_whose_logs_are_kept_are_the_ones_in_the_compose_file():
     import yaml
-    template = (ROOT / "assets" / "compose.yaml.tmpl").read_text()
+    template = sandbox.Template((ROOT / "assets" / "compose.yaml.tmpl").read_text()).safe_substitute(platform="")
     assert tuple(yaml.safe_load(template)["services"]) == sandbox.SERVICES
 
 

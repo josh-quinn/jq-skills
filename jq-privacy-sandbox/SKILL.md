@@ -48,6 +48,11 @@ SB="uv run --no-project --with pyyaml python -I <this skill's directory>/scripts
                [--timeout 120] [--linger 8]
    ```
 
+   - `--binary <file>` takes one Linux executable (ELF), such as a release download,
+     in place of `--target`. A copy goes in with no install step; run it as
+     `--run "./<file name> --help"`. The container runs on the platform the ELF header
+     names (linux/amd64 or linux/arm64), emulated when the host's CPU differs. A macOS or
+     Windows binary is refused: the sandbox is a Linux container.
    - `--mode registries` (default) lets the install reach npm and PyPI only. `block`
      forwards nothing (use it when the code is already installed or copied in).
      `trusted` also forwards the profile's trusted domains and `--own`; useful to see
