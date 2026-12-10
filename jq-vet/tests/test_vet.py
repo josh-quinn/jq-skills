@@ -479,10 +479,21 @@ def test_the_same_advisory_for_the_same_package_from_two_checks_is_reported_once
     assert "3 findings from all checks, 2 after merging duplicates" in report
 
 
-def test_findings_without_a_package_are_never_merged(tmp_path, src, isolated):
+def test_the_same_hit_from_two_checks_is_reported_once(tmp_path, src, isolated):
     stub(isolated, "finds", f"printf '%s' '{HIGH_SARIF}' > \"$1\"")
     _, results, _ = run_vet(tmp_path, src, {"a": tool("finds", "a.sarif"), "b": tool("finds", "b.sarif")})
-    assert sorted(m["checks"] for m in results["merged_findings"]) == [["a"], ["b"]]
+    assert [m["checks"] for m in results["merged_findings"]] == [["a", "b"]]
+
+
+def test_one_rule_at_different_places_is_not_merged_even_when_it_names_a_pinned_ref(tmp_path, src, isolated):
+    hits = [{"ruleId": "mutable-tag", "level": "error", "message": {"text": "uses actions/checkout@8ade135a41bc03ea155e62e844d188df1ea18608"},
+             "locations": [{"physicalLocation": {"artifactLocation": {"uri": f".github/workflows/{n}.yml"}, "region": {"startLine": 9}}}]}
+            for n in ("a", "b")]
+    sarif = json.dumps({"version": "2.1.0", "runs": [{"tool": {"driver": {"name": "s"}}, "results": hits}]})
+    stub(isolated, "finds", f"printf '%s' '{sarif}' > \"$1\"")
+    _, results, _ = run_vet(tmp_path, src, {"s": tool("finds")})
+    assert len(results["merged_findings"]) == 2
+    assert all(m["package"] == "" for m in results["merged_findings"])
 
 
 # --- agent checks -----------------------------------------------------------------

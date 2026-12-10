@@ -44,7 +44,8 @@ ADDITIVE_KEYS = ("suppress", "classify", "check_dirs")
 GIT = ["git", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false"]
 URL_RE = re.compile(r"^(https?|ssh|git|file)://|^[\w.-]+@[\w.-]+:")
 GITHUB_RE = re.compile(r"github\.com[/:]([\w.-]+)/([\w.-]+?)(?:\.git)?/?$")
-PACKAGE_RE = re.compile(r"(?<![\w@./-])((?:@[\w.-]+/)?\w[\w./-]*@v?\d[\w.+-]*)")
+# name@version with a dotted version (1.16.0, v0.0.0-2024...), so a commit SHA or @v4 is not a package.
+PACKAGE_RE = re.compile(r"(?<![\w@./-])((?:@[\w.-]+/)?\w[\w./-]*@v?\d+(?:\.\d+)+(?:[-+][\w.+-]*)?)(?!\w)")
 TAIL_LINES = 20
 REPORT_LIMIT = 50
 
@@ -784,20 +785,20 @@ PARSERS: dict[str, Callable[[Path, str, Path], list[Finding]]] = {"sarif": parse
 
 
 def merge_findings(results: list[CheckResult]) -> list[Merged]:
-    """Fold reports of the same advisory for the same package into one entry, worst first.
-    Findings without a package are never merged."""
-    groups: list[list[Finding]] = []
+    """Fold reports of one problem into one entry, worst first: the same advisory (by id or
+    alias) for the same package, or, without a package, the same rule, place and message."""
+    identical: dict[tuple[str, str, str], list[Finding]] = {}
     by_package: dict[str, list[tuple[set[str], list[Finding]]]] = {}
     for f in (f for r in results for f in r.findings):
         if not f.package:
-            groups.append([f])
+            identical.setdefault((f.rule, f.location, f.message), []).append(f)
             continue
         ids = {f.rule, *f.aliases}
         clusters = by_package.setdefault(f.package.lower(), [])
         hit = [c for c in clusters if c[0] & ids]
         clusters[:] = [c for c in clusters if not c[0] & ids]
         clusters.append((ids.union(*(c[0] for c in hit)), [*(g for c in hit for g in c[1]), f]))
-    groups += [members for clusters in by_package.values() for _, members in clusters]
+    groups = [*identical.values(), *(members for clusters in by_package.values() for _, members in clusters)]
     merged = []
     for members in groups:
         worst = max(members, key=lambda f: RANK[f.severity])
