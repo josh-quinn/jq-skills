@@ -218,11 +218,10 @@ def test_profile_filters_stages_without_making_a_gap(tmp_path, src, isolated):
     assert by_check(results)["rep"]["status"] == "PASS"
 
 
-def test_reserved_kind_is_skipped_as_a_gap(tmp_path, src, capsys):
+def test_sandbox_is_not_a_kind_a_sandbox_check_is_an_agent_check(tmp_path, src, capsys):
     cfg = layer(tmp_path, {"checks": {"later": {**tool("x"), "kind": "sandbox"}}})
-    plan = {p["check"]: p for p in dry_plan(tmp_path, src, capsys, "--config", str(cfg), "--only", "later")["plan"]}
-    assert plan["later"]["status"] == "SKIPPED"
-    assert "sandbox" in plan["later"]["reason"]
+    assert vet.main(["run", str(src), "--dry-run", "--config", str(cfg)]) == 2
+    assert "unknown kind 'sandbox'" in capsys.readouterr().err
 
 
 def test_dry_run_runs_nothing_and_writes_no_report(tmp_path, src, isolated, capsys):
@@ -658,6 +657,28 @@ def test_finish_applies_the_runs_config_layers(tmp_path, src, isolated):
     assert results["verdict"] == "NO_ISSUES_FOUND"
 
 
+def test_a_consent_check_says_it_needs_the_users_go_ahead_wherever_it_is_pending(tmp_path, src, isolated, capsys):
+    stub(isolated, "docker", "exit 0")
+    _, results, out = run_vet(tmp_path, src, {"box": agent(consent=True, requires=["docker"]), "ai": agent("two.sarif")})
+    rs = by_check(results)
+    assert rs["box"]["status"] == "PENDING" and vet.CONSENT_TEXT in rs["box"]["reason"]
+    assert vet.CONSENT_TEXT not in rs["ai"]["reason"]
+    assert f"box: PENDING {vet.CONSENT_TEXT}" in capsys.readouterr().err
+    assert vet.CONSENT_TEXT in (out / "report.md").read_text()
+    plan = {p["check"]: p for p in dry_plan(tmp_path, src, capsys, "--config", str(tmp_path / "layer.yaml"))["plan"]}
+    assert vet.CONSENT_TEXT in plan["box"]["reason"]
+
+
+def test_an_agent_check_whose_binary_is_missing_is_skipped_as_a_gap(tmp_path, src, isolated):
+    _, results, out = run_vet(tmp_path, src, {"box": agent(consent=True, requires=["docker"])})
+    r = by_check(results)["box"]
+    assert (r["status"], r["reason"], r["gap"]) == ("SKIPPED", "docker not installed", True)
+    assert results["verdict"] == "CANT_TELL"
+    write(out, "raw/agent.sarif", CLEAN_SARIF)  # finish reads only pending checks
+    assert vet.main(["finish", str(out)]) == 0
+    assert by_check(json.loads((out / "results.json").read_text()))["box"]["status"] == "SKIPPED"
+
+
 def test_finish_on_a_folder_without_results_is_a_clear_error(tmp_path, capsys):
     assert vet.main(["finish", str(tmp_path / "nowhere")]) == 2
     assert "results.json" in capsys.readouterr().err
@@ -668,6 +689,7 @@ def test_finish_on_a_folder_without_results_is_a_clear_error(tmp_path, capsys):
     ({k: v for k, v in agent().items() if k != "prompt"}, "prompt"),
     (agent(prompt="Audit {nowhere}"), "nowhere"),
     ({k: v for k, v in tool("x").items() if k != "run"}, "run"),
+    (tool("x", consent=True), "consent"),  # vet.py runs tools itself, so it could not ask first
 ])
 def test_each_kind_needs_its_own_fields(tmp_path, src, capsys, fragment, needle):
     cfg = layer(tmp_path, {"checks": {"odd": fragment}}, name="kinds.yaml")
@@ -798,6 +820,7 @@ def test_check_dirs_add_a_check_by_dropping_a_file(tmp_path, src, capsys):
     ({"parse": "xml"}, "xml"),
     ({"run": ["tool", "{nope}"]}, "nope"),
     ({"timeout": "soon"}, "timeout"),
+    ({"consent": "yes"}, "consent"),
 ])
 def test_bad_check_config_is_rejected_naming_the_key(tmp_path, src, capsys, override, needle):
     cfg = layer(tmp_path, {"checks": {"semgrep": override}}, name="bad.yaml")

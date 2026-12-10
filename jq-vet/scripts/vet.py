@@ -65,7 +65,6 @@ class RunDirError(Exception):
 class Kind(Enum):
     TOOL = "tool"  # vet.py runs a command
     AGENT = "agent"  # the coding agent driving vet.py runs a skill, then `vet.py finish`
-    SANDBOX = "sandbox"  # reserved for a later step
 
 
 class Status(Enum):
@@ -120,6 +119,7 @@ class Check:
     env: tuple[str, ...] = ()
     enabled: bool = True
     stdout: bool = False  # the tool prints its output; save stdout as `output`
+    consent: bool = False  # kind agent: runs the target's code, so the agent asks the user before each run
     notes: str = ""
 
 
@@ -336,8 +336,9 @@ def parse_classification(data, where: str) -> Classification:
 
 CHECK_FIELDS: dict[str, type] = {"id": str, "stage": str, "kind": str, "when": list, "requires": list, "env": list,
                                  "run": list, "skill": str, "prompt": str, "output": str, "parse": str,
-                                 "timeout": int, "enabled": bool, "stdout": bool, "notes": str}
-KIND_FIELDS = {Kind.TOOL: ("run",), Kind.AGENT: ("skill", "prompt"), Kind.SANDBOX: ("run",)}
+                                 "timeout": int, "enabled": bool, "stdout": bool, "consent": bool, "notes": str}
+KIND_FIELDS = {Kind.TOOL: ("run",), Kind.AGENT: ("skill", "prompt")}
+CONSENT_TEXT = "needs your go-ahead: runs the target's code in Docker"
 
 
 def validate_check_fragment(data, where: str) -> dict:
@@ -425,6 +426,8 @@ def build_check(cid: str, data: dict, where: str, stages: set[str], facts: set[s
     missing = [k for k in ("stage", *KIND_FIELDS[kind], "output", "parse") if not data.get(k)]
     if missing:
         raise ConfigError(f"{where}: missing {', '.join(missing)} (needed by kind {kind.value})")
+    if data.get("consent") and kind is not Kind.AGENT:
+        raise ConfigError(f"{where}: consent: only an agent check can ask for the user's go-ahead; vet.py runs a tool unasked")
     if data["stage"] not in stages:
         raise ConfigError(f"{where}: stage: '{data['stage']}' is in no profile (stages: {', '.join(sorted(stages))})")
     for fact in data.get("when", []):
@@ -446,7 +449,8 @@ def build_check(cid: str, data: dict, where: str, stages: set[str], facts: set[s
                  prompt=data.get("prompt", ""), output=data["output"],
                  parse=data["parse"], timeout=check_timeout, when=tuple(data.get("when", ())),
                  requires=tuple(data.get("requires", ())), env=tuple(data.get("env", ())),
-                 enabled=data.get("enabled", True), stdout=data.get("stdout", False), notes=data.get("notes", ""))
+                 enabled=data.get("enabled", True), stdout=data.get("stdout", False), consent=data.get("consent", False),
+                 notes=data.get("notes", ""))
 
 
 def load_config(extra: list[Path]) -> Config:
@@ -586,8 +590,6 @@ def blocked(check: Check, profile: str, stages: tuple[str, ...], facts: Mapping[
     for fact in check.when:
         if not facts[fact]:
             return result(Status.NA, f"needs {fact}")
-    if check.kind is Kind.SANDBOX:
-        return result(Status.SKIPPED, f"kind {check.kind.value} is not supported by this runner yet", gap=True)
     for binary in check.requires:
         if which(binary) is None:
             return result(Status.SKIPPED, f"{binary} not installed", gap=True)
@@ -665,7 +667,8 @@ def run_check(check: Check, ctx: Mapping[str, str], raw: Path, src: Path, cfg: C
 
 
 def pending_reason(check: Check, out: Path | str) -> str:
-    return f"run by agent via skill {check.skill}; then `vet.py finish {out}`"
+    ask = f"{CONSENT_TEXT}; " if check.consent else ""
+    return f"{ask}run by agent via skill {check.skill}; then `vet.py finish {out}`"
 
 
 def agent_check(check: Check, ctx: Mapping[str, str], raw: Path, src: Path, cfg: Config) -> CheckResult:
@@ -1039,6 +1042,7 @@ def cmd_list(args) -> int:
     width = max(len(cid) for cid in cfg.checks)
     for c in cfg.checks.values():
         tools = ", ".join([*([f"agent with skill {c.skill}"] if c.kind is Kind.AGENT else []),
+                           *(["asks your go-ahead"] if c.consent else []),
                            *(f"{b} {'installed' if shutil.which(b) else 'MISSING'}" for b in c.requires)]) or "-"
         needs = " ".join([*(f"when={w}" for w in c.when), *(f"env={e}" for e in c.env)])
         print(f"{c.id:<{width}}  {c.stage:<10}  {'on' if c.enabled else 'off':<3}  {tools}  {needs}".rstrip())
