@@ -8,7 +8,7 @@ import yaml
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import vet  # noqa: E402
-from conftest import GIT  # noqa: E402
+from conftest import FAKE_SANDBOX, GIT  # noqa: E402
 
 pytestmark = pytest.mark.usefixtures("isolated")
 FIXTURES = Path(__file__).resolve().parent / "fixtures"
@@ -849,37 +849,6 @@ def test_a_sandbox_that_never_ran_the_tool_is_an_error_not_a_pass(tmp_path, src,
     r, _ = finished(tmp_path, src, isolated, "sandbox", "sandbox-summary.json", doc)
     assert (r["status"], r["gap"]) == ("ERROR", True)
     assert needle in r["reason"]
-
-
-FAKE_SANDBOX = """
-import json, pathlib, sys
-here = pathlib.Path(sys.argv[0])
-cmd, rest = sys.argv[1], sys.argv[2:]
-with here.with_suffix(".log").open("a") as f:
-    f.write(json.dumps([cmd, *rest]) + "\\n")
-if cmd == "prepare":
-    box = pathlib.Path(rest[rest.index("--work") + 1]) / "sandbox-1"
-    box.mkdir(parents=True)
-    print(json.dumps({"sandbox": str(box)}))
-elif cmd == "run":
-    box = pathlib.Path(rest[0])
-    (box / "sandbox-summary.json").write_text(here.with_suffix(".json").read_text())
-    (box / "sandbox-report.md").write_text("# Sandbox run")
-"""
-
-
-@pytest.fixture
-def fake_sandbox(tmp_path, monkeypatch):
-    """vet.py's sandbox.py replaced by a script that logs its calls and 'runs' to the summary it is given."""
-    script = write(tmp_path, "fake/sandbox.py", FAKE_SANDBOX)
-    monkeypatch.setattr(vet, "SANDBOX_SCRIPT", script)
-
-    def calls(summary: dict | None = None) -> list[list[str]]:
-        if summary is not None:
-            write(tmp_path, "fake/sandbox.json", json.dumps(summary))
-        log = script.with_suffix(".log")
-        return [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
-    return calls
 
 
 def pending_sandbox_run(tmp_path, src, isolated, profile: str = "deep") -> Path:
