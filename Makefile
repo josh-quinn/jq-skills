@@ -19,6 +19,7 @@ check: test lint
 	sh -n scripts/link-skills.sh
 	sh -n scripts/sandbox-smoke.sh
 	sh -n scripts/install-shell.sh
+	sh -n jq-vet/ci/setup-vet-repo.sh
 	zsh -n jq-repo-setup/scripts/git-init-prompt.zsh
 	python3 -c "import ast, sys; ast.parse(open(sys.argv[1]).read())" jq-repo-setup/scripts/check-setup.py
 	@for s in */SKILL.md; do head -1 "$$s" | grep -qx -- '---' || { echo "$$s: no frontmatter"; exit 1; }; done
