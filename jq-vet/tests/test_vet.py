@@ -206,6 +206,15 @@ def test_missing_env_is_skipped_as_a_gap(tmp_path, src, isolated):
     assert results["verdict"] == "CANT_TELL"
 
 
+def test_an_env_var_a_check_declares_reaches_that_check_only(tmp_path, src, isolated, monkeypatch):
+    monkeypatch.setenv("VET_TEST_TOKEN", "s3cret")
+    monkeypatch.setenv("VET_TEST_PLAIN", "plain")
+    stub(isolated, "seen", f"echo \"${{VET_TEST_TOKEN:-unset}} ${{VET_TEST_PLAIN:-unset}}\" > \"$1.env\"; printf '%s' '{CLEAN_SARIF}' > \"$1\"")
+    _, _, out = run_vet(tmp_path, src, {"owner": tool("seen", "a.sarif", env=["VET_TEST_TOKEN"]), "other": tool("seen", "b.sarif")})
+    assert (out / "raw/a.sarif.env").read_text().split() == ["s3cret", "plain"]
+    assert (out / "raw/b.sarif.env").read_text().split() == ["unset", "plain"]
+
+
 def test_profile_filters_stages_without_making_a_gap(tmp_path, src, isolated):
     stub(isolated, "clean", f"printf '%s' '{CLEAN_SARIF}' > \"$1\"")
     checks = {"rep": tool("clean", stage="reputation"), "stat": tool("clean")}

@@ -665,10 +665,13 @@ def read_output(check: Check, output: Path, src: Path, cfg: Config) -> CheckResu
 
 
 def run_check(check: Check, ctx: Mapping[str, str], raw: Path, src: Path, cfg: Config) -> CheckResult:
-    """Run one tool. Its status comes from its output file, not its exit code."""
+    """Run one tool. Its status comes from its output file, not its exit code. An env var that
+    any check declares (a token) reaches only the checks that declare it."""
     output = raw / check.output
     output.unlink(missing_ok=True)  # never read a stale result from an earlier run
     argv = [arg.format_map(ctx) for arg in check.run]
+    declared = {var for c in cfg.checks.values() for var in c.env} - set(check.env)
+    env = {k: v for k, v in os.environ.items() if k not in declared}
     started = time.monotonic()
 
     def done(status: Status, reason: str, stderr: str = "") -> CheckResult:
@@ -676,7 +679,7 @@ def run_check(check: Check, ctx: Mapping[str, str], raw: Path, src: Path, cfg: C
                            duration_s=round(time.monotonic() - started, 1), gap=True)
 
     try:
-        proc = subprocess.run(argv, cwd=raw, capture_output=True, timeout=check.timeout, stdin=subprocess.DEVNULL)
+        proc = subprocess.run(argv, cwd=raw, capture_output=True, timeout=check.timeout, stdin=subprocess.DEVNULL, env=env)
     except subprocess.TimeoutExpired as e:
         return done(Status.TIMEOUT, f"stopped after {check.timeout}s", tail(e.stderr))
     except OSError as e:
