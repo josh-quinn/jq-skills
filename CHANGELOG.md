@@ -22,6 +22,13 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Versions follow [SemVer
   schema), and `deep` adds a `sandbox` check (jq-privacy-sandbox in Docker, asked for every
   time) ([ADR 0007](docs/adr/0007-run-the-privacy-audit-and-sandbox-as-jq-vet-agent-checks.md)).
 - `jq-privacy-sandbox` writes `sandbox-summary.json` beside `sandbox-report.md`.
+- `jq-vet` on GitHub: `ci/vet.yml` is a hardened `workflow_dispatch` workflow that vets a repository
+  URL on a throwaway runner and returns the report as an artifact. `ci/setup-vet-repo.sh` pushes it
+  to a private repository, and a test checks the template's hardening rules
+  ([ADR 0008](docs/adr/0008-run-jq-vet-on-a-throwaway-runner-from-a-private-repository.md)). The new
+  `ci` profile runs every stage that needs no agent. `--fail-on` exits 3 on a verdict that bad or
+  worse. `vet.py sandbox` runs a pending sandbox check without an agent. A variable a check lists
+  under `env` now reaches only that check.
 
 ## [0.3.0] - 2026-11-22
 

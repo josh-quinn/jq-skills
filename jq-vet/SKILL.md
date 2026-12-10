@@ -27,6 +27,7 @@ $V finish <out dir>                      # after you run the pending agent check
 | Profile | Stages |
 |---|---|
 | `quick` (default) | static |
+| `ci` | reputation, static: every stage that needs no agent |
 | `full` | reputation, static, privacy |
 | `deep` | full, plus sandbox and ai-audit |
 
@@ -42,7 +43,9 @@ is never touched. The report records the commit SHA. A folder that is not a git 
 refused with a message that says how to commit a copy of it.
 
 Other options: `--only ids`, `--skip ids`, `--enable ids` (comma-separated), `--config FILE`
-(repeatable), `--out DIR`, `--json`.
+(repeatable), `--out DIR`, `--json`. `run` and `finish` also take `--fail-on VERDICT`: they exit
+3 when the verdict is that bad or worse (NO_ISSUES_FOUND < CANT_TELL < NEEDS_DECISION <
+DO_NOT_USE). Without it they exit 0 whatever the verdict. Bad config or a failed fetch exits 2.
 
 ## Read the result
 
@@ -95,6 +98,34 @@ For each pending check:
    output it cannot parse, or a sandbox that never got the tool running, is an `ERROR`. Running
    it again changes nothing.
 
+## Run it on GitHub
+
+`ci/vet.yml` is a GitHub Actions workflow that runs `vet.py` on a throwaway runner, so the
+target never touches the user's machine. It runs only when someone starts it, and it hands back
+`report.md`, `results.json` and `raw/` as an artifact kept for 14 days. The cloned source is
+left out. `report.md` is also the job summary. The reasons for each hardening rule are in
+ADR 0008, and `tests/test_ci_workflow.py` fails when the template breaks one.
+
+1. Set up the repository once, and again after each jq-skills change you want to pin:
+   `<this skill's directory>/ci/setup-vet-repo.sh <owner>/<name>`. The script creates the
+   repository as private if it does not exist, and refuses one that is public. It pushes the
+   workflow pinned to the jq-skills commit checked out here. That commit must be pushed before
+   a run. `gh` needs the `workflow` scope (`gh auth refresh -h github.com -s workflow`). This
+   creates a repository on the user's account, so ask before you run it.
+2. Start a run: `gh workflow run vet.yml -R <owner>/<name> -f target=<repository URL>`. The
+   target must be an `https://` URL of a repository on github.com, gitlab.com or codeberg.org.
+   The inputs are `profile` (`ci`, the default, or `quick`), `fail_on` (default `DO_NOT_USE`),
+   `sandbox` (default false) and `sandbox_run`.
+3. Download the report: `gh run download -R <owner>/<name> <run id> -n jq-vet-report`. Read it
+   as described under "Read the result".
+
+With `sandbox` on, the run adds the sandbox stage and then runs
+`vet.py sandbox <out dir> [--run CMD]...`. This command installs the target in
+jq-privacy-sandbox's Docker sandbox, with registries forwarded and the work privacy profile. It
+then runs each line of `sandbox_run` (none means install only) and finishes the run. No agent
+takes part. The person who starts the run with `sandbox` on gives the go-ahead. Outside CI, the
+sandbox stays an agent check: ask the user before every run, as described under "Agent checks".
+
 ## Change what runs
 
 Everything is data. The layers, later winning, are the built-in `vet.yaml`, then
@@ -103,7 +134,8 @@ Everything is data. The layers, later winning, are the built-in `vet.yaml`, then
 
 - **Add a check** by dropping `<id>.yaml` into a folder listed under `check_dirs:`, or define it
   inline under `checks:`. The fields are `stage`, `kind` (`tool` or `agent`), `when` (facts that
-  must all hold), `requires` (binaries), `env`, `run` (for a tool, an argv list using `{src}`,
+  must all hold), `requires` (binaries), `env` (variables the check needs; a variable any check
+  lists reaches only the checks that list it, so `GITHUB_TOKEN` goes to Scorecard alone), `run` (for a tool, an argv list using `{src}`,
   `{out}`, `{repo}` and `{vet}`, this skill's folder), `skill` and `prompt` (for an agent, the
   skill to load and a text with the same placeholders), `consent` (an agent check that runs the
   target's code), `output`, `parse` (`sarif`, `scorecard`, `guarddog`, `privacy-audit` or
