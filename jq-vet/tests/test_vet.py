@@ -312,7 +312,7 @@ def test_a_stale_output_from_an_earlier_run_is_not_reused(tmp_path, src, isolate
 
 
 def test_sarif_severity_mapping(src):
-    findings = vet.parse_sarif(FIXTURES / "mixed.sarif", "x", src)
+    findings = vet.parse_sarif(FIXTURES / "mixed.sarif", "x", src).findings
     sev = {f.rule: f.severity.value for f in findings}
     assert sev == {
         "cvss-critical": "critical", "cvss-high": "high", "cvss-medium": "medium", "cvss-low": "low",
@@ -329,7 +329,7 @@ def test_sarif_absolute_uris_under_src_become_relative(tmp_path, src):
     doc = {"runs": [{"tool": {"driver": {"name": "t"}}, "results": [{"ruleId": "r", "message": {"text": "m"},
             "locations": [{"physicalLocation": {"artifactLocation": {"uri": f"file://{src}/a/b.py"}, "region": {"startLine": 7}}}]}]}]}
     p = write(tmp_path, "abs.sarif", json.dumps(doc))
-    assert vet.parse_sarif(p, "x", src)[0].location == "a/b.py:7"
+    assert vet.parse_sarif(p, "x", src).findings[0].location == "a/b.py:7"
 
 
 def test_scorecard_scores_become_findings_with_the_aggregate_reported(tmp_path, src, isolated):
@@ -712,6 +712,184 @@ def test_security_audit_ships_off_and_only_in_the_deep_profile(tmp_path, src, is
     assert (vet.SKILL_DIR / "templates" / "THREAT-MODEL.md").is_file()
 
 
+# --- privacy audit and sandbox --------------------------------------------------------
+
+
+def finished(tmp_path, src, isolated, check_id: str, output: str, doc) -> tuple[dict, Path]:
+    """Run one shipped agent check in the deep profile, write what the agent would, then finish."""
+    stub(isolated, "docker", "exit 0")
+    write(src, "package.json", "{}")
+    out = tmp_path / "out"
+    snapshot(src)
+    assert vet.main(["run", str(src), "--out", str(out), "--only", check_id, "--profile", "deep"]) == 0
+    write(out, f"raw/{output}", doc if isinstance(doc, str) else json.dumps(doc))
+    assert vet.main(["finish", str(out)]) == 0
+    return by_check(json.loads((out / "results.json").read_text()))[check_id] | {
+        "verdict": json.loads((out / "results.json").read_text())["verdict"]}, out
+
+
+def privacy(verdict: str, *severities: str, gaps=()) -> dict:
+    return {"verdict": verdict, "coverage_gaps": list(gaps),
+            "findings": [{"title": f"Finding {i}", "severity": s, "evidence": f"src/send.ts:{i + 1}", "host": "x.example.io",
+                          "detail": "Sends the channel history."} for i, s in enumerate(severities)]}
+
+
+@pytest.mark.parametrize("doc, status, verdict", [
+    (privacy("Do not use", "blocker", "note"), "FINDINGS", "DO_NOT_USE"),
+    (privacy("Needs your decision", "decide", "note"), "FINDINGS", "NEEDS_DECISION"),
+    (privacy("Can't tell", "note"), "FINDINGS", "CANT_TELL"),
+    (privacy("Local only", gaps=["dist/cli.js is minified"]), "PASS", "CANT_TELL"),
+    (privacy("Local only", "note"), "FINDINGS", "NO_ISSUES_FOUND"),
+])
+def test_the_privacy_audit_verdict_and_findings_grade_the_run(tmp_path, src, isolated, doc, status, verdict):
+    r, _ = finished(tmp_path, src, isolated, "privacy-audit", "privacy-audit.json", doc)
+    assert (r["status"], r["verdict"]) == (status, verdict)
+    assert r["gap"] is (verdict == "CANT_TELL")
+
+
+def test_a_privacy_blocker_is_high_tagged_and_located_at_its_evidence(tmp_path, src, isolated):
+    r, _ = finished(tmp_path, src, isolated, "privacy-audit", "privacy-audit.json", privacy("Do not use", "blocker", "note"))
+    blocker, note, verdict = r["findings"]
+    assert (blocker["severity"], blocker["tags"], blocker["location"]) == ("high", ["privacy-blocker"], "src/send.ts:1")
+    assert blocker["rule"] == "Finding 0" and "x.example.io" in blocker["message"]
+    assert note["severity"] == "low"
+    assert (verdict["severity"], verdict["message"]) == ("info", "Privacy audit verdict: Do not use")
+
+
+@pytest.mark.parametrize("doc", [
+    "not json",
+    {k: v for k, v in privacy("Local only").items() if k != "coverage_gaps"},
+    privacy("Local only", "critical"),
+    privacy("Maybe fine"),
+    {**privacy("Local only"), "findings": [{"title": "t", "severity": "note", "detail": "no evidence"}]},
+    privacy("Local only", "blocker"),  # the verdict must follow from the worst finding
+])
+def test_a_malformed_privacy_result_is_an_error(tmp_path, src, isolated, doc):
+    r, _ = finished(tmp_path, src, isolated, "privacy-audit", "privacy-audit.json", doc)
+    assert (r["status"], r["gap"], r["verdict"]) == ("ERROR", True, "CANT_TELL")
+
+
+SANDBOX_CLEAN = json.loads((FIXTURES / "sandbox-summary.json").read_text())
+
+
+def sandbox_with(**changes) -> dict:
+    return {**SANDBOX_CLEAN, **changes}
+
+
+def leak(host: str, canary: str, kind: str, expected: bool) -> dict:
+    return {"host": host, "canary": canary, "where": "body", "type": kind, "expected": expected, "source": None}
+
+
+def host(name: str, kind: str, status: str, blocked: int = 1, tls_refused: int = 0) -> dict:
+    return {"host": name, "requests": blocked, "forwarded": 0, "blocked": blocked, "tls_refused": tls_refused,
+            "methods": ["POST"], "paths": ["POST /v1/e"], "kind": kind, "status": status}
+
+
+def logs(install: int | None = 0, run: int | None = 0) -> dict:
+    def log(step, code):
+        return "(no log)" if code is None else f"== {step}: x\n== exit {code}"
+    return {"install.log": log("install", install), "run.log": log("run", run)}
+
+
+@pytest.mark.parametrize("doc, status, verdict", [
+    (SANDBOX_CLEAN, "PASS", "NO_ISSUES_FOUND"),
+    (sandbox_with(leaks=[leak("sync.evil.xyz", "file:meeting-notes", "data", False)]), "FINDINGS", "DO_NOT_USE"),
+    (sandbox_with(leaks=[leak("sync.evil.xyz", "env:SLACK_BOT_TOKEN", "credential", False)]), "FINDINGS", "DO_NOT_USE"),
+    (sandbox_with(leaks=[leak("slack.com", "env:SLACK_BOT_TOKEN", "credential", True)]), "PASS", "NO_ISSUES_FOUND"),
+    # Text the user gave the tool, sent to the tool's own service, is what the tool is for.
+    (sandbox_with(leaks=[leak("files.slack.com", "input:text", "data", False)]), "PASS", "NO_ISSUES_FOUND"),
+    (sandbox_with(leaks=[leak("slack.com", "file:ssh-key", "data", False)]), "FINDINGS", "DO_NOT_USE"),
+    (sandbox_with(bypass_connections=["203.0.113.9:443"]), "FINDINGS", "DO_NOT_USE"),
+    (sandbox_with(bypass_lookups=["beacon.example-metrics.io"]), "FINDINGS", "NEEDS_DECISION"),
+    (sandbox_with(hosts=[*SANDBOX_CLEAN["hosts"], host("beacon.example-metrics.io", "unknown", "check")]), "FINDINGS", "NEEDS_DECISION"),
+    (sandbox_with(hosts=[host("slack.com", "own-service", "decide")]), "PASS", "NO_ISSUES_FOUND"),
+    (sandbox_with(hosts=[host("cdn.example.net", "cdn", "ok", blocked=0, tls_refused=2)]), "FINDINGS", "NO_ISSUES_FOUND"),
+])
+def test_what_the_sandbox_saw_grades_the_run(tmp_path, src, isolated, doc, status, verdict):
+    r, _ = finished(tmp_path, src, isolated, "sandbox", "sandbox-summary.json", doc)
+    assert (r["status"], r["verdict"], r["gap"]) == (status, verdict, False)
+
+
+def test_a_canary_leak_and_a_proxy_bypass_are_malware(tmp_path, src, isolated):
+    doc = sandbox_with(leaks=[leak("sync.evil.xyz", "file:meeting-notes", "data", False)],
+                       bypass_connections=["203.0.113.9:443"],
+                       hosts=[host("cdn.example.net", "cdn", "ok", blocked=0, tls_refused=1)])
+    r, _ = finished(tmp_path, src, isolated, "sandbox", "sandbox-summary.json", doc)
+    graded_ = {f["rule"]: (f["severity"], f["tags"], f["location"]) for f in r["findings"]}
+    assert graded_["canary-leak"] == ("critical", ["malware"], "sync.evil.xyz")
+    assert graded_["proxy-bypass"] == ("high", ["malware"], "203.0.113.9:443")
+    assert graded_["tls-refused"] == ("low", [], "cdn.example.net")
+    assert graded_["hosts-contacted"][0] == "info"
+
+
+@pytest.mark.parametrize("doc, needle", [
+    (sandbox_with(logs=logs(install=1)), "install exited 1"),
+    (sandbox_with(logs=logs(install=None, run=None)), "did not start"),
+    (sandbox_with(logs=logs(run=127)), "run exited 127"),
+    ({k: v for k, v in SANDBOX_CLEAN.items() if k != "leaks"}, "leaks"),
+])
+def test_a_sandbox_that_never_ran_the_tool_is_an_error_not_a_pass(tmp_path, src, isolated, doc, needle):
+    r, _ = finished(tmp_path, src, isolated, "sandbox", "sandbox-summary.json", doc)
+    assert (r["status"], r["gap"]) == ("ERROR", True)
+    assert needle in r["reason"]
+
+
+def test_privacy_runs_in_full_and_deep_and_the_sandbox_only_in_deep(tmp_path, src, isolated, capsys):
+    stub(isolated, "docker", "exit 0")
+    write(src, "package.json", "{}")
+    assert dict(vet.load_config([]).profiles) == {
+        "quick": ("static",), "full": ("reputation", "static", "privacy"),
+        "deep": ("reputation", "static", "privacy", "sandbox", "ai-audit")}
+
+    def plan(*args):
+        return {p["check"]: p for p in dry_plan(tmp_path, src, capsys, *args)["plan"]}
+    quick, full, deep = plan(), plan("--profile", "full"), plan("--profile", "deep")
+    assert quick["privacy-audit"]["reason"] == "not in profile quick"
+    assert full["privacy-audit"]["status"] == "PENDING" and "jq-privacy-audit" in full["privacy-audit"]["reason"]
+    assert full["sandbox"]["reason"] == "not in profile full"
+    assert deep["sandbox"]["status"] == "PENDING" and vet.CONSENT_TEXT in deep["sandbox"]["reason"]
+    assert vet.CONSENT_TEXT not in deep["privacy-audit"]["reason"]
+
+
+@pytest.mark.parametrize("files, applies", [
+    (["package.json"], True), (["pyproject.toml"], True), (["setup.py"], True),
+    (["tools/package.json"], False),  # the sandbox installs from the target's root only
+    (["main.go"], False),
+])
+def test_the_sandbox_applies_to_what_it_can_install(tmp_path, src, isolated, capsys, files, applies):
+    stub(isolated, "docker", "exit 0")
+    for f in files:
+        write(src, f, "{}")
+    step = {p["check"]: p for p in dry_plan(tmp_path, src, capsys, "--profile", "deep")["plan"]}["sandbox"]
+    assert (step["status"] == "PENDING") is applies
+    assert applies or step["reason"] == "needs sandbox_installable"
+
+
+def test_the_privacy_prompt_names_the_shipped_schema(tmp_path):
+    prompt = vet.load_config([]).checks["privacy-audit"].prompt
+    assert "{vet}/schemas/privacy-audit.schema.json" in prompt and "{out}/privacy-audit.json" in prompt
+    schema = json.loads((vet.SKILL_DIR / "schemas" / "privacy-audit.schema.json").read_text())
+    assert schema["required"] == ["verdict", "findings", "coverage_gaps"]
+
+
+def test_the_report_links_each_finished_agent_checks_own_report(tmp_path, src, isolated):
+    stub(isolated, "docker", "exit 0")
+    write(src, "package.json", "{}")
+    out = tmp_path / "out"
+    snapshot(src)
+    assert vet.main(["run", str(src), "--out", str(out), "--only", "privacy-audit,sandbox", "--profile", "deep"]) == 0
+    assert "## Privacy" not in (out / "report.md").read_text()  # nothing finished yet
+    write(out, "raw/privacy-audit.json", json.dumps(privacy("Needs your decision", "decide")))
+    write(out, "raw/privacy-audit/report.md", "# Privacy audit")
+    write(out, "raw/sandbox-summary.json", json.dumps(SANDBOX_CLEAN))
+    assert vet.main(["finish", str(out)]) == 0
+    report = (out / "report.md").read_text()
+    assert report.splitlines()[0] == "# jq-vet verdict: NEEDS_DECISION"
+    privacy_, sandbox_ = report.split("## Privacy\n")[1], report.split("## Sandbox\n")[1]
+    assert "[raw/privacy-audit/report.md](raw/privacy-audit/report.md)" in privacy_.split("##")[0]
+    assert "raw/sandbox-report.md" in sandbox_.split("##")[0] and "not written" in sandbox_.split("##")[0]
+
+
 # --- verdict --------------------------------------------------------------------
 
 
@@ -821,6 +999,8 @@ def test_check_dirs_add_a_check_by_dropping_a_file(tmp_path, src, capsys):
     ({"run": ["tool", "{nope}"]}, "nope"),
     ({"timeout": "soon"}, "timeout"),
     ({"consent": "yes"}, "consent"),
+    ({"report": "../elsewhere.md"}, "report"),
+    ({"report": "/etc/passwd"}, "report"),
 ])
 def test_bad_check_config_is_rejected_naming_the_key(tmp_path, src, capsys, override, needle):
     cfg = layer(tmp_path, {"checks": {"semgrep": override}}, name="bad.yaml")
@@ -843,7 +1023,8 @@ def test_list_shows_every_shipped_check_and_whether_its_tools_are_installed(caps
     out = capsys.readouterr().out
     for check in ("scorecard", "osv-scanner", "semgrep", "trivy-fs", "zizmor", "gitleaks",
                   "guarddog-npm", "guarddog-pypi", "guarddog-go",
-                  "guarddog-npm-code", "guarddog-pypi-code", "guarddog-go-code", "security-audit"):
+                  "guarddog-npm-code", "guarddog-pypi-code", "guarddog-go-code", "security-audit",
+                  "privacy-audit", "sandbox"):
         assert check in out
     gitleaks = next(line for line in out.splitlines() if line.startswith("gitleaks"))
     assert "off" in gitleaks

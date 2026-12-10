@@ -11,13 +11,14 @@ data_dir: ~/.local/share/jq-tools
 timeout: 900
 
 # A profile is the list of stages it runs. A check's stage must be one of these.
-# ai-audit checks are run by the coding agent with a skill and can cost money and hours, so
-# only `deep` includes them; `full` never does.
+# The privacy, sandbox and ai-audit stages hold agent checks: the coding agent runs them with
+# a skill. The sandbox runs the target's code and an ai-audit can cost money and hours, so
+# only `deep` includes them.
 default_profile: quick
 profiles:
   quick: [static]
-  full: [reputation, static]
-  deep: [reputation, static, ai-audit]
+  full: [reputation, static, privacy]
+  deep: [reputation, static, privacy, sandbox, ai-audit]
 
 # Facts a check can require in `when`. Each fact is true when any of its globs matches a file
 # under the target. Globs are relative to the target root: `*` and `?` stay inside one folder,
@@ -54,6 +55,9 @@ facts:
                 "**/*.cts", "**/*.tsx"]
   has_python_code: ["**/*.py", "**/pyproject.toml", "**/setup.cfg"]
   has_go_code: ["**/*.go"]
+  # What jq-privacy-sandbox can install from a source folder: it looks at the root only
+  # (npm install for package.json, pip install for pyproject.toml or setup.py).
+  sandbox_installable: [package.json, pyproject.toml, setup.py]
   has_actions:
     - ".github/workflows/*.yml"
     - ".github/workflows/*.yaml"
@@ -69,9 +73,12 @@ facts:
 # The question is whether the author or the supply chain is hostile, not whether the code has
 # bugs. Only malware blocks; a critical CVE is a vulnerability, so it needs a decision
 # (ADR 0005). To block on critical CVEs too, add `- severity: critical` under blocker.
+# A privacy-audit blocker (undisclosed sending of personal data, credential collection, code
+# fetched and run) also blocks: on a work laptop it is as bad as malware (ADR 0007).
 policy:
   blocker:
     - tag: malware
+    - tag: privacy-blocker
   decide:
     - severity: high
 

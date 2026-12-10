@@ -1,0 +1,35 @@
+{
+  "settings": {
+    "target": "/runs/demo/source",
+    "package": null,
+    "kind": "node",
+    "mode": "registries",
+    "allow": ["files.pythonhosted.org", "pypi.org", "registry.npmjs.org", "registry.yarnpkg.com"],
+    "profile": "work",
+    "own": ["slack.com"],
+    "install": "npm install --no-audit --no-fund",
+    "run": "node cli.js --help",
+    "timeout": 120
+  },
+  "hosts": [
+    {
+      "host": "registry.npmjs.org",
+      "requests": 12,
+      "forwarded": 12,
+      "blocked": 0,
+      "tls_refused": 0,
+      "methods": ["GET"],
+      "paths": ["GET /commander", "GET /chalk"],
+      "kind": "unknown",
+      "status": "check"
+    }
+  ],
+  "leaks": [],
+  "bypass_lookups": [],
+  "bypass_connections": [],
+  "logs": {
+    "install.log": "== install: npm install --no-audit --no-fund\nadded 12 packages in 2s\n== exit 0",
+    "run.log": "== run: node cli.js --help\nUsage: demo [options]\n== exit 0"
+  },
+  "tools_listed": false
+}

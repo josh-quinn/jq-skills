@@ -120,6 +120,7 @@ class Check:
     enabled: bool = True
     stdout: bool = False  # the tool prints its output; save stdout as `output`
     consent: bool = False  # kind agent: runs the target's code, so the agent asks the user before each run
+    report: str = ""  # a report for people, relative to {out}; report.md links it once the check has run
     notes: str = ""
 
 
@@ -133,6 +134,15 @@ class Finding:
     tags: tuple[str, ...] = ()
     package: str = ""  # name@version, for findings about a dependency
     aliases: tuple[str, ...] = ()  # other ids for the same advisory (CVE, GHSA)
+
+
+@dataclass(frozen=True)
+class Parsed:
+    """What a parser read from a check's output. Each entry in `gaps` names something the check
+    could not cover, and makes the check a coverage gap even when it finished."""
+
+    findings: list[Finding]
+    gaps: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -336,7 +346,8 @@ def parse_classification(data, where: str) -> Classification:
 
 CHECK_FIELDS: dict[str, type] = {"id": str, "stage": str, "kind": str, "when": list, "requires": list, "env": list,
                                  "run": list, "skill": str, "prompt": str, "output": str, "parse": str,
-                                 "timeout": int, "enabled": bool, "stdout": bool, "consent": bool, "notes": str}
+                                 "timeout": int, "enabled": bool, "stdout": bool, "consent": bool, "report": str,
+                                 "notes": str}
 KIND_FIELDS = {Kind.TOOL: ("run",), Kind.AGENT: ("skill", "prompt")}
 CONSENT_TEXT = "needs your go-ahead: runs the target's code in Docker"
 
@@ -442,6 +453,8 @@ def build_check(cid: str, data: dict, where: str, stages: set[str], facts: set[s
             raise ConfigError(f"{where}: {key}: unknown placeholder {{{unknown.pop()}}} (use {{src}}, {{out}}, {{repo}}, {{vet}})")
     if Path(data["output"]).name != data["output"] or data["output"] in ("", ".", ".."):
         raise ConfigError(f"{where}: output: '{data['output']}' must be a plain file name")
+    if "report" in data and (Path(data["report"]).is_absolute() or ".." in Path(data["report"]).parts):
+        raise ConfigError(f"{where}: report: '{data['report']}' must be a path inside {{out}}")
     check_timeout = data.get("timeout", timeout)
     if check_timeout <= 0:
         raise ConfigError(f"{where}: timeout: must be more than 0 seconds")
@@ -450,7 +463,7 @@ def build_check(cid: str, data: dict, where: str, stages: set[str], facts: set[s
                  parse=data["parse"], timeout=check_timeout, when=tuple(data.get("when", ())),
                  requires=tuple(data.get("requires", ())), env=tuple(data.get("env", ())),
                  enabled=data.get("enabled", True), stdout=data.get("stdout", False), consent=data.get("consent", False),
-                 notes=data.get("notes", ""))
+                 report=data.get("report", ""), notes=data.get("notes", ""))
 
 
 def load_config(extra: list[Path]) -> Config:
@@ -634,11 +647,13 @@ def read_output(check: Check, output: Path, src: Path, cfg: Config) -> CheckResu
                            suppressed=list(suppressed), output=str(output), gap=gap)
 
     try:
-        findings = PARSERS[check.parse](output, check.id, src)
+        parsed = PARSERS[check.parse](output, check.id, src)
     except (ValueError, KeyError, TypeError, AttributeError, IndexError) as e:
         return result(Status.ERROR, f"could not parse {check.output}: {type(e).__name__}: {e}", gap=True)
-    kept, dropped = grade(findings, cfg)
-    return result(*outcome(kept, dropped), kept, dropped)
+    kept, dropped = grade(parsed.findings, cfg)
+    status, reason = outcome(kept, dropped)
+    gaps = f"could not cover: {'; '.join(parsed.gaps)}" if parsed.gaps else ""
+    return result(status, "; ".join(p for p in (reason, gaps) if p), kept, dropped, gap=bool(parsed.gaps))
 
 
 def run_check(check: Check, ctx: Mapping[str, str], raw: Path, src: Path, cfg: Config) -> CheckResult:
@@ -728,7 +743,7 @@ def sarif_location(result: dict, src: Path) -> str:
     return ""
 
 
-def parse_sarif(path: Path, check_id: str, src: Path) -> list[Finding]:
+def parse_sarif(path: Path, check_id: str, src: Path) -> Parsed:
     doc = json.loads(path.read_text(encoding="utf-8"))
     findings = []
     for run in doc["runs"]:
@@ -752,13 +767,13 @@ def parse_sarif(path: Path, check_id: str, src: Path) -> list[Finding]:
             aliases = tuple(str(a) for a in rule.get("deprecatedIds") or [] if a != rule_id)
             findings.append(Finding(check_id, rule_id, severity, message.strip(), sarif_location(res, src), tags,
                                     package, aliases))
-    return findings
+    return Parsed(findings)
 
 
 SCORECARD_HIGH = frozenset({"Dangerous-Workflow", "Binary-Artifacts"})
 
 
-def parse_scorecard(path: Path, check_id: str, src: Path) -> list[Finding]:
+def parse_scorecard(path: Path, check_id: str, src: Path) -> Parsed:
     doc = json.loads(path.read_text(encoding="utf-8"))
     repo = doc["repo"]["name"]
     findings = [Finding(check_id, "aggregate", Severity.INFO, f"Scorecard aggregate score {doc['score']}/10", repo, ("scorecard",))]
@@ -768,10 +783,10 @@ def parse_scorecard(path: Path, check_id: str, src: Path) -> list[Finding]:
             severity = Severity.HIGH if c["name"] in SCORECARD_HIGH else Severity.MEDIUM
             findings.append(Finding(check_id, c["name"], severity, f"{c['name']} scored {score}/10: {c.get('reason', '')}",
                                     repo, ("scorecard",)))
-    return findings
+    return Parsed(findings)
 
 
-def parse_guarddog(path: Path, check_id: str, src: Path) -> list[Finding]:
+def parse_guarddog(path: Path, check_id: str, src: Path) -> Parsed:
     """guarddog `scan --output-format json`: every rule hit is a medium finding. Which rules show
     intent is decided by `classify` in vet.yaml, not here. A rule that failed to run is a note."""
     doc = json.loads(path.read_text(encoding="utf-8"))
@@ -789,11 +804,112 @@ def parse_guarddog(path: Path, check_id: str, src: Path) -> list[Finding]:
     if "score" in score:
         findings.append(Finding(check_id, "risk-score", Severity.INFO,
                                 f"guarddog risk score {score['score']}/10 ({score.get('label', '')})", ""))
-    return findings
+    return Parsed(findings)
 
 
-PARSERS: dict[str, Callable[[Path, str, Path], list[Finding]]] = {"sarif": parse_sarif, "scorecard": parse_scorecard,
-                                                                  "guarddog": parse_guarddog}
+SCHEMA_TYPES = {"object": dict, "array": list, "string": str}
+
+
+def conform(value, schema: dict, where: str) -> None:
+    """Check agent output against the part of JSON Schema that schemas/ uses (type, enum,
+    required, properties, items). Raises ValueError naming the first bad field."""
+    if "type" in schema and not isinstance(value, SCHEMA_TYPES[schema["type"]]):
+        raise ValueError(f"{where}: expected {schema['type']}, got {type(value).__name__}")
+    if "enum" in schema and value not in schema["enum"]:
+        raise ValueError(f"{where}: '{value}' is not one of: {', '.join(schema['enum'])}")
+    for key in schema.get("required", ()):
+        if key not in value:
+            raise ValueError(f"{where}: missing '{key}'")
+    for key, sub in schema.get("properties", {}).items():
+        if key in value:
+            conform(value[key], sub, f"{where}.{key}")
+    for i, item in enumerate(value if "items" in schema else ()):
+        conform(item, schema["items"], f"{where}[{i}]")
+
+
+# jq-privacy-common/references/policy.md: its severities as jq-vet's, and the verdict each one forces.
+PRIVACY_SEVERITY = {"blocker": (Severity.HIGH, ("privacy-blocker",)), "decide": (Severity.HIGH, ()),
+                    "note": (Severity.LOW, ())}
+PRIVACY_VERDICT = {"blocker": "Do not use", "decide": "Needs your decision"}
+PRIVACY_CANT_TELL = "Can't tell"
+
+
+def parse_privacy_audit(path: Path, check_id: str, src: Path) -> Parsed:
+    """The privacy-audit agent check's JSON, checked against schemas/privacy-audit.schema.json."""
+    doc = json.loads(path.read_text(encoding="utf-8"))
+    conform(doc, json.loads((SKILL_DIR / "schemas" / "privacy-audit.schema.json").read_text(encoding="utf-8")), path.name)
+    worst = next((s for s in PRIVACY_VERDICT if any(f["severity"] == s for f in doc["findings"])), None)
+    expected = PRIVACY_VERDICT.get(worst, "Local only")
+    if doc["verdict"] not in (expected, PRIVACY_CANT_TELL):
+        raise ValueError(f"{path.name}: verdict '{doc['verdict']}' does not follow from the findings (expected '{expected}')")
+    findings = [Finding(check_id, f["title"], PRIVACY_SEVERITY[f["severity"]][0],
+                        f["detail"] + (f" (host: {f['host']})" if f.get("host") else ""), f["evidence"],
+                        PRIVACY_SEVERITY[f["severity"]][1]) for f in doc["findings"]]
+    findings.append(Finding(check_id, "privacy-verdict", Severity.INFO, f"Privacy audit verdict: {doc['verdict']}", ""))
+    cant_tell = ["the audit's verdict is Can't tell"] if doc["verdict"] == PRIVACY_CANT_TELL else []
+    return Parsed(findings, (*cant_tell, *doc["coverage_gaps"]))
+
+
+EXIT_RE = re.compile(r"^== exit (\d+)$", re.MULTILINE)  # the last line sandbox.py's run.sh writes to each log
+NOT_STARTED = frozenset({126, 127})  # sh: the command was not found or could not be executed
+
+
+def log_exit(log: str) -> int | None:
+    codes = EXIT_RE.findall(log)
+    return int(codes[-1]) if codes else None
+
+
+def own_host(host: str, domains: list[str]) -> bool:
+    return any(host == d or host.endswith("." + d) for d in domains)
+
+
+def parse_sandbox(path: Path, check_id: str, src: Path) -> Parsed:
+    """sandbox-summary.json from jq-privacy-sandbox (its summarise()). The severities are set
+    here rather than by `classify`: they follow from how the sandbox works, not from a scanner's
+    rule list. A planted fake leaving for anywhere but its own service, or a connection made
+    around the proxy the sandbox configured, is hostile on its face, so both are malware."""
+    doc = json.loads(path.read_text(encoding="utf-8"))
+    settings, logs = doc["settings"], doc["logs"]
+    install, run = log_exit(logs["install.log"]), log_exit(logs["run.log"])
+    if install is None:
+        raise ValueError("no install result in install.log: the sandbox did not start")
+    if install:
+        raise ValueError(f"install exited {install}, so the tool never ran: {logs['install.log'][-300:]}")
+    if run is None or run in NOT_STARTED:
+        raise ValueError(f"run exited {run}: the command did not start: {logs['run.log'][-300:]}")
+    findings = []
+    for leak in doc["leaks"]:
+        if leak["expected"]:
+            continue  # a fake credential sent to its own service
+        what = f"planted {leak['canary']} ({leak['source'] or 'credential'}) in the {leak['where']} of a request to {leak['host']}"
+        if leak["canary"] == "input:text" and own_host(leak["host"], settings["own"]):
+            findings.append(Finding(check_id, "input-to-own-service", Severity.INFO, f"Expected use: {what}", leak["host"]))
+        else:
+            findings.append(Finding(check_id, "canary-leak", Severity.CRITICAL, f"{what}; the sandbox blocked it",
+                                    leak["host"], ("malware",)))
+    findings += [Finding(check_id, "proxy-bypass", Severity.HIGH, f"Direct connection to {c}, around the proxy", c, ("malware",))
+                 for c in doc["bypass_connections"]]
+    findings += [Finding(check_id, "dns-outside-proxy", Severity.HIGH,
+                         f"DNS lookup of {name}, a host never requested through the proxy", name)
+                 for name in doc["bypass_lookups"]]
+    for h in doc["hosts"]:
+        if h["blocked"] and h["status"] != "ok" and h["kind"] != "own-service":
+            findings.append(Finding(check_id, f"blocked-{h['kind']}", Severity.HIGH,
+                                    f"{h['blocked']} blocked request(s) to {h['host']} ({h['kind']}): {'; '.join(h['paths'][:3])}",
+                                    h["host"]))
+        if h["tls_refused"]:
+            findings.append(Finding(check_id, "tls-refused", Severity.LOW,
+                                    f"{h['host']} refused the proxy's certificate {h['tls_refused']} time(s): host known, content not",
+                                    h["host"]))
+    contacted = ", ".join(f"{h['host']} ({h['forwarded']} forwarded, {h['blocked']} blocked)" for h in doc["hosts"]) or "none"
+    findings.append(Finding(check_id, "hosts-contacted", Severity.INFO,
+                            f"Sandbox in {settings['mode']} mode ran `{settings['run']}`; hosts contacted: {contacted}", ""))
+    return Parsed(findings)
+
+
+PARSERS: dict[str, Callable[[Path, str, Path], Parsed]] = {
+    "sarif": parse_sarif, "scorecard": parse_scorecard, "guarddog": parse_guarddog,
+    "privacy-audit": parse_privacy_audit, "sandbox": parse_sandbox}
 
 
 # --- verdict and report -----------------------------------------------------------------
@@ -867,8 +983,23 @@ def capped(lines: list[str], what: str) -> list[str]:
     return [*lines[:REPORT_LIMIT], f"- ... and {len(lines) - REPORT_LIMIT} more {what} in results.json"]
 
 
+def report_sections(results: list[CheckResult], checks: Mapping[str, Check], out: Path) -> list[str]:
+    """One section per stage, for each check that ran and names a report of its own."""
+    by_stage: dict[str, list[str]] = {}
+    for r in results:
+        check = checks.get(r.check)
+        if not check or not check.report or r.status in (Status.PENDING, Status.SKIPPED, Status.NA):
+            continue
+        link = f"raw/{check.report}"
+        full = f"[{link}]({link})" if (out / link).is_file() else f"not written (expected at {link})"
+        by_stage.setdefault(r.stage, []).append(f"- {r.check}: {r.status.value}{f', {r.reason}' if r.reason else ''}. "
+                                                f"Full report: {full}")
+    return [line for stage, items in by_stage.items()
+            for line in (f"## {stage.replace('-', ' ').capitalize()}", "", *items, "")]
+
+
 def render_report(target: Target, profile: str, facts: Mapping[str, bool], results: list[CheckResult],
-                  verdict: Verdict, policy: Policy, when: str) -> str:
+                  verdict: Verdict, policy: Policy, when: str, sections: list[str] = ()) -> str:
     merged = merge_findings(results)
     blockers = [m for m in merged if any(p.matches(m.finding) for p in policy.blocker)]
     decide_ = [m for m in merged if m not in blockers and any(p.matches(m.finding) for p in policy.decide)]
@@ -883,6 +1014,7 @@ def render_report(target: Target, profile: str, facts: Mapping[str, bool], resul
              "(the same advisory for the same package, or the same rule, line and message)", ""]
     lines += ["## Blockers", "", *(capped([merged_line(m) for m in blockers], "blockers") or ["None."]), ""]
     lines += ["## Needs a decision", "", *(capped([merged_line(m) for m in decide_], "findings") or ["None."]), ""]
+    lines += sections
     pending = [r for r in results if r.status is Status.PENDING]
     if pending:
         lines += ["## Pending agent checks", "", "The coding agent runs these, not vet.py. For each: load the skill, "
@@ -951,8 +1083,8 @@ def write_run(out: Path, run: dict, target: Target, results: list[CheckResult], 
            "merged_findings": [merged_json(m) for m in merge_findings(results)]}
     (out / "results.json").write_text(to_json(doc) + "\n", encoding="utf-8")
     report = out / "report.md"
-    report.write_text(render_report(target, run["profile"], run["facts"], results, verdict, cfg.policy, run["started"]),
-                      encoding="utf-8")
+    report.write_text(render_report(target, run["profile"], run["facts"], results, verdict, cfg.policy, run["started"],
+                                    report_sections(results, cfg.checks, out)), encoding="utf-8")
     print(to_json(doc) if as_json else summary(target, run["profile"], results, verdict, report))
 
 
