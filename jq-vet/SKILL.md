@@ -53,6 +53,7 @@ Tell the user the verdict and the findings behind it in plain words: what the fi
 it is (file and line), and whether it affects them. A vulnerable dev dependency in a test
 folder is a different risk from one in the shipped CLI, so read the location before you judge.
 When several checks report the same advisory for the same package (osv-scanner and trivy often
+do), or the same rule at the same line with the same message (guarddog's per-language code scans
 do), the report lists it once with every check that found it. `results.json` keeps each check's
 raw findings, and the merged list under `merged_findings`. Always pass on the **Coverage gaps**
 section. A clean verdict with gaps is not clean. If a check reports ERROR, quote its stderr tail

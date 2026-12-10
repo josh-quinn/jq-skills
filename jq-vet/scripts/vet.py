@@ -865,7 +865,7 @@ def render_report(target: Target, profile: str, facts: Mapping[str, bool], resul
              f"- Profile: {profile}; run {when}",
              "- Facts: " + ", ".join(f"{k}={'yes' if v else 'no'}" for k, v in facts.items()),
              f"- {raw_count} findings from all checks, {len(merged) - len(info)} after merging duplicates "
-             "(the same advisory for the same package, from any check)", ""]
+             "(the same advisory for the same package, or the same rule, line and message)", ""]
     lines += ["## Blockers", "", *(capped([merged_line(m) for m in blockers], "blockers") or ["None."]), ""]
     lines += ["## Needs a decision", "", *(capped([merged_line(m) for m in decide_], "findings") or ["None."]), ""]
     pending = [r for r in results if r.status is Status.PENDING]
