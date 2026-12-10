@@ -160,6 +160,15 @@ class Matcher:
                 and (self.rule is None or fnmatch.fnmatchcase(f.rule, self.rule)))
 
 
+def path_matches(pattern: str, location: str) -> bool:
+    """Shell-style match on a finding's location (file or file:line), where `*` also matches `/`.
+    A leading `**/` also matches at the root, and a pattern without `/` also matches the file
+    name in any folder."""
+    file = re.sub(r":\d+$", "", location)
+    names = {location, file} | ({file.rsplit("/", 1)[-1]} if "/" not in pattern else set())
+    return any(fnmatch.fnmatchcase(name, p) for name in names for p in {pattern, pattern.removeprefix("**/")})
+
+
 @dataclass(frozen=True)
 class Suppression:
     check: str
@@ -168,22 +177,23 @@ class Suppression:
     path: str = "*"
 
     def matches(self, f: Finding) -> bool:
-        file = re.sub(r":\d+$", "", f.location)
         return (fnmatch.fnmatchcase(f.check, self.check) and fnmatch.fnmatchcase(f.rule, self.rule)
-                and (fnmatch.fnmatchcase(f.location, self.path) or fnmatch.fnmatchcase(file, self.path)))
+                and path_matches(self.path, f.location))
 
 
 @dataclass(frozen=True)
 class Classification:
-    """Re-grades a check's findings by rule: sets the severity (if given) and adds tags."""
+    """Re-grades a check's findings by rule and place: sets the severity (if given) and adds tags."""
 
     check: str
     rules: tuple[str, ...]
     severity: Severity | None = None
     tags: tuple[str, ...] = ()
+    paths: tuple[str, ...] = ("*",)
 
     def matches(self, f: Finding) -> bool:
-        return fnmatch.fnmatchcase(f.check, self.check) and any(fnmatch.fnmatchcase(f.rule, r) for r in self.rules)
+        return (fnmatch.fnmatchcase(f.check, self.check) and any(fnmatch.fnmatchcase(f.rule, r) for r in self.rules)
+                and any(path_matches(p, f.location) for p in self.paths))
 
     def apply(self, f: Finding) -> Finding:
         return replace(f, severity=self.severity or f.severity, tags=tuple(dict.fromkeys((*f.tags, *self.tags))))
@@ -202,7 +212,7 @@ class Config:
     profiles: Mapping[str, tuple[str, ...]]
     facts: Mapping[str, tuple[str, ...]]
     policy: Policy
-    classify: tuple[Classification, ...]  # later layers first; the first match wins
+    classify: tuple[Classification, ...]  # later layers first, each in its own order; the first match wins
     suppress: tuple[Suppression, ...]
     checks: Mapping[str, Check]
 
@@ -312,7 +322,7 @@ def parse_suppression(data, where: str) -> Suppression:
 
 def parse_classification(data, where: str) -> Classification:
     expect(data, dict, where)
-    no_unknown_keys(data, {"check", "rules", "severity", "tags"}, where)
+    no_unknown_keys(data, {"check", "rules", "paths", "severity", "tags"}, where)
     if "check" not in data:
         raise ConfigError(f"{where}: 'check' is required")
     rules = str_list(data.get("rules", []), f"{where}.rules")
@@ -320,7 +330,8 @@ def parse_classification(data, where: str) -> Classification:
         raise ConfigError(f"{where}: 'rules' needs at least one rule pattern")
     return Classification(check=expect(data["check"], str, f"{where}.check"), rules=rules,
                           severity=parse_severity(data["severity"], f"{where}.severity") if "severity" in data else None,
-                          tags=str_list(data.get("tags", []), f"{where}.tags"))
+                          tags=str_list(data.get("tags", []), f"{where}.tags"),
+                          paths=str_list(data["paths"], f"{where}.paths") if "paths" in data else ("*",))
 
 
 CHECK_FIELDS: dict[str, type] = {"id": str, "stage": str, "kind": str, "when": list, "requires": list, "env": list,
@@ -466,7 +477,8 @@ def load_config(extra: list[Path]) -> Config:
 
     return Config(data_dir=Path(merged["data_dir"]).expanduser(), default_profile=merged["default_profile"],
                   profiles=profiles, facts=facts, policy=parse_policy(merged["policy"], "policy"),
-                  classify=tuple(parse_classification(c, "classify") for c in reversed(merged.get("classify", []))),
+                  classify=tuple(parse_classification(c, "classify") for _, layer in reversed(layers)
+                                 for c in layer.get("classify") or []),
                   suppress=tuple(parse_suppression(s, "suppress") for s in merged.get("suppress", [])),
                   checks=checks)
 
@@ -593,7 +605,7 @@ def tail(data: bytes | str | None) -> str:
 
 
 def grade(findings: list[Finding], cfg: Config) -> tuple[list[Finding], list[Suppressed]]:
-    """Re-grade each finding (the last matching classify entry wins), then drop suppressed ones."""
+    """Re-grade each finding (the first matching classify entry wins), then drop suppressed ones."""
     kept, dropped = [], []
     for f in findings:
         f = next((c.apply(f) for c in cfg.classify if c.matches(f)), f)

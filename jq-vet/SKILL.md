@@ -94,9 +94,10 @@ Everything is data. The layers, later winning, are the built-in `vet.yaml`, then
   `--skip` or `--enable`.
 - **Change the verdict rules** with `policy:` (`blocker` and `decide` matchers on severity, tag,
   check or rule).
-- **Re-grade a rule** with `classify: [{check, rules, severity, tags}]`. This is how guarddog's
-  intent rules get the `malware` tag; the last matching entry wins, so a later layer can
-  downgrade one.
+- **Re-grade a rule** with `classify: [{check, rules, paths, severity, tags}]`. This is how
+  guarddog's intent rules get the `malware` tag, and `paths` keeps the noisy ones from blocking
+  on hits in tests, docs and vendored code. The first matching entry wins and later layers come
+  first, so a later layer can downgrade one.
 - **Accept a finding** with `suppress: [{check, rule, path, reason}]`. The reason is required.
   A suppressed finding leaves the verdict but stays in the report.
 

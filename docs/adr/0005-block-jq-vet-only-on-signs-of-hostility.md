@@ -24,15 +24,21 @@ intent signals under `classify:`. guarddog's rules are the first such list, in t
 - **malware** (high, blocks): rules whose patterns are specific to attacks, such as system
   info sent out, messenger webhooks, DNS exfiltration, reverse shells, code downloaded and
   loaded at run time, eval of self-decoding payloads, install-time code, keyloggers and worms.
-- **decide** (high, no tag): rules named for intent whose patterns are plain substrings. Real
-  runs on three legitimate repositories hit them in ordinary code: documentation IP addresses
-  in tests, `.bashrc` in a test string, Go's `Exec(`, minified vendored bundles, and any
-  `downloadFile(` call.
+- **noisy** (high; malware only in shipped code): rules named for intent whose patterns are
+  plain substrings. Real runs on three legitimate repositories hit them almost only in tests,
+  docs and vendored bundles: documentation IP addresses in Go tests, `.bashrc` in a test
+  string, `Exec(` and `Eval(` in tests, and a minified bundle under `node_modules`. So a hit
+  in the target's own code blocks, and a hit in a test, docs or vendored path needs a
+  decision. Two cases always need a decision: download-exec, whose case-insensitive
+  PowerShell pattern matches any `downloadFile(` call in real source, and hits in
+  dependencies, whose location is the manifest line, not the file.
 - **capability** (medium, the default): rules that only show what code can do, such as
   reading env vars, opening sockets or spawning processes.
 
-Each tier is one `classify` entry for `guarddog-*`, so it applies to guarddog's dependency
-checks and to its scans of the target's own code. A later config layer can re-grade any rule.
+`classify` entries match on check, rule and path, and the first match wins, so the tiers are
+ordered entries in `vet.yaml`. A later config layer comes first and can re-grade any rule.
+Malware placed under a test, docs or vendored path gets a decision instead of a block; it is
+still reported.
 
 ## Consequences
 
