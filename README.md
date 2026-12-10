@@ -11,6 +11,7 @@ their own, so install a group together.
 | [`jq-privacy-audit`](jq-privacy-audit/SKILL.md) | privacy-audit | Reads a skill, plugin, MCP server, package, app or extension without running it, traces where your data goes, and writes a report with a verdict. |
 | [`jq-privacy-sandbox`](jq-privacy-sandbox/SKILL.md) | privacy-audit | With your go-ahead, runs the target in Docker with planted fake data behind a proxy that records and blocks every connection. |
 | [`jq-privacy-common`](jq-privacy-common/SKILL.md) | privacy-audit | Shared: the `privacy.py` helper, policy and verdicts, report template, safe fetching. |
+| [`jq-vet`](jq-vet/SKILL.md) | jq-vet | Vets a third-party repo before you try it: runs reputation and static security scanners chosen by what the repo contains, and gives a verdict under a policy you configure. |
 | [`jq-repo-setup`](jq-repo-setup/SKILL.md) | jq-repo-setup | Sets up or hardens a repo with engineering, security and supply-chain practices using free and open-source tooling. Also holds the optional git-init prompt. |
 | [`jq-openssf-passing`](jq-openssf-passing/SKILL.md) | openssf-badges | Takes a project to the OpenSSF Best Practices "passing" badge, honestly (draft). |
 | [`jq-openssf-common`](jq-openssf-common/SKILL.md) | openssf-badges | Shared: live criteria, answers checker, proposal URLs, workflow and honesty rules. |
@@ -25,6 +26,7 @@ As Claude Code plugins, one per group:
 ```sh
 /plugin marketplace add josh-quinn/jq-skills
 /plugin install privacy-audit --marketplace josh-quinn/jq-skills
+/plugin install jq-vet --marketplace josh-quinn/jq-skills
 /plugin install jq-repo-setup --marketplace josh-quinn/jq-skills
 /plugin install openssf-badges --marketplace josh-quinn/jq-skills
 ```

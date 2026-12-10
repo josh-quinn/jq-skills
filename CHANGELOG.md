@@ -4,6 +4,15 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Versions follow [SemVer
 
 ## [Unreleased]
 
+### Added
+
+- `jq-vet`: vet a third-party repository (path or git URL) before you try it. `vet.py` runs
+  OpenSSF Scorecard, osv-scanner, guarddog, semgrep, trivy and zizmor (gitleaks is available
+  but off). It picks checks from facts about the repo, records every check's result including
+  those that could not run, and writes `report.md` and `results.json` with a verdict from a
+  configurable policy. Checks are YAML files; config layers are described in
+  [ADR 0004](docs/adr/0004-describe-vet-checks-as-yaml-data.md).
+
 ## [0.3.0] - 2026-11-22
 
 The project earned the OpenSSF Best Practices passing badge.

@@ -1,0 +1,72 @@
+---
+name: jq-vet
+description: Run a configurable security-vetting pipeline against a third-party repository (a CLI, library or web app, by local path or git URL) before the user installs or runs it, and report a verdict. The runner reads the repo without running it and uses existing scanners (OpenSSF Scorecard, osv-scanner including OSV malicious-package advisories, guarddog, semgrep, trivy, zizmor). It chooses checks from what the repo contains, and records every check's result, including the ones that could not run. Use this whenever the user wants to vet, scan, security-check or "is it safe to try" a GitHub repo or project, asks whether a tool is OK for the work laptop from a supply-chain or vulnerability angle, or wants a repeatable vetting run they can configure. For where a tool sends the user's personal data, use jq-privacy-audit instead.
+---
+
+# Vet a third-party repository
+
+The user wants to know whether a repository is safe enough to install or run. This step covers
+two stages: **reputation** (how the project is run, from OpenSSF Scorecard) and **static**
+(known vulnerabilities, malicious-package advisories and heuristics, code patterns, workflow
+security). Nothing from the target is executed. Agent review, sandbox runs and web-app scans
+are later stages and are not here yet. For a privacy question, use `jq-privacy-audit`.
+
+## Run it
+
+```sh
+V="uv run --no-project --with pyyaml python -I <this skill's directory>/scripts/vet.py"
+$V list                                  # checks, on or off, and whether each tool is installed
+$V run <path-or-git-url> --dry-run       # the plan: what will run, and why the rest won't
+$V run <path-or-git-url> --profile full  # quick = static only (default); full adds reputation
+```
+
+Before a full run, export `GITHUB_TOKEN` for Scorecard (for example `GITHUB_TOKEN=$(gh auth token)`).
+`list` shows any missing tools. Suggest how to install them (`brew install osv-scanner trivy
+scorecard`; the Python tools run through `uvx`, so `uv` is enough), and don't install them
+without asking.
+
+A URL is shallow-cloned with git hooks, submodules and LFS turned off. A local path is scanned
+as it is, including untracked and ignored files such as `node_modules/` and stray worktrees.
+To scan only what the project publishes, give the URL.
+
+Other options: `--only ids`, `--skip ids`, `--enable ids` (comma-separated), `--config FILE`
+(repeatable), `--out DIR`, `--json`.
+
+## Read the result
+
+The run prints a short summary and writes `report.md`, `results.json` and `raw/` (each tool's
+own output) to `<data_dir>/vet/<target>/<date>/` or the `--out` folder. The verdict comes
+first:
+
+| Verdict | Meaning |
+|---|---|
+| `DO_NOT_USE` | A finding matched a blocker rule. By default these are malware advisories and critical findings. |
+| `NEEDS_DECISION` | No blocker, but some findings matched a decide rule (by default, high severity). |
+| `CANT_TELL` | Nothing flagged, but at least one check that applied could not run (error, timeout, or a missing tool or token). |
+| `NO_ISSUES_FOUND` | Every check that applied ran, and none flagged anything. This is not proof of safety. |
+
+Tell the user the verdict and the findings behind it in plain words: what the finding is, where
+it is (file and line), and whether it affects them. A vulnerable dev dependency in a test
+folder is a different risk from one in the shipped CLI, so read the location before you judge.
+Always pass on the **Coverage gaps** section. A clean verdict with gaps is not clean. If a
+check reports ERROR, quote its stderr tail from the report. Don't explain it away.
+
+## Change what runs
+
+Everything is data. The layers, later winning, are the built-in `vet.yaml`, then
+`$TOOLS_CONFIG/vet/config.yaml` (default `~/.config/jq-tools`, read if present), then each
+`--config FILE`, then the command-line flags.
+
+- **Add a check** by dropping `<id>.yaml` into a folder listed under `check_dirs:`, or define it
+  inline under `checks:`. The fields are `stage`, `kind: tool`, `when` (facts that must all
+  hold), `requires` (binaries), `env`, `run` (an argv list using `{src}`, `{out}` and `{repo}`),
+  `output`, `parse` (`sarif` or `scorecard`), `stdout` (the tool prints its output),
+  `timeout`, `enabled` and `notes`. See `checks/` for examples.
+- **Turn checks on or off** with `checks: {semgrep: {enabled: false}}` in any layer, or with
+  `--skip` or `--enable`.
+- **Change the verdict rules** with `policy:` (`blocker` and `decide` matchers on severity, tag,
+  check or rule).
+- **Accept a finding** with `suppress: [{check, rule, path, reason}]`. The reason is required.
+  A suppressed finding leaves the verdict but stays in the report.
+
+Bad config stops the run before anything is scanned, and the error names the file and key.
