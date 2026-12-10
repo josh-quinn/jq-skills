@@ -38,6 +38,9 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Versions follow [SemVer
   ran: the headline says the sandbox did not start, with the last line a container logged.
 - `vet.py sandbox` exits 4 when the sandbox it was asked to run ends `ERROR`, after writing the
   results, so a CI job that asked for the sandbox fails instead of passing without it.
+- `jq-privacy-sandbox` starts on Linux hosts whose user is not uid 1000, such as a GitHub runner.
+  The proxy ran as the mitmproxy image's uid 1000 and could not write its CA or flow log into
+  folders the host user owns, so it exited 1. It now runs as the user who prepared the sandbox.
 
 ## [0.3.0] - 2026-11-22
 

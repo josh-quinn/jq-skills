@@ -20,6 +20,7 @@ from __future__ import annotations
 import argparse
 import ipaddress
 import json
+import os
 import re
 import secrets
 import shlex
@@ -170,7 +171,7 @@ sleep {args.linger}
     shutil.copy(ASSETS / "Dockerfile", box / "Dockerfile")
     project = "privacy-sandbox-" + privacy.slug(work.parent.name)[:30] + f"-{n}"
     compose = Template((ASSETS / "compose.yaml.tmpl").read_text()).substitute(
-        project=project, allow=",".join(allow), target=str(target))
+        project=project, allow=",".join(allow), target=str(target), uid=os.getuid(), gid=os.getgid())
     (box / "compose.yaml").write_text(compose)
     (box / "settings.json").write_text(json.dumps({
         "target": str(target), "package": args.package, "kind": kind, "mode": args.mode, "allow": allow,

@@ -9,8 +9,13 @@ networks:
 services:
   proxy:
     image: mitmproxy/mitmproxy:12.2.1
+    # Runs as the user who wrote this folder, so it can write ./ca and ./logs on any host.
+    # The image's entrypoint would run mitmdump as its own uid 1000, which on Linux cannot
+    # write a folder another uid owns (a GitHub runner is 1001), and the proxy exits 1.
+    user: "${uid}:${gid}"
+    entrypoint: [mitmdump]
     command: >-
-      mitmdump --listen-port 8080 --set confdir=/ca --set connection_strategy=lazy
+      --listen-port 8080 --set confdir=/ca --set connection_strategy=lazy
       --set block_global=false --set termlog_verbosity=warn -s /sandbox/addon.py
     environment:
       SANDBOX_ALLOW: "${allow}"
