@@ -471,24 +471,32 @@ def git_out(args: list[str]) -> str | None:
 
 
 def fetch(spec: str, dest: Path) -> Target:
-    """A URL is shallow-cloned into dest without hooks, submodules or LFS; a path is used as-is."""
+    """Shallow-clone a URL or a local repository into dest, without hooks, submodules or LFS.
+    A local repository is cloned too, so only its committed HEAD is vetted and the original is
+    never touched. A folder that is not a git repository is refused: it has no committed state
+    to vet, and checks that write into the source (the agent stage does) would change it."""
     if URL_RE.match(spec):
-        if dest.exists():
-            shutil.rmtree(dest)  # our own clone from an earlier run into the same --out
-        env = {**os.environ, "GIT_LFS_SKIP_SMUDGE": "1", "GIT_TERMINAL_PROMPT": "0"}
-        proc = subprocess.run([*GIT, "clone", "--quiet", "--depth", "1", "--no-recurse-submodules", spec, str(dest)],
-                              capture_output=True, text=True, env=env, timeout=1800)
-        if proc.returncode:
-            raise FetchError(f"git clone {spec} failed: {proc.stderr.strip()}")
-        src, origin = dest, spec
+        source, origin = spec, spec
     else:
-        src = Path(spec).expanduser().resolve()
-        if not src.is_dir():
+        path = Path(spec).expanduser().resolve()
+        if not path.is_dir():
             raise FetchError(f"{spec}: not a folder or a URL")
-        origin = git_out(["-C", str(src), "config", "--get", "remote.origin.url"]) if (src / ".git").exists() else None
-    sha = git_out(["-C", str(src), "rev-parse", "HEAD"]) if (src / ".git").exists() else None
+        if not (path / ".git").exists():
+            raise FetchError(f"{spec}: not a git repository (no .git here), so there is no committed state to vet. "
+                             "Give the repository root or its git URL. For a folder with no history, commit a copy "
+                             "first: cp -R <folder> <copy> && git -C <copy> init -q && git -C <copy> add -A && "
+                             "git -C <copy> commit -qm snapshot")
+        source, origin = str(path), git_out(["-C", str(path), "config", "--get", "remote.origin.url"])
+    if dest.exists():
+        shutil.rmtree(dest)  # our own clone from an earlier run into the same --out
+    env = {**os.environ, "GIT_LFS_SKIP_SMUDGE": "1", "GIT_TERMINAL_PROMPT": "0"}
+    proc = subprocess.run([*GIT, "clone", "--quiet", "--no-local", "--depth", "1", "--no-recurse-submodules",
+                           "--", source, str(dest)], capture_output=True, text=True, env=env, timeout=1800)
+    if proc.returncode:
+        raise FetchError(f"git clone {spec} failed: {proc.stderr.strip()}")
     m = GITHUB_RE.search(origin or "")
-    return Target(spec=spec, src=src, sha=sha, repo=f"github.com/{m[1]}/{m[2]}" if m else None)
+    return Target(spec=spec, src=dest, sha=git_out(["-C", str(dest), "rev-parse", "HEAD"]),
+                  repo=f"github.com/{m[1]}/{m[2]}" if m else None)
 
 
 def glob_regex(pattern: str) -> re.Pattern[str]:
@@ -877,7 +885,7 @@ def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(prog="vet.py", description="Vet a third-party repository with configured security checks.")
     sub = p.add_subparsers(dest="cmd", required=True)
     run = sub.add_parser("run", help="run the checks against a path or git URL and write a report")
-    run.add_argument("target", help="a local folder (used read-only) or a git URL (shallow-cloned)")
+    run.add_argument("target", help="a local git repository or a git URL; either is shallow-cloned, and only HEAD is vetted")
     run.add_argument("--profile", help="which stages to run (default from config: quick)")
     for flag, text in (("--only", "run only these checks"), ("--skip", "turn these checks off"),
                        ("--enable", "turn these checks on")):

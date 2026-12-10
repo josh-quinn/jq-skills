@@ -27,11 +27,25 @@ def isolated(tmp_path, monkeypatch):
     return bindir
 
 
+GIT = ["git", "-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false",
+       "-c", "core.hooksPath=/dev/null"]
+
+
 @pytest.fixture
 def src(tmp_path):
+    """A git repository. Tests write files into it; snapshot() commits them before a run."""
     d = tmp_path / "target"
     d.mkdir()
+    subprocess.run([*GIT, "init", "-q", str(d)], check=True)
     return d
+
+
+def snapshot(repo: Path) -> str:
+    """Commit everything in the repo and return the commit SHA."""
+    subprocess.run([*GIT, "-C", str(repo), "add", "-A"], check=True)
+    subprocess.run([*GIT, "-C", str(repo), "commit", "-q", "--allow-empty", "-m", "snapshot"], check=True)
+    return subprocess.run(["git", "-C", str(repo), "rev-parse", "HEAD"], capture_output=True, text=True,
+                          check=True).stdout.strip()
 
 
 def write(base: Path, rel: str, text: str = "") -> Path:
@@ -61,6 +75,8 @@ def run_vet(tmp_path, src, checks: dict, *args, extra: dict | None = None):
     """Run only the given inline checks; return (exit code, results.json, out dir)."""
     cfg = layer(tmp_path, {"checks": checks, **(extra or {})})
     out = tmp_path / "out"
+    if isinstance(src, Path):
+        snapshot(src)
     code = vet.main(["run", str(src), "--out", str(out), "--config", str(cfg),
                      "--only", ",".join(checks), *args])
     results = json.loads((out / "results.json").read_text()) if (out / "results.json").exists() else None
@@ -72,6 +88,7 @@ def by_check(results: dict) -> dict:
 
 
 def dry_plan(tmp_path, src, capsys, *args) -> dict:
+    snapshot(src)
     assert vet.main(["run", str(src), "--dry-run", "--json", *args]) == 0
     doc = json.loads(capsys.readouterr().out)
     return doc
@@ -101,7 +118,6 @@ def test_facts_come_from_globs_and_skip_node_modules_and_git_unless_named(tmp_pa
 
 
 def test_github_repo_fact_and_repo_placeholder_come_from_a_clones_origin(tmp_path, src, isolated):
-    subprocess.run(["git", "init", "-q", str(src)], check=True)
     subprocess.run(["git", "-C", str(src), "remote", "add", "origin", "git@github.com:example/tool.git"], check=True)
     stub(isolated, "echo-repo", 'printf \'%s\' "$2" > "$1.repo"; printf \'%s\' \'' + CLEAN_SARIF + '\' > "$1"')
     check = {**tool("echo-repo"), "run": ["echo-repo", "{out}/out.sarif", "{repo}"], "when": ["github_repo"]}
@@ -124,6 +140,41 @@ def test_a_url_target_is_cloned_and_its_commit_recorded(tmp_path, isolated):
     assert results["sha"] == sha
     assert (out / "source" / "go.mod").exists()
     assert by_check(results)["c"]["status"] == "PASS"
+
+
+def test_a_local_repo_is_cloned_so_only_its_committed_head_is_vetted_and_it_is_left_untouched(tmp_path, src, isolated, capsys):
+    write(src, "go.mod", "module x")
+    sha = snapshot(src)
+    write(src, "package.json", "{}")  # uncommitted: not part of what is vetted
+    before = subprocess.run(["git", "-C", str(src), "status", "--porcelain", "--ignored"], capture_output=True, text=True).stdout
+    files_before = sorted(p.relative_to(src).as_posix() for p in src.rglob("*") if ".git" not in p.parts)
+    stub(isolated, "lister", f"ls \"$2\" > \"$1.files\"; printf '%s' '{CLEAN_SARIF}' > \"$1\"")
+    cfg = layer(tmp_path, {"checks": {"l": tool("lister")}})
+    out = tmp_path / "out"
+    assert vet.main(["run", str(src), "--out", str(out), "--config", str(cfg), "--only", "l"]) == 0
+    results = json.loads((out / "results.json").read_text())
+    assert results["sha"] == sha
+    assert results["source"] == str(out / "source")
+    assert results["facts"]["has_go_module"] is True
+    assert results["facts"]["has_npm_pkg"] is False
+    assert (out / "raw" / "out.sarif.files").read_text().split() == ["go.mod"]
+    capsys.readouterr()
+    assert vet.main(["run", str(src), "--dry-run", "--json", "--config", str(cfg), "--only", "l"]) == 0
+    assert json.loads(capsys.readouterr().out)["facts"]["has_npm_pkg"] is False
+    after = subprocess.run(["git", "-C", str(src), "status", "--porcelain", "--ignored"], capture_output=True, text=True).stdout
+    assert after == before
+    assert sorted(p.relative_to(src).as_posix() for p in src.rglob("*") if ".git" not in p.parts) == files_before
+
+
+def test_a_folder_that_is_not_a_git_repo_is_refused_before_anything_runs(tmp_path, isolated, capsys):
+    plain = tmp_path / "plain"
+    write(plain, "package.json", "{}")
+    marker = tmp_path / "ran"
+    stub(isolated, "toucher", f"touch {marker}")
+    cfg = layer(tmp_path, {"checks": {"t": tool("toucher")}})
+    assert vet.main(["run", str(plain), "--out", str(tmp_path / "out"), "--config", str(cfg), "--only", "t"]) == 2
+    assert "not a git repository" in capsys.readouterr().err
+    assert not marker.exists()
 
 
 # --- plan ---------------------------------------------------------------------
@@ -179,6 +230,7 @@ def test_dry_run_runs_nothing_and_writes_no_report(tmp_path, src, isolated, caps
     stub(isolated, "toucher", f"touch {marker}")
     cfg = layer(tmp_path, {"checks": {"t": tool("toucher")}})
     out = tmp_path / "out"
+    snapshot(src)
     assert vet.main(["run", str(src), "--dry-run", "--config", str(cfg), "--only", "t", "--out", str(out)]) == 0
     printed = capsys.readouterr().out
     assert "t" in printed and "RUN" in printed
@@ -299,6 +351,7 @@ GUARDDOG_SCAN = FIXTURES / "guarddog-scan.json"
 
 def run_shipped(tmp_path, src, check_id: str, *args) -> dict:
     out = tmp_path / "out"
+    snapshot(src)
     assert vet.main(["run", str(src), "--out", str(out), "--only", check_id, *args]) == 0
     return json.loads((out / "results.json").read_text())
 
@@ -510,6 +563,7 @@ def test_list_shows_every_shipped_check_and_whether_its_tools_are_installed(caps
 def test_shipped_checks_are_skipped_not_errors_when_their_tools_are_missing(tmp_path, src, capsys):
     write(src, "package-lock.json", "{}")
     out = tmp_path / "out"
+    snapshot(src)
     assert vet.main(["run", str(src), "--out", str(out), "--profile", "full"]) == 0
     results = json.loads((out / "results.json").read_text())
     statuses = {r["check"]: r["status"] for r in results["results"]}
@@ -525,6 +579,7 @@ def test_shipped_checks_are_skipped_not_errors_when_their_tools_are_missing(tmp_
 
 def test_default_out_dir_is_under_data_dir_and_does_not_overwrite(tmp_path, src):
     cfg = layer(tmp_path, {"data_dir": str(tmp_path / "data")})
+    snapshot(src)
     assert vet.main(["run", str(src), "--config", str(cfg), "--only", "semgrep"]) == 0
     assert vet.main(["run", str(src), "--config", str(cfg), "--only", "semgrep"]) == 0
     runs = sorted((tmp_path / "data" / "vet" / "target").iterdir())

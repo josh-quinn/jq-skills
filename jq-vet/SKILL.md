@@ -25,9 +25,11 @@ Before a full run, export `GITHUB_TOKEN` for Scorecard (for example `GITHUB_TOKE
 scorecard`; the Python tools run through `uvx`, so `uv` is enough), and don't install them
 without asking.
 
-A URL is shallow-cloned with git hooks, submodules and LFS turned off. A local path is scanned
-as it is, including untracked and ignored files such as `node_modules/` and stray worktrees.
-To scan only what the project publishes, give the URL.
+The target, a URL or a local git repository, is shallow-cloned into the run folder with git
+hooks, submodules and LFS turned off. Only the committed HEAD is vetted: uncommitted changes,
+ignored files such as `node_modules/`, and stray worktrees are left out, and the original folder
+is never touched. The report records the commit SHA. A folder that is not a git repository is
+refused with a message that says how to commit a copy of it.
 
 Other options: `--only ids`, `--skip ids`, `--enable ids` (comma-separated), `--config FILE`
 (repeatable), `--out DIR`, `--json`.
