@@ -5,6 +5,9 @@ Environment (set by compose.yaml):
     SANDBOX_ALLOW          comma-separated domains to forward (a domain covers its subdomains)
     SANDBOX_CANARIES_FILE  JSON {id: value} of planted fake data
     SANDBOX_LOG            JSON-lines log to append to
+    SANDBOX_TLS_RELAY      "1" on the build-phase proxy: pass an allowed host's TLS through
+                           untouched (a RUN step has no copy of our CA) and keep intercepting,
+                           and so blocking, every other host
 
 The pure functions at the top are tested on the host without mitmproxy installed.
 """
@@ -21,6 +24,12 @@ from urllib.parse import quote, unquote_plus
 def host_allowed(host: str, allow: list[str]) -> bool:
     host = host.lower().rstrip(".")
     return any(host == d or host.endswith("." + d) for d in allow)
+
+
+def relay_host(host: str, allow: list[str]) -> bool:
+    """Whether the build-phase proxy tunnels this host's TLS untouched: only a host the allow
+    list names. Everything else is intercepted, so the request hook can block it."""
+    return bool(host) and host_allowed(host, allow)
 
 
 def encodings(value: str) -> set[str]:
@@ -58,11 +67,24 @@ class Sandbox:
             with open(path) as f:
                 self.canaries = json.load(f)
         self.log_path = os.environ.get("SANDBOX_LOG", "/logs/flows.jsonl")
+        self.relay = os.environ.get("SANDBOX_TLS_RELAY") == "1"
 
     def log(self, **entry):
         entry["t"] = round(time.time(), 3)
         with open(self.log_path, "a") as f:
             f.write(json.dumps(entry) + "\n")
+
+    def next_layer(self, nextlayer):
+        # Relay mode only. `ignore_hosts` would hide the tunnel from every hook, so the allow
+        # list could not be enforced or logged; deciding per connection here keeps both.
+        if not self.relay:
+            return
+        from mitmproxy.proxy import layers
+
+        host = (nextlayer.context.server.address or ("",))[0]
+        if relay_host(host, self.allow):
+            self.log(event="tunnel", host=host, action="forward")
+            nextlayer.layer = layers.TCPLayer(nextlayer.context, ignore=True)
 
     def request(self, flow):
         from mitmproxy import http

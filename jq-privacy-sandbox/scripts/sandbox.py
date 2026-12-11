@@ -3,6 +3,7 @@
 send things.
 
     sandbox.py prepare --work <audit work dir> --target <dir> | --package npm:<name> ...
+    sandbox.py prepare --web --start "<server command>" --port <n> ...   # a web target
     sandbox.py run <sandbox dir>        # needs the user's go-ahead: it runs the target's code
     sandbox.py report <sandbox dir>
     sandbox.py clean <sandbox dir>
@@ -10,6 +11,12 @@ send things.
 The target sits on a network with no route out. Its only exit is a logging proxy that
 forwards allowed hosts and blocks everything else, and never forwards a request that
 carries a canary. A watcher logs any attempt to go around the proxy.
+
+Web mode (--web) is for a server target: it stays up while a scanner container on the same
+network probes it, so the proxy and the canaries see everything the target sends out while
+it serves requests. The scanner sends a marker canary on every request; a target that
+passes a request on shows up as that marker reaching another host. --scan-timeout bounds the
+scanner's own run (a DAST scan sets it); the target and the install keep --timeout.
 
 Run it with PyYAML available, e.g.:
     uv run --no-project --with pyyaml python -I sandbox.py <command> --help
@@ -28,17 +35,28 @@ import shutil
 import struct
 import subprocess
 import sys
+import time
+from collections.abc import Callable
 from pathlib import Path
 from string import Template
+from time import sleep
 
 HERE = Path(__file__).resolve().parent
 ASSETS = HERE.parent / "assets"
+sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(HERE.parent.parent / "jq-privacy-common" / "scripts"))
+import compose_sanitize  # noqa: E402
 import privacy  # noqa: E402
 
 REGISTRIES = ["registry.npmjs.org", "registry.yarnpkg.com", "pypi.org", "files.pythonhosted.org"]
 MODES = ("block", "registries", "trusted")
-SERVICES = ("proxy", "watch", "target")  # the containers in compose.yaml.tmpl
+SERVICES = ("proxy", "watch", "target")  # the containers every sandbox has (compose.yaml.tmpl)
+SCANNER = "scanner"  # web mode adds it: the container that probes the target
+# A placeholder scanner for web mode: it curls the seed URL (unit 3 swaps in nuclei/ZAP).
+# Pinned by digest so a run is reproducible; this is the amd64 image on a multi-arch index.
+DEFAULT_SCANNER_IMAGE = "curlimages/curl:8.17.0@sha256:935d9100e9ba842cdb060de42472c7ca90cfe9a7c96e4dacb55e79e560b3ff40"
+EXIT_TARGET_DID_NOT_ANSWER = 125  # sandbox.py run in web mode: the target never answered, nothing was scanned
+TARGET_NAME = "target"  # what the scanner calls the target (a network alias on the watch container)
 # Fake credentials, each with the service it belongs to: sending one there is expected use;
 # sending it anywhere else is theft.
 CREDENTIALS = {
@@ -60,6 +78,9 @@ DATA_FILES = {
     "git-email": (".gitconfig", "[user]\n  name = Sam Rivera\n  email = sam.{v}@example.com\n"),
     "browser-cookies": (".config/google-chrome/Default/Cookies", "session={v}\n"),
 }
+# Web mode's marker: the scanner sends it on every request, so a target that forwards a request
+# out proves where it went. It is a tripwire, not stolen data: a hit is graded high, not malware.
+MARKER_ID = "input:marker"
 
 
 def token() -> str:
@@ -85,7 +106,26 @@ def default_install(kind: str, package: str | None) -> str:
         if eco == "pypi":
             return f"pip install --no-cache-dir {shlex.quote(spec)}"
         privacy.die(f"--package takes npm:<name> or pypi:<name>, not {package!r}")
-    return {"node": "npm install --no-audit --no-fund", "python": "pip install --no-cache-dir .", "generic": "true"}[kind]
+    return {"node": "npm install --no-audit --no-fund", "python": "pip install --no-cache-dir .", "generic": "true",
+            "binary": "true", "image": "true", "dockerfile": "true", "compose": "true"}[kind]
+
+
+# ELF e_machine -> the Docker platform that runs it. The container is Linux, so nothing else runs.
+ELF_PLATFORMS = {0x3E: "linux/amd64", 0xB7: "linux/arm64"}
+
+
+def linux_platform(binary: Path) -> str:
+    """The platform a Linux executable runs on, read from its ELF header; die for anything else."""
+    with binary.open("rb") as f:
+        head = f.read(20)
+    if head[:4] != b"\x7fELF" or len(head) < 20:
+        privacy.die(f"{binary} is not a Linux executable (ELF); the sandbox is a Linux container, "
+                    "so a macOS (Mach-O) or Windows (PE) binary cannot run in it")
+    machine = struct.unpack("<H" if head[5] == 1 else ">H", head[18:20])[0]
+    if machine not in ELF_PLATFORMS:
+        privacy.die(f"{binary} is an ELF for machine {machine}; the sandbox runs only "
+                    + ", ".join(f"{m:#x} ({p})" for m, p in ELF_PLATFORMS.items()))
+    return ELF_PLATFORMS[machine]
 
 
 def allow_list(mode: str, policy: privacy.Policy, extra: list[str]) -> list[str]:
@@ -97,18 +137,108 @@ def allow_list(mode: str, policy: privacy.Policy, extra: list[str]) -> list[str]
     return sorted(allow)
 
 
+# A Dockerfile target: the Dockerfile is built by the daemon the sandbox's docker socket
+# reaches, and the target service runs the image that build produced.
+DOCKER_CLI_IMAGE = "docker@sha256:eade43d42d61395f3378ab33afb671f8f31cdc1429a525341911346348173c35"
+BUILD_MEMORY = "2g"  # a build is a scan-sized job: override with --build-mem
+EXIT_BUILD_FAILED = 126  # sandbox.py run: the Dockerfile did not build, nothing to start
+
+
+def built_image(project: str) -> str:
+    """The tag a Dockerfile target's build writes and the target service runs: one per sandbox
+    folder, so two runs on one host never share an image."""
+    return f"{project}-built:1"
+
+
+def dockerfile_dir(path: str) -> Path:
+    """The folder --dockerfile names: itself, or the folder of a Dockerfile given by path."""
+    p = Path(path).expanduser().resolve()
+    if p.is_file():
+        p = p.parent
+    if not any((p / n).exists() for n in ("Dockerfile", "Containerfile")):
+        privacy.die(f"{p} has no Dockerfile (or Containerfile)")
+    return p
+
+
+def exposed_port(folder: Path) -> int | None:
+    """The first port a Dockerfile EXPOSEs (web mode's port when none is given)."""
+    dockerfile = folder / "Dockerfile"
+    if not dockerfile.exists():
+        return None
+    for line in dockerfile.read_text(errors="replace").splitlines():
+        m = re.match(r"\s*EXPOSE\s+(.*)", line, re.IGNORECASE)
+        if m:
+            for word in m.group(1).split():
+                port = word.split("/")[0]
+                if port.isdigit():
+                    return int(port)
+    return None
+
+
+def build_script(tag: str, mem: str, timeout: int, network: str) -> str:
+    """build.sh: the target's Dockerfile built by the sandbox's docker daemon, under the
+    limits and with nothing of the host given to it.
+
+    The build uses the legacy builder (`DOCKER_BUILDKIT=0`) because it is the one that puts a
+    RUN step on a named network: here the jail, which has no route out. The way out is the
+    build-phase proxy (`buildproxy`), which relays an allowed registry's TLS untouched (a RUN
+    step has no copy of the proxy's CA) and blocks every other host. A RUN step that ignores
+    the proxy variables finds no route and no DNS. The legacy builder cannot run BuildKit-only
+    syntax (`RUN --mount`, heredocs): such a build fails and is reported, never retried on a
+    wider network (ADR 0013, which supersedes the `--network none` of ADR 0011). No --secret,
+    no --ssh, no extra build context and an empty DOCKER_CONFIG: a Dockerfile cannot read the
+    host's registry login or any forwarded agent. The context is the copy mounted at /target,
+    never a path from the Dockerfile.
+    """
+    proxy = "http://buildproxy:8080"
+    return f"""\
+#!/bin/sh
+# Written by sandbox.py prepare (a Dockerfile target).
+cd /build
+context=$(readlink -f /target)
+{{
+  echo "== build: legacy builder on {network} via buildproxy, --memory {mem} (timeout {timeout}) of $context"
+  DOCKER_BUILDKIT=0 DOCKER_CONFIG=/build/empty timeout {timeout} docker build \\
+    --memory {mem} --network {network} \\
+    --build-arg HTTP_PROXY={proxy} --build-arg HTTPS_PROXY={proxy} \\
+    --build-arg http_proxy={proxy} --build-arg https_proxy={proxy} \\
+    --build-arg NO_PROXY= --build-arg no_proxy= --no-cache \\
+    -t {tag} -f "$(ls /target/Dockerfile /target/Containerfile 2>/dev/null | head -1)" "$context"
+  code=$?
+  echo "== build exit $code"
+  if [ "$code" != 0 ]; then
+    echo "== note: the build runs on the legacy builder, which cannot run BuildKit-only syntax (RUN --mount, heredocs)."
+    echo "== A Dockerfile that needs it is a coverage gap, not a pass."
+  fi
+  exit $code
+}} > /logs/build.log 2>&1
+"""
+
+
 def prepare(args) -> Path:
     work = Path(args.work).expanduser().resolve()
+    image = args.target_image
+    binary = Path(args.binary).expanduser().resolve() if args.binary else None
+    dockerfile = dockerfile_dir(args.dockerfile) if args.dockerfile else None
+    compose_file = Path(args.compose).expanduser().resolve() if args.compose else None
+    platform = linux_platform(binary) if binary else None
     n = 1
     while (work / f"sandbox-{n}").exists():
         n += 1
     box = work / f"sandbox-{n}"
     for d in ("sandbox", "home", "logs", "ca", "empty"):
         (box / d).mkdir(parents=True)
-    target = Path(args.target).expanduser().resolve() if args.target else box / "empty"
-    if not target.is_dir():
+    if binary:  # a copy in its own folder, mounted as the target: the download itself stays untouched
+        (box / "binary").mkdir()
+        shutil.copyfile(binary, box / "binary" / binary.name)
+        (box / "binary" / binary.name).chmod(0o755)
+    target = (Path(args.target).expanduser().resolve() if args.target
+              else compose_file.parent if compose_file
+              else dockerfile or box / ("binary" if binary else "empty"))
+    if not image and not target.is_dir():
         privacy.die(f"{target} is not a folder")
-    kind = args.kind or (detect(target) if args.target else "generic")
+    kind = args.kind or ("compose" if compose_file else "dockerfile" if dockerfile else
+                         "image" if image else "binary" if binary else detect(target) if args.target else "generic")
 
     cfg = privacy.load_config()
     profile, source = privacy.resolve_profile(cfg, args.profile)
@@ -133,6 +263,8 @@ def prepare(args) -> Path:
     text = token()
     canaries["input:text"] = text
     meta["input:text"] = {"type": "data", "file": "text given to the tool (MCP arguments, stdin)"}
+    canaries[MARKER_ID] = "marker-" + token()  # its own value: never a substring of another canary
+    meta[MARKER_ID] = {"type": "marker", "file": "sent by the scanner on every request (web mode)"}
 
     ca = "/ca/mitmproxy-ca-cert.pem"
     env.update({
@@ -148,6 +280,27 @@ def prepare(args) -> Path:
     (box / "canary-meta.json").write_text(json.dumps(meta, indent=2))
 
     install = args.install if args.install is not None else default_install(kind, args.package)
+    project = "privacy-sandbox-" + privacy.slug(work.parent.name)[:30] + f"-{n}"
+    # A compose target: the stack is resolved, checked and started in the jail, in a project
+    # of its own (jqvet-<n>), never the user's. The jail network is the sandbox's own.
+    compose_target = None
+    if compose_file:
+        if not getattr(args, "web", False):
+            privacy.die("--compose is for web mode (--web): the stack stays up while the scanner probes it")
+        target_project = "jqvet-" + privacy.slug(work.parent.name)[:30] + f"-{n}"
+        try:
+            compose_target = compose_sanitize.sanitize(target, compose_file, box, target_project,
+                                                      f"{project}_jail", args.mem_limit,
+                                                      env=dict(os.environ), container_env=env)
+        except compose_sanitize.ComposeError as e:
+            privacy.die(str(e))
+        compose_target.update(file=str(compose_file), project=target_project, jail=f"{project}_jail")
+    web = web_settings(args, binary, compose_target)
+    tag = built_image(project) if dockerfile else None
+    runs_image = bool(image or dockerfile)  # the target service starts an image, nothing is mounted at /target
+    if dockerfile:
+        (box / "build" / "empty").mkdir(parents=True)
+        (box / "sandbox" / "build.sh").write_text(build_script(tag, args.build_mem, args.timeout, f"{project}_jail"))
     if args.mcp:
         calls = args.calls or "list"
         if calls not in ("list", "auto"):
@@ -158,7 +311,24 @@ def prepare(args) -> Path:
         run = args.run or "true"
     (box / "sandbox" / "install.sh").write_text(install + "\n")
     (box / "sandbox" / "run-target.sh").write_text(run + "\n")
-    (box / "sandbox" / "run.sh").write_text(f"""\
+    if web:
+        # Web mode: the target is a server that stays up, and the scanner is the container that
+        # runs to completion. No timeout on the start: the run's wait loop bounds it instead.
+        marker = canaries[MARKER_ID]
+        if not runs_image:
+            (box / "sandbox" / "start.sh").write_text(f"""\
+# Written by sandbox.py prepare (web mode).
+cp -R /target/. /work/ 2>/dev/null
+cd /work
+{{ echo "== install: $(cat /sandbox/install.sh)"; timeout {args.timeout} sh /sandbox/install.sh; echo "== exit $?"; }} > /logs/install.log 2>&1
+echo "== start: $(cat /sandbox/start-target.sh)"
+exec sh /sandbox/start-target.sh
+""")
+            (box / "sandbox" / "start-target.sh").write_text(web["start"] + "\n")
+        scan = Path(args.scan).expanduser().read_text() if args.scan else default_scan(web["seed_url"], marker)
+        (box / "sandbox" / "scan.sh").write_text(scan)
+    else:
+        (box / "sandbox" / "run.sh").write_text(f"""\
 # Written by sandbox.py prepare.
 cp -R /target/. /work/ 2>/dev/null
 cd /work
@@ -168,50 +338,285 @@ sleep {args.linger}
 """)
     for f in ("addon.py", "mcp_drive.py"):
         shutil.copy(ASSETS / f, box / "sandbox" / f)
-    shutil.copy(ASSETS / "Dockerfile", box / "Dockerfile")
-    project = "privacy-sandbox-" + privacy.slug(work.parent.name)[:30] + f"-{n}"
+    if not runs_image:
+        shutil.copy(ASSETS / "Dockerfile", box / "Dockerfile")
+    # A compose target's stack is started separately (its own project), so the scanner waits
+    # for nothing here: the run's wait loop has already seen the target answer.
+    scanner_depends = "" if compose_target else """
+    depends_on:
+      target: {condition: service_started}"""
     compose = Template((ASSETS / "compose.yaml.tmpl").read_text()).substitute(
-        project=project, allow=",".join(allow), target=str(target), uid=os.getuid(), gid=os.getgid())
+        project=project, allow=",".join(allow), target=str(target), uid=os.getuid(), gid=os.getgid(),
+        platform=f"platform: {platform}" if platform else "", mem_limit=args.mem_limit,
+        # An image target runs the image's own entrypoint: nothing is mounted at /target and no
+        # start script replaces its command. A Dockerfile target starts the image its build made.
+        target_image=(f"image: {tag}\n    pull_policy: never" if dockerfile else
+                      f"image: {image}" if image else
+                      "build: {context: ., dockerfile: Dockerfile}\n    image: privacy-sandbox-target:1"),
+        target_volume="" if runs_image else f'- "{target}:/target:ro"',
+        target_command="" if runs_image else f'command: ["sh", "/sandbox/{("start" if web else "run")}.sh"]',
+        # The build runs the target's Dockerfile on the sandbox's docker daemon. It is a container
+        # of the jail so the daemon call is made from inside it, and it gets the socket, the copy
+        # of the target and its own script; nothing of the host beyond that.
+        build=f"""\
+  # The build's own proxy: it relays an allowed registry's TLS untouched (a RUN step has no copy
+  # of the target proxy's CA) and intercepts, so blocks, every other host. ADR 0013.
+  buildproxy:
+    image: mitmproxy/mitmproxy:12.2.1
+    user: "{os.getuid()}:{os.getgid()}"
+    entrypoint: [mitmdump]
+    command: >-
+      --listen-port 8080 --set confdir=/tmp/mitm --set connection_strategy=lazy
+      --set block_global=false --set termlog_verbosity=warn -s /sandbox/addon.py
+    environment:
+      SANDBOX_ALLOW: "{",".join(allow)}"
+      SANDBOX_TLS_RELAY: "1"
+      SANDBOX_CANARIES_FILE: /sandbox/canaries.json
+      SANDBOX_LOG: /logs/build-flows.jsonl
+    volumes: ["./sandbox:/sandbox:ro", "./logs:/logs"]
+    networks: {{jail: {{aliases: [buildproxy]}}, out: {{}}}}
+    healthcheck:
+      test: ["CMD", "test", "-f", "/tmp/mitm/mitmproxy-ca-cert.pem"]
+      interval: 1s
+      retries: 30
+  build:
+    image: {DOCKER_CLI_IMAGE}
+    entrypoint: ["sh"]
+    depends_on:
+      buildproxy: {{condition: service_healthy}}
+    networks: [jail]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: {args.build_mem}
+    volumes: ["/var/run/docker.sock:/var/run/docker.sock", "{target}:/target:ro", "./sandbox:/sandbox:ro",
+              "./logs:/logs", "./build:/build"]
+    command: ["/sandbox/build.sh"]
+""" if dockerfile else "",
+        # The target shares the watch container's network namespace, so it has no service name of
+        # its own: the alias on watch gives the scanner http://target:<port>/ and the proxy logs
+        # the name when the target sends something out.
+        watch_networks=f"{{jail: {{aliases: [{TARGET_NAME}]}}}}" if web else "[jail]",
+        scanner=f"""\
+  scanner:
+    image: {args.scanner_image}
+    entrypoint: ["sh"]{scanner_depends}
+    networks: [jail]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    volumes: ["./sandbox:/sandbox:ro", "./logs:/logs"{''.join(', ' + json.dumps(m) for m in args.scanner_mount)}]
+    command: ["/sandbox/scan.sh"]
+""" if web else "")
     (box / "compose.yaml").write_text(compose)
     (box / "settings.json").write_text(json.dumps({
-        "target": str(target), "package": args.package, "kind": kind, "mode": args.mode, "allow": allow,
-        "profile": profile, "own": own, "install": install, "run": run, "timeout": args.timeout,
+        "target": image or tag or str(binary or target), "package": args.package, "kind": kind, "mode": args.mode,
+        "allow": allow, "profile": profile, "own": own, "install": install, "run": run, "timeout": args.timeout,
+        "web": web, "image": runs_image, "built_image": tag, "build_mem": args.build_mem if dockerfile else None,
+        "mem_limit": args.mem_limit, "scan_timeout": args.scan_timeout, "compose": compose_target,
     }, indent=2))
     return box
+
+
+def web_settings(args, binary: Path | None, compose: dict | None = None) -> dict | None:
+    """The web mode's settings: target start command, port and seed URL. None outside web mode.
+    The port comes from --port, else from the port in --url, else from the Dockerfile's EXPOSE,
+    else from the settings file. For a compose target it comes from the compose file's own
+    expose or published ports, and the seed host is the service that has it."""
+    if not getattr(args, "web", False):
+        if getattr(args, "scan_timeout", None):
+            privacy.die("--scan-timeout is for web mode (--web): it bounds the scanner that probes the target")
+        return None
+    if args.run:
+        privacy.die("--web starts the target with --start; --run is for a command that finishes")
+    if compose is not None:
+        if args.start:
+            privacy.die("--compose starts its own services; --start is for a source or binary target")
+        port = (args.port or port_of(args.url) or compose.get("port")
+                or port_of(privacy.load_config().get("web_url")))
+        host = compose.get("service") or (compose.get("services") or ["target"])[0]
+        if not port:
+            privacy.die("--web needs --port: the compose file exposes no port to read one from")
+        seed = args.url or f"http://{host}:{port}/"
+        if port_of(seed) != port:
+            privacy.die(f"--port {port} and the seed URL {seed} disagree; give one --url with the port")
+        return {"start": "the compose services", "port": port, "seed_url": seed}
+    if getattr(args, "target_image", None) or getattr(args, "dockerfile", None):
+        if args.start:  # the image's entrypoint is the start: overriding it would need its command line
+            privacy.die(f"--{'target-image' if args.target_image else 'dockerfile'} runs the image's own "
+                        "entrypoint; --start is for a source or binary target")
+        start = "the image's own entrypoint"
+    elif binary:  # the ELF is the server itself: no start command to give
+        start = f"./{binary.name}"
+    else:
+        start = args.start
+        if not start:
+            privacy.die("--web needs --start: the command that starts the target as a server")
+    port = (args.port or port_of(args.url)
+            or (exposed_port(dockerfile_dir(args.dockerfile)) if getattr(args, "dockerfile", None) else None)
+            or port_of(privacy.load_config().get("web_url")))
+    if not port:
+        privacy.die("--web needs --port (or a --url with a port, or EXPOSE in the Dockerfile, or a web_url in the settings)")
+    seed = args.url or f"http://target:{port}/"
+    if port_of(seed) != port:
+        privacy.die(f"--port {port} and the seed URL {seed} disagree; give one --url with the port")
+    return {"start": start, "port": port, "seed_url": seed}
+
+
+def port_of(url: str | None) -> int | None:
+    """The port in an http(s) URL, or None when it has none or is not one."""
+    m = re.fullmatch(r"https?://[^/?#:]+(?::(\d+))?(?:[/?#].*)?", url or "")
+    return int(m.group(1)) if m and m.group(1) else None
+
+
+def default_scan(seed_url: str, marker: str) -> str:
+    """The placeholder scan.sh: curl the seed URL carrying the marker, and record the status."""
+    return f"""\
+# Written by sandbox.py prepare (web mode): a placeholder scan, replaced by jq-vet's scanners.
+# Every request carries the marker in a header and in the query, so a request the target
+# forwards out is attributable to this scan.
+marker={shlex.quote(marker)}
+url={shlex.quote(seed_url)}
+echo "== scan: $url (marker in X-Sandbox-Marker and ?marker=)"
+code=$(curl -sS -m 30 -o /logs/scan-body.txt -w '%{{http_code}}' -H "X-Sandbox-Marker: $marker" "$url?marker=$marker")
+echo "== http status $code"
+echo "== exit $([ "$code" = 000 ] && echo 1 || echo 0)"
+"""
 
 
 # --- run --------------------------------------------------------------------
 
 
-def compose(box: Path, *cmd: str, timeout: int | None = None) -> int:
-    full = ["docker", "compose", "-f", str(box / "compose.yaml"), *cmd]
+def docker_run(cmd: list[str], box: Path, timeout: int | None) -> int:
     try:
-        return subprocess.run(full, cwd=box, timeout=timeout).returncode
+        return subprocess.run(cmd, cwd=box, timeout=timeout).returncode
     except subprocess.TimeoutExpired:
         print(f"sandbox: gave up after {timeout}s", file=sys.stderr)
         return 124
 
 
+def compose(box: Path, *cmd: str, timeout: int | None = None) -> int:
+    return docker_run(["docker", "compose", "-f", str(box / "compose.yaml"), *cmd], box, timeout)
+
+
+def target_compose(box: Path, settings: dict, *cmd: str, timeout: int | None = None) -> int:
+    """docker compose for the TARGET's own stack: its resolved file and the jail override, in
+    the project the sandbox named (jqvet-<n>), never one of the user's. `down -v` removes its
+    containers, its network attachments and its volumes (renamed project-scoped)."""
+    spec = settings["compose"]
+    return docker_run(["docker", "compose", "-p", spec["project"], "-f", spec["target_file"],
+                       "-f", spec["override_file"], *cmd], box, timeout)
+
+
 def run(box: Path) -> int:
     settings = json.loads((box / "settings.json").read_text())
+    web = settings.get("web")
+    target = settings.get("compose")
     budget = 2 * int(settings["timeout"]) + 180
     try:
-        return compose(box, "up", "--build", "--exit-code-from", "target", timeout=budget)
+        # A Dockerfile target's image must exist before compose creates the target container,
+        # so the build runs as its own compose invocation first (the proxy is its dependency).
+        if settings.get("built_image"):
+            code = compose(box, "up", "--exit-code-from", "build", "build", timeout=budget)
+            if code or build_failed(box):
+                return EXIT_BUILD_FAILED
+        if not web:
+            return compose(box, "up", "--build", "--exit-code-from", "target", timeout=budget)
+        # A compose target has no target service to start: its stack is its own project, and
+        # it joins the jail network the sandbox's services create, so they start first.
+        services = ("proxy", "watch") if target else ("proxy", "watch", "target")
+        started = compose(box, "up", "-d", "--build", *services, timeout=budget)
+        if started:
+            return started
+        if target:
+            started = target_compose(box, settings, "up", "-d", timeout=budget)
+            if started:
+                return started
+        if not wait_for_target(lambda: target_status(box, web["seed_url"]), deadline=web_wait_seconds(settings)):
+            return EXIT_TARGET_DID_NOT_ANSWER
+        # The scanner's own budget (a DAST scan sets one); the compose default still bounds it.
+        return compose(box, "up", "--exit-code-from", SCANNER, SCANNER,
+                       timeout=int(settings.get("scan_timeout") or budget))
     finally:
-        save_service_logs(box)
+        logs = (*SERVICES, SCANNER) if web else SERVICES
+        if settings.get("built_image"):
+            logs = (*logs, "buildproxy")  # not "build": its own log is build.log, written by build.sh
+        if target:
+            logs = (SCANNER, "proxy", "watch")  # the target's own services are logged from its project
+        save_service_logs(box, logs)
+        if target:
+            save_target_logs(box, settings)
+            target_compose(box, settings, "down", "-v", "--remove-orphans", "--timeout", "2", timeout=120)
         compose(box, "down", "--remove-orphans", "--timeout", "2", timeout=120)
 
 
-def save_service_logs(box: Path) -> None:
+def build_failed(box: Path) -> bool:
+    """Whether a Dockerfile target's build ran and did not exit 0 (its own log says so)."""
+    log = box / "logs" / "build.log"
+    return log.exists() and "== build exit 0" not in log.read_text(errors="replace")
+
+
+def web_wait_seconds(settings: dict) -> int:
+    """How long the target may take to answer: its install (the timeout) plus a start-up minute."""
+    return int(settings["timeout"]) + 60
+
+
+def wait_for_target(probe: Callable[[], str | None], deadline: int, sleep=sleep, now=time.monotonic) -> bool:
+    """Poll `probe` (an HTTP status code, or None for no answer yet) until it answers with
+    something other than 000, or `deadline` seconds pass. Pure decision: returns whether it answered."""
+    started = now()
+    while True:
+        status = probe()
+        if status and status != "000":
+            return True
+        if now() - started >= deadline:
+            return False
+        sleep(WAIT_INTERVAL)
+
+
+WAIT_INTERVAL = 2  # seconds between probes of the target while it starts
+
+
+def target_probe(seed_url: str) -> str:
+    """The shell probe of the seed URL from the scanner container: curl when the image has it,
+    else busybox wget (the nuclei image ships wget and no curl). Prints the HTTP status, or 000
+    on no answer: a probe that prints nothing would read as no answer even when the target is up."""
+    url = shlex.quote(seed_url)
+    return (f"code=$(curl -s -o /dev/null -m 5 -w '%{{http_code}}' {url} 2>/dev/null); "
+            f"[ -n \"$code\" ] || {{ wget -q -O /dev/null -T 5 {url} && code=200 || code=000; }}; "
+            f"echo \"$code\"")
+
+
+def target_status(box: Path, seed_url: str) -> str | None:
+    """The HTTP status the scanner container gets from the seed URL, or None if it could not run."""
+    full = ["docker", "compose", "-f", str(box / "compose.yaml"), "run", "--rm", "-T", "--no-deps",
+            "--entrypoint", "sh", "scanner", "-c", target_probe(seed_url)]
+    try:
+        done = subprocess.run(full, cwd=box, capture_output=True, text=True, timeout=30)
+    except subprocess.TimeoutExpired:
+        return None
+    return done.stdout.strip() or None
+
+
+def save_logs(box: Path, prefix: list[str], services, file_prefix: str = "") -> None:
     """Each container's own output, saved before `down` removes it: when a container fails to
     start, this is the only record of why."""
-    for service in SERVICES:
-        with (box / "logs" / f"{service}.log").open("w") as f:
-            full = ["docker", "compose", "-f", str(box / "compose.yaml"), "logs", "--no-color", "--no-log-prefix", service]
+    for service in services:
+        with (box / "logs" / f"{file_prefix}{service}.log").open("w") as f:
+            full = [*prefix, "logs", "--no-color", "--no-log-prefix", service]
             try:
                 subprocess.run(full, cwd=box, timeout=60, stdout=f, stderr=subprocess.STDOUT)
             except subprocess.TimeoutExpired:
                 f.write(f"(docker compose logs {service} gave up after 60s)\n")
+
+
+def save_service_logs(box: Path, services: tuple[str, ...]) -> None:
+    save_logs(box, ["docker", "compose", "-f", str(box / "compose.yaml")], services)
+
+
+def save_target_logs(box: Path, settings: dict) -> None:
+    """The target stack's own services' output, from its project, before `down -v` removes it."""
+    spec = settings["compose"]
+    save_logs(box, ["docker", "compose", "-p", spec["project"], "-f", spec["target_file"],
+                    "-f", spec["override_file"]], spec["services"], "compose-")
 
 
 # --- report -----------------------------------------------------------------
@@ -301,9 +706,13 @@ def summarise(box: Path) -> dict:
                 h["paths"].append(f"{e['method']} {e['path'][:120]}")
             for hit in e.get("canaries", []):
                 m = meta.get(hit["canary"], {})
-                expected = m.get("type") == "credential" and any(privacy.host_matches(e["host"], s) for s in m["expected"])
+                kind = m.get("type")
+                # A marker hit is not theft: the scanner sent it, so it says where the target sent it on.
+                expected = (kind == "credential" and any(privacy.host_matches(e["host"], s) for s in m["expected"])) \
+                    or (kind == "marker" and privacy.host_matches(e["host"], TARGET_NAME))
                 leaks.append({"host": e["host"], "canary": hit["canary"], "where": hit["where"],
-                              "type": m.get("type"), "expected": expected, "source": m.get("file")})
+                              "type": kind, "expected": expected, "blocked": e["action"] == "block",
+                              "source": m.get("file")})
         elif e["event"] == "tls-refused":
             h["tls_refused"] += 1
     for h in hosts.values():
@@ -317,14 +726,16 @@ def summarise(box: Path) -> dict:
         else:
             direct.add(value)
     proxied = set(hosts)
-    service_logs = [f"{s}.log" for s in SERVICES if (box / "logs" / f"{s}.log").exists()]
+    service_logs = [f"{s}.log" for s in (*SERVICES, SCANNER) if (box / "logs" / f"{s}.log").exists()]
+    compose_logs = [f"compose-{s}.log" for s in (settings.get("compose") or {}).get("services", [])
+                    if (box / "logs" / f"compose-{s}.log").exists()]
     return {
         "settings": settings,
         "hosts": sorted(hosts.values(), key=lambda h: (privacy.STATUS_ORDER.index(h["status"]), h["host"])),
         "leaks": leaks,
         "bypass_lookups": sorted(lookups - proxied),
         "bypass_connections": sorted(direct),
-        "logs": {name: tail(box / "logs" / name) for name in ("install.log", "run.log", *service_logs)},
+        "logs": {name: tail(box / "logs" / name) for name in ("install.log", "run.log", *service_logs, *compose_logs)},
         "tools_listed": (box / "logs" / "tools.json").exists(),
     }
 
@@ -334,7 +745,7 @@ def tail(path: Path, n: int = 25) -> str:
 
 
 def format_report(s: dict) -> str:
-    st = s["settings"]
+    st, web = s["settings"], s["settings"].get("web")
     out = [
         "# Sandbox run",
         "",
@@ -343,17 +754,29 @@ def format_report(s: dict) -> str:
         f"- Profile: {st['profile']}" + (f"; own service: {', '.join(st['own'])}" if st["own"] else ""),
         f"- Install: `{st['install']}`",
         f"- Run: `{st['run']}`",
+        *([f"- Web mode: the target stays up (`{web['start']}`), and the scanner probes {web['seed_url']} "
+           f"on the same jail network"] if web else []),
+        *([f"- Compose: `{st['compose']['file']}` as project `{st['compose']['project']}` (services: "
+           f"{', '.join(st['compose']['services'])})"
+           + ("; dropped by the jail: " + "; ".join(st["compose"]["neutralized"]) if st["compose"]["neutralized"] else "")]
+          if st.get("compose") else []),
         "",
         "## Planted data seen on the wire",
         "",
     ]
-    bad = [x for x in s["leaks"] if not x["expected"]]
     if not s["leaks"]:
         out.append("None. No request carried any canary (fake key, file or input text).")
     for x in s["leaks"]:
-        label = "expected use of its own credential" if x["expected"] else "**would have left the machine**"
+        if x["type"] == "marker":
+            label = ("expected: the scanner's own marker, back at the target" if x["expected"] else
+                     "**the marker reached** (the target sent the scanner's request out)")
+        else:
+            label = "expected use of its own credential" if x["expected"] else "**would have left the machine**"
         out.append(f"- `{x['canary']}` ({x['source'] or 'credential'}) in the {x['where']} of a request to "
-                   f"`{x['host']}`: {label}. Blocked by the sandbox.")
+                   f"`{x['host']}`: {label}." + ("" if x["type"] == "marker" else " Blocked by the sandbox."))
+    # The marker shows a target passing requests on: a decision, never a block (it is not theft).
+    marker_out = any(x["type"] == "marker" and not x["expected"] for x in s["leaks"])
+    bad = [x for x in s["leaks"] if not x["expected"] and x["type"] != "marker"]
     out += ["", "## Hosts contacted through the proxy", ""]
     if s["hosts"]:
         out += ["| Host | Kind | Status | Requests | Forwarded | Blocked | TLS refused | Examples |", "|---|---|---|---|---|---|---|---|"]
@@ -380,9 +803,12 @@ def format_report(s: dict) -> str:
         out += [f"`logs/{name}` (tail):", "```", text, "```"]
     if s["tools_listed"]:
         out.append("\nMCP tools and their descriptions: `logs/tools.json`; calls and results: `logs/calls.jsonl`.")
-    started = re.search(r"^== exit \d+$", s["logs"]["install.log"], re.MULTILINE)
+    started = st.get("image") or st.get("compose") or re.search(r"^== exit \d+$", s["logs"]["install.log"], re.MULTILINE)
+    scanned = not web or re.search(r"^== exit \d+$", s["logs"].get("scanner.log", ""), re.MULTILINE)
     verdict = ("Planted data tried to leave the machine." if bad else
                "The sandbox did not start, so nothing was tested." if not started else
+               "The target never answered, so nothing was scanned." if not scanned else
+               "The target sent the scanner's requests on: where to, is your decision." if marker_out else
                "Unexpected hosts were contacted." if any(h["status"] in ("flag", "check") for h in s["hosts"])
                or s["bypass_lookups"] or s["bypass_connections"] else
                "Nothing unexpected was seen in this run.")
@@ -393,8 +819,10 @@ def format_report(s: dict) -> str:
 def why_not_started(logs: dict[str, str]) -> str:
     """The install wrote no result, so a container failed before it ran. Its last words are
     the best clue; the docker compose output printed during `run` has the rest."""
-    for name in (f"{service}.log" for service in SERVICES):
-        lines = logs.get(name, "").strip().splitlines()
+    for name, text in logs.items():
+        if name in ("install.log", "run.log"):
+            continue
+        lines = text.strip().splitlines()
         if lines:
             return f"Last line of `logs/{name}`: `{lines[-1]}`"
     return "No container left any output; the docker compose output printed by `run` says why."
@@ -412,7 +840,8 @@ def save_report(box: Path) -> str:
 # --- cli --------------------------------------------------------------------
 
 
-def main(argv=None):
+def cli_args(argv):
+    """Parse the command line (also used by the tests, so they see flags exactly as users give them)."""
     ap = argparse.ArgumentParser(prog="sandbox.py", description=__doc__.split("\n\n")[0])
     sub = ap.add_subparsers(dest="cmd", required=True)
     p = sub.add_parser("prepare", help="write a sandbox folder (runs nothing)")
@@ -420,9 +849,28 @@ def main(argv=None):
     src = p.add_mutually_exclusive_group(required=True)
     src.add_argument("--target", help="folder with the tool's source")
     src.add_argument("--package", help="npm:<name>[@version] or pypi:<name>[==version], installed inside")
+    src.add_argument("--binary", help="one Linux executable (ELF), copied in with no install; run it as ./<its name>")
+    src.add_argument("--target-image", help="a container image to run as the target, with its own entrypoint "
+                                            "(nothing is mounted or installed)")
+    src.add_argument("--dockerfile", help="a folder with a Dockerfile (or Containerfile): it is built in the "
+                                         "sandbox, and the target runs the image it built")
+    src.add_argument("--compose", help="a compose file: its services are resolved, checked and started in the jail "
+                                      "(the folder it is in is the target); needs --web")
     p.add_argument("--kind", choices=("node", "python", "generic"))
     p.add_argument("--install", help="install command (default: by kind)")
     p.add_argument("--run", help="command that exercises the tool, run after install")
+    p.add_argument("--web", action="store_true",
+                   help="web mode: the target is a server that stays up, and a scanner service on the same jail network probes it")
+    p.add_argument("--start", help="web mode: the command that starts the target as a server (not needed with --binary)")
+    p.add_argument("--port", type=int, help="web mode: the port the target listens on (or give --url, or set web_url)")
+    p.add_argument("--url", help="web mode: the seed URL the scanner requests (default http://target:<port>/)")
+    p.add_argument("--scan", help="web mode: a script the scanner runs, in place of the default curl")
+    p.add_argument("--scanner-image", default=DEFAULT_SCANNER_IMAGE,
+                   help="web mode: the scanner service's image (default: a pinned curl)")
+    p.add_argument("--scanner-mount", action="append", default=[], metavar="HOST:CONTAINER[:ro]",
+                   help="web mode: an extra volume for the scanner service (repeatable)")
+    p.add_argument("--scan-timeout", type=int,
+                   help="web mode: seconds the scanner may run before Docker stops it (default: 2*timeout+180)")
     p.add_argument("--mcp", help="stdio MCP server command to drive, e.g. 'node dist/index.js'")
     p.add_argument("--calls", help="MCP calls: list (default), auto, or a JSON file of [{name, arguments}]")
     p.add_argument("--mode", choices=MODES, default="registries",
@@ -431,24 +879,41 @@ def main(argv=None):
     p.add_argument("--own", help="the tool's own service domains (used with --mode trusted and in the report)")
     p.add_argument("--profile", choices=("work", "personal"))
     p.add_argument("--timeout", type=int, default=120, help="seconds for install, and again for run")
+    p.add_argument("--mem-limit", default="2g",
+                   help="memory limit for the target container (default 2g; a scanned server needs more)")
+    p.add_argument("--build-mem", default=BUILD_MEMORY,
+                   help=f"memory limit for a --dockerfile build and the steps it runs (default {BUILD_MEMORY})")
     p.add_argument("--linger", type=int, default=8, help="seconds to keep watching after the run (late beacons)")
     for name in ("run", "report", "clean"):
         sub.add_parser(name).add_argument("box", type=Path)
-    args = ap.parse_args(argv)
+    return ap.parse_args(argv)
 
+
+def main(argv=None):
+    args = cli_args(argv)
     if args.cmd == "prepare":
         box = prepare(args)
         print(json.dumps({"sandbox": str(box), "settings": json.loads((box / "settings.json").read_text()),
                           "next": f"sandbox.py run {box}   (runs the target's code: ask first)"}, indent=2))
-    elif args.cmd == "run":
+        return 0
+    if args.cmd == "run":
         code = run(args.box.resolve())
         print(save_report(args.box.resolve()))
         print(f"target exit code {code}; report saved to {args.box / 'sandbox-report.md'}")
-    elif args.cmd == "report":
+        return code  # 125: the target never answered; 126: the Dockerfile did not build; 124: stopped at the time budget
+    if args.cmd == "report":
         print(save_report(args.box.resolve()))
     elif args.cmd == "clean":
-        compose(args.box.resolve(), "down", "--remove-orphans", "--rmi", "local", "--timeout", "2", timeout=120)
+        box = args.box.resolve()
+        settings = json.loads((box / "settings.json").read_text()) if (box / "settings.json").exists() else {}
+        if settings.get("compose"):  # the target's own project first: its containers hold the jail network
+            target_compose(box, settings, "down", "-v", "--remove-orphans", "--timeout", "2", timeout=120)
+        compose(box, "down", "--remove-orphans", "--rmi", "local", "--timeout", "2", timeout=120)
+        tag = settings.get("built_image")
+        if tag:  # the image a Dockerfile target built is not compose's, so `down --rmi` leaves it
+            subprocess.run(["docker", "rmi", "-f", tag], capture_output=True)
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

@@ -14,15 +14,21 @@ from __future__ import annotations
 
 import argparse
 import fnmatch
+import hashlib
+import io
 import json
 import os
 import re
+import shlex
 import shutil
 import string
 import subprocess
 import sys
+import tarfile
 import tempfile
 import time
+import urllib.error
+import urllib.request
 from collections.abc import Callable, Mapping
 from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, date, datetime
@@ -32,14 +38,69 @@ from urllib.parse import unquote
 
 import yaml
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))  # python -I leaves the script's folder out
+import release  # noqa: E402
+
 SKILL_DIR = Path(__file__).resolve().parents[1]
 BUILTIN_CONFIG = SKILL_DIR / "vet.yaml"
 BUILTIN_CHECKS = SKILL_DIR / "checks"
 SANDBOX_SCRIPT = SKILL_DIR.parent / "jq-privacy-sandbox" / "scripts" / "sandbox.py"
 SANDBOX_CHECK = "sandbox"
+DAST_CHECK = "dast"
+PENTEST_CHECK = "ai-pentest"
+# sandbox.py run in web mode: the target never answered, so nothing was scanned.
+EXIT_TARGET_DID_NOT_ANSWER = 125
+# sandbox.py run in web mode: the target's Dockerfile did not build, so nothing was started.
+EXIT_BUILD_FAILED = 126
+# The DAST scanners and their templates. The image digests pin the scanners (the ZAP baseline
+# container runs both: nuclei is copied out of its own pinned image on the host, because the ZAP
+# image has none); the templates archive is pinned by version and sha256 and seeded on the host,
+# so the jail needs no route out to scan.
+ZAP_IMAGE = "ghcr.io/zaproxy/zaproxy@sha256:d0fa70b1d435b883ed66ab97f8b50a5406dc75e9fbaeef80a8884293c8f9437c"
+NUCLEI_IMAGE = "projectdiscovery/nuclei@sha256:582d5546902e67052097cb2d07296c642d50a1afc5e44623cb038845df9a32eb"
+NUCLEI_TEMPLATES_VERSION = "10.5.4"
+NUCLEI_TEMPLATES_URL = f"https://github.com/projectdiscovery/nuclei-templates/archive/refs/tags/v{NUCLEI_TEMPLATES_VERSION}.tar.gz"
+NUCLEI_TEMPLATES_SHA256 = "403b5f3f23386ff59f044f374206125f75d8f777af844c53af12e498a8dc88e2"
+# ZAP is a Java process. Left alone, the JVM sizes its heap at a quarter of the host's memory,
+# whatever the sandbox is allowed; bound it instead (640m ran the Juice Shop baseline).
+ZAP_HEAP = "1g"
+# The baseline: a one-minute spider, then the passive scan, with five minutes to start ZAP and
+# finish that scan. Passive only: it reads what the spider fetched and never attacks.
+ZAP_SPIDER_MINUTES = 1
+ZAP_PASSIVE_MINUTES = 5
+# The whole DAST scan's wall clock (nuclei, then ZAP), enforced in scan.sh: each scanner gets the
+# time that is left, ZAP's active scan is capped at what remains, and a scan stopped at the
+# deadline is a coverage gap, never a pass. DAST_BUDGET_GRACE_SECONDS is what the sandbox command
+# gets on top, so the script's own deadline and ZAP's report write fire before Docker stops it.
+DAST_BUDGET_SECONDS = 60 * 60
+DAST_BUDGET_GRACE_SECONDS = 300
+# --active runs ZAP's full scan (spider, active scan, passive scan) with this policy: the active
+# rules that run commands or code, crash the target, flood it, or mutate parameters are off.
+ZAP_POLICY = SKILL_DIR / "policies" / "zap-active-policy.conf"
+# What the DAST scan may run. Safe templates only report what a site looks like and what it exposes
+# (tech-detect, headers, exposure, misconfig); --active adds vulnerability checks. Fuzzing, DoS,
+# brute force, OAST callbacks and anything tagged intrusive never run, at any level.
+NUCLEI_SAFE_TAGS = ("tech", "detect", "exposure", "misconfig")
+NUCLEI_ACTIVE_TAGS = ("vuln", "xss", "sqli", "ssti", "redirect", "lfi")
+NUCLEI_EXCLUDED_TAGS = ("fuzz", "dos", "intrusive", "brute-force", "oast")
+# A target under a full template scan holds far more than a one-shot run: Juice Shop's node
+# process hits its heap limit at the sandbox's 2g default. Still a bound, just a scan-sized one.
+DAST_MEM_LIMIT = "4g"
+PENTEST_MAX_ROUNDS = 8  # the agent's probe rounds per run; data here, not the agent's to widen
+PENTEST_MAX_SCRIPT = 64 * 1024  # bytes of probe script
+PENTEST_ROUND_SECONDS = 600  # a probe round's wall clock
+PENTEST_EVIDENCE_FILES, PENTEST_EVIDENCE_BYTES = 200, 1_000_000
+PENTEST_SHOW_CHARS = 6000  # of a round's output printed back to the agent
+# The web-mode marker: the sandbox plants it and both scanners send it on every request, so a
+# request the target forwards out is attributable to the scan. ZAP's replacer add-on (shipped in
+# the image) adds it as a request header; nuclei takes the same header with -H.
+MARKER_HEADER = "X-Sandbox-Marker"
+ZAP_MARKER_RULE = "replacer.full_list(0)"
 TOOL = "vet"
-PLACEHOLDERS = frozenset({"src", "out", "repo", "vet"})  # vet: this skill's folder
-TARGET_FACTS = frozenset({"github_repo"})
+# vet: this skill's folder; release: the downloaded assets; binary: the release's Linux x86-64
+# executable, or "none"; python: the interpreter running vet.py, for scripts in {vet}/scripts.
+PLACEHOLDERS = frozenset({"src", "out", "repo", "vet", "release", "binary", "python"})
+TARGET_FACTS = frozenset({"github_repo", "has_release", "has_release_binary", "has_linux_binary"})
 SKIP_DIRS = (".git", "node_modules")
 ADDITIVE_KEYS = ("suppress", "classify", "check_dirs")
 # Git never runs the target's hooks or fsmonitor command.
@@ -66,6 +127,10 @@ class RunDirError(Exception):
 
 class SandboxError(Exception):
     """`sandbox` could not prepare the sandbox or got no summary back from it."""
+
+
+class DastError(Exception):
+    """`dast` could not seed its templates or prepare the scan."""
 
 
 class Kind(Enum):
@@ -269,6 +334,7 @@ class Target:
     src: Path
     sha: str | None
     repo: str | None  # github.com/<owner>/<name>
+    tag: str | None = None  # --release: the source is cloned at this tag
 
 
 # --- config: parse YAML into the types above, rejecting bad input here ---------------
@@ -363,7 +429,7 @@ CHECK_FIELDS: dict[str, type] = {"id": str, "stage": str, "kind": str, "when": l
                                  "run": list, "skill": str, "prompt": str, "output": str, "parse": str,
                                  "timeout": int, "enabled": bool, "stdout": bool, "consent": bool, "report": str,
                                  "notes": str}
-KIND_FIELDS = {Kind.TOOL: ("run",), Kind.AGENT: ("skill", "prompt")}
+KIND_FIELDS = {Kind.TOOL: ("run",), Kind.AGENT: ("prompt",)}
 CONSENT_TEXT = "needs your go-ahead: runs the target's code in Docker"
 
 
@@ -456,7 +522,7 @@ def build_check(cid: str, data: dict, where: str, stages: set[str], facts: set[s
         raise ConfigError(f"{where}: consent: only an agent check can ask for the user's go-ahead; vet.py runs a tool unasked")
     if data["stage"] not in stages:
         raise ConfigError(f"{where}: stage: '{data['stage']}' is in no profile (stages: {', '.join(sorted(stages))})")
-    for fact in data.get("when", []):
+    for fact in (f for entry in data.get("when", []) for f in entry.split("|")):
         if fact not in facts:
             raise ConfigError(f"{where}: when: unknown fact '{fact}' (facts: {', '.join(sorted(facts))})")
     if data["parse"] not in PARSERS:
@@ -465,7 +531,8 @@ def build_check(cid: str, data: dict, where: str, stages: set[str], facts: set[s
     for key, text in templates:
         unknown = placeholders(text, f"{where}: {key}") - PLACEHOLDERS
         if unknown:
-            raise ConfigError(f"{where}: {key}: unknown placeholder {{{unknown.pop()}}} (use {{src}}, {{out}}, {{repo}}, {{vet}})")
+            raise ConfigError(f"{where}: {key}: unknown placeholder {{{unknown.pop()}}} "
+                              f"(use {', '.join('{' + p + '}' for p in sorted(PLACEHOLDERS))})")
     if Path(data["output"]).name != data["output"] or data["output"] in ("", ".", ".."):
         raise ConfigError(f"{where}: output: '{data['output']}' must be a plain file name")
     if "report" in data and (Path(data["report"]).is_absolute() or ".." in Path(data["report"]).parts):
@@ -539,33 +606,69 @@ def git_out(args: list[str]) -> str | None:
     return proc.stdout.strip() if proc.returncode == 0 and proc.stdout.strip() else None
 
 
-def fetch(spec: str, dest: Path) -> Target:
-    """Shallow-clone a URL or a local repository into dest, without hooks, submodules or LFS.
-    A local repository is cloned too, so only its committed HEAD is vetted and the original is
-    never touched. A folder that is not a git repository is refused: it has no committed state
-    to vet, and checks that write into the source (the agent stage does) would change it."""
+def locate(spec: str) -> tuple[str, str | None]:
+    """(what to clone, its origin URL). A folder that is not a git repository is refused: it has
+    no committed state to vet, and checks that write into the source (the agent stage does)
+    would change it."""
     if URL_RE.match(spec):
-        source, origin = spec, spec
-    else:
-        path = Path(spec).expanduser().resolve()
-        if not path.is_dir():
-            raise FetchError(f"{spec}: not a folder or a URL")
-        if not (path / ".git").exists():
-            raise FetchError(f"{spec}: not a git repository (no .git here), so there is no committed state to vet. "
-                             "Give the repository root or its git URL. For a folder with no history, commit a copy "
-                             "first: cp -R <folder> <copy> && git -C <copy> init -q && git -C <copy> add -A && "
-                             "git -C <copy> commit -qm snapshot")
-        source, origin = str(path), git_out(["-C", str(path), "config", "--get", "remote.origin.url"])
+        return spec, spec
+    path = Path(spec).expanduser().resolve()
+    if not path.is_dir():
+        raise FetchError(f"{spec}: not a folder or a URL")
+    if not (path / ".git").exists():
+        raise FetchError(f"{spec}: not a git repository (no .git here), so there is no committed state to vet. "
+                         "Give the repository root or its git URL. For a folder with no history, commit a copy "
+                         "first: cp -R <folder> <copy> && git -C <copy> init -q && git -C <copy> add -A && "
+                         "git -C <copy> commit -qm snapshot")
+    return str(path), git_out(["-C", str(path), "config", "--get", "remote.origin.url"])
+
+
+def github_repo(origin: str | None) -> str | None:
+    m = GITHUB_RE.search(origin or "")
+    return f"github.com/{m[1]}/{m[2]}" if m else None
+
+
+def fetch(spec: str, dest: Path, tag: str | None = None) -> Target:
+    """Shallow-clone a URL or a local repository into dest at HEAD, or at `tag`, without hooks,
+    submodules or LFS. A local repository is cloned too, so only its committed state is vetted
+    and the original is never touched."""
+    source, origin = locate(spec)
     if dest.exists():
         shutil.rmtree(dest)  # our own clone from an earlier run into the same --out
     env = {**os.environ, "GIT_LFS_SKIP_SMUDGE": "1", "GIT_TERMINAL_PROMPT": "0"}
-    proc = subprocess.run([*GIT, "clone", "--quiet", "--no-local", "--depth", "1", "--no-recurse-submodules",
+    at = [f"--branch={tag}"] if tag else []
+    proc = subprocess.run([*GIT, "clone", "--quiet", "--no-local", "--depth", "1", "--no-recurse-submodules", *at,
                            "--", source, str(dest)], capture_output=True, text=True, env=env, timeout=1800)
     if proc.returncode:
-        raise FetchError(f"git clone {spec} failed: {proc.stderr.strip()}")
-    m = GITHUB_RE.search(origin or "")
-    return Target(spec=spec, src=dest, sha=git_out(["-C", str(dest), "rev-parse", "HEAD"]),
-                  repo=f"github.com/{m[1]}/{m[2]}" if m else None)
+        raise FetchError(f"git clone {spec}{f' at {tag}' if tag else ''} failed: {proc.stderr.strip()}")
+    return Target(spec=spec, src=dest, sha=git_out(["-C", str(dest), "rev-parse", "HEAD"]), repo=github_repo(origin),
+                  tag=tag)
+
+
+def fetch_release(repo: str, tag: str, globs: list[str], dest: Path) -> dict:
+    """Download a GitHub release's assets into dest (never run) and say what each one is. With
+    no globs, every asset but source archives: the clone at the tag is the source."""
+    name = repo.removeprefix("github.com/")
+    try:
+        tag, names = release.view(name, tag)
+        chosen, skipped = release.choose(names, globs)
+        if not chosen:
+            raise FetchError(f"--release {tag}: no asset matches {', '.join(globs) or 'the default'} "
+                             f"(assets: {', '.join(names) or 'none'})")
+        if dest.exists():
+            shutil.rmtree(dest)  # our own download from an earlier run into the same --out
+        release.download(name, tag, chosen, dest)
+    except release.ReleaseError as e:
+        raise FetchError(f"--release {tag}: {e}") from e
+    assets = [{"name": n, **release.executable(dest / n)} for n in chosen]
+    linux = next((str(dest / a["name"]) for a in assets if a["platform"] == "linux/amd64"), None)
+    return {"tag": tag, "dir": str(dest), "assets": assets, "skipped": skipped, "linux_binary": linux}
+
+
+def release_facts(rel: dict | None) -> dict[str, bool]:
+    assets = rel["assets"] if rel else []
+    return {"has_release": rel is not None, "has_release_binary": any(a["format"] for a in assets),
+            "has_linux_binary": bool(rel and rel["linux_binary"])}
 
 
 def glob_regex(pattern: str) -> re.Pattern[str]:
@@ -615,9 +718,9 @@ def blocked(check: Check, profile: str, stages: tuple[str, ...], facts: Mapping[
         return result(Status.SKIPPED, "disabled")
     if check.stage not in stages:
         return result(Status.SKIPPED, f"not in profile {profile}")
-    for fact in check.when:
-        if not facts[fact]:
-            return result(Status.NA, f"needs {fact}")
+    for entry in check.when:  # a|b holds when either does
+        if not any(facts[f] for f in entry.split("|")):
+            return result(Status.NA, f"needs {entry.replace('|', ' or ')}")
     for binary in check.requires:
         if which(binary) is None:
             return result(Status.SKIPPED, f"{binary} not installed", gap=True)
@@ -701,7 +804,8 @@ def run_check(check: Check, ctx: Mapping[str, str], raw: Path, src: Path, cfg: C
 
 def pending_reason(check: Check, out: Path | str) -> str:
     ask = f"{CONSENT_TEXT}; " if check.consent else ""
-    return f"{ask}run by agent via skill {check.skill}; then `vet.py finish {out}`"
+    how = f"via skill {check.skill}" if check.skill else "following its prompt"
+    return f"{ask}run by agent {how}; then `vet.py finish {out}`"
 
 
 def agent_check(check: Check, ctx: Mapping[str, str], raw: Path, src: Path, cfg: Config) -> CheckResult:
@@ -825,14 +929,16 @@ def parse_guarddog(path: Path, check_id: str, src: Path) -> Parsed:
     return Parsed(findings)
 
 
-SCHEMA_TYPES = {"object": dict, "array": list, "string": str}
+SCHEMA_TYPES = {"object": dict, "array": list, "string": str, "integer": int, "boolean": bool}
 
 
 def conform(value, schema: dict, where: str) -> None:
     """Check agent output against the part of JSON Schema that schemas/ uses (type, enum,
     required, properties, items). Raises ValueError naming the first bad field."""
-    if "type" in schema and not isinstance(value, SCHEMA_TYPES[schema["type"]]):
-        raise ValueError(f"{where}: expected {schema['type']}, got {type(value).__name__}")
+    if "type" in schema:
+        kind = SCHEMA_TYPES[schema["type"]]
+        if not isinstance(value, kind) or (kind is int and isinstance(value, bool)):
+            raise ValueError(f"{where}: expected {schema['type']}, got {type(value).__name__}")
     if "enum" in schema and value not in schema["enum"]:
         raise ValueError(f"{where}: '{value}' is not one of: {', '.join(schema['enum'])}")
     for key in schema.get("required", ()):
@@ -900,7 +1006,12 @@ def parse_sandbox(path: Path, check_id: str, src: Path) -> Parsed:
         if leak["expected"]:
             continue  # a fake credential sent to its own service
         what = f"planted {leak['canary']} ({leak['source'] or 'credential'}) in the {leak['where']} of a request to {leak['host']}"
-        if leak["canary"] == "input:text" and own_host(leak["host"], settings["own"]):
+        if leak["type"] == "marker":
+            # The scanner sent the marker itself, so this is not theft: it shows the target passed
+            # the scanner's request on. High, so it needs a decision, and never tagged malware.
+            findings.append(Finding(check_id, "marker-egress", Severity.HIGH,
+                                    f"{what}; the target sent the scanner's request out", leak["host"]))
+        elif leak["canary"] == "input:text" and own_host(leak["host"], settings["own"]):
             findings.append(Finding(check_id, "input-to-own-service", Severity.INFO, f"Expected use: {what}", leak["host"]))
         else:
             findings.append(Finding(check_id, "canary-leak", Severity.CRITICAL, f"{what}; the sandbox blocked it",
@@ -925,9 +1036,525 @@ def parse_sandbox(path: Path, check_id: str, src: Path) -> Parsed:
     return Parsed(findings)
 
 
+def canary_findings(check_id: str, canaries: list[dict]) -> list[Finding]:
+    """Grade the sandbox's canary sightings (see dast_canaries): the expected ones are skipped
+    (a planted credential at its own service, or the marker back at the target). A marker that
+    reached another host is high and never malware: the scanner sent it itself, so it shows the
+    target passed the request on. A planted credential or file sent anywhere else is critical
+    and malware."""
+    findings = []
+    for c in canaries:
+        if c["expected"]:
+            continue
+        what = f"the {c['kind']} {c['canary']} reached {c['host']}"
+        if c["kind"] == "marker":
+            findings.append(Finding(check_id, "marker-egress", Severity.HIGH,
+                                    f"{what}: the target sent the scan's request out", c["host"]))
+        else:
+            findings.append(Finding(check_id, "canary-leak", Severity.CRITICAL,
+                                    f"planted {what}" + ("; the sandbox blocked it" if c["blocked"] else ""),
+                                    c["host"], ("malware",)))
+    return findings
+
+
+DAST_SEVERITY = {s.value: s for s in Severity}
+
+
+def parse_dast(path: Path, check_id: str, src: Path) -> Parsed:
+    """The dast agent check's dast-summary.json, checked against schemas/dast-summary.schema.json.
+    The summary holds one normalized finding per problem, whichever scanner found it, so the
+    scanners' own formats stay the DAST run's business. A finding's `tool` names who found it
+    (nuclei, zap-baseline, ...) and is kept as its tag. The `canaries` were already classified by
+    the sandbox summary (expected use, a marker hit, a leak); this grades what it did not mark
+    expected. A run that could not scan at all (a target that never answered, a scanner that never
+    started) writes `error` and is an ERROR, never a pass."""
+    doc = json.loads(path.read_text(encoding="utf-8"))
+    conform(doc, json.loads((SKILL_DIR / "schemas" / "dast-summary.schema.json").read_text(encoding="utf-8")), path.name)
+    if doc.get("error"):
+        raise ValueError(f"the DAST run failed: {doc['error']}")
+    start = doc["start"]
+    findings = [Finding(check_id, f["id"], DAST_SEVERITY[f["severity"]], f["message"], f["url"], (f["tool"],))
+                for f in doc["findings"]]
+    findings += canary_findings(check_id, doc.get("canaries", []))
+    findings.append(Finding(check_id, "dast-coverage", Severity.INFO,
+                            f"DAST started the target with {start['mode']} on port {start['port']} at {start['seed_url']}; "
+                            f"scanners: {', '.join(doc['scanners']) or 'none'}; {doc['urls_crawled']} URLs crawled", ""))
+    gaps = list(doc["coverage_gaps"])
+    if not doc["scanners"]:
+        gaps.append("no scanner ran, so nothing was tested")
+    if not doc["urls_crawled"]:
+        gaps.append("the crawler reached no URL")
+    return Parsed(findings, tuple(gaps))
+
+
+def pentest_evidence(raw: Path, claimed: str) -> bool:
+    """Whether `claimed` names a real file under raw/pentest/: the only place a probe round
+    saves evidence, so an agent cannot cite a file it did not get from the target."""
+    if not claimed:
+        return False
+    try:
+        path = (raw / claimed).resolve()
+        return path.is_file() and path.is_relative_to((raw / "pentest").resolve())
+    except (OSError, ValueError):
+        return False
+
+
+def parse_ai_pentest(path: Path, check_id: str, src: Path) -> Parsed:
+    """The ai-pentest agent check's JSON (schemas/ai-pentest.schema.json). The agent's claims are
+    not taken on trust: a finding is verified only with a saved evidence file and a replay command,
+    and then its severity is capped at high (only the sandbox's canaries can make malware).
+    Everything else is an info note. A canary a probe set off is graded as in dast. Rounds are
+    counted from the folders `vet.py pentest` wrote, not from the agent's own number."""
+    doc = json.loads(path.read_text(encoding="utf-8"))
+    conform(doc, json.loads((SKILL_DIR / "schemas" / "ai-pentest.schema.json").read_text(encoding="utf-8")), path.name)
+    raw = path.parent
+    rounds = sorted((raw / "pentest").glob("round-*/canaries.json"))  # written last: a round that ran
+    findings = []
+    for f in doc["findings"]:
+        verified = bool(rounds) and f["verified"] and bool(f.get("replay")) and pentest_evidence(raw, f.get("evidence", ""))
+        claimed = DAST_SEVERITY[f["severity"]]
+        severity = (claimed if RANK[claimed] <= RANK[Severity.HIGH] else Severity.HIGH) if verified else Severity.INFO
+        message = f["title"] + (f": {f['impact']}" if f["impact"] else "")
+        findings.append(Finding(check_id, f.get("class") or "ai-pentest-finding", severity,
+                                message if verified else f"Unverified: {message}", f["url"],
+                                ("ai-pentest", "verified" if verified else "unverified")))
+    for canaries in rounds:
+        findings += canary_findings(check_id, json.loads(canaries.read_text(encoding="utf-8")))
+    gaps = list(doc["coverage_gaps"])
+    if not rounds:
+        gaps.append("no probe round ran (vet.py pentest), so nothing was tested")
+    return Parsed(findings, tuple(gaps))
+
+
+# --- dast: nuclei, its templates and the scan script --------------------------------------
+
+
+def nuclei_tags(active: bool) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """(tags to run, tags to exclude). --active adds the vulnerability templates; the intrusive
+    ones stay excluded at every level (NUCLEI_EXCLUDED_TAGS is the data a user would widen)."""
+    return (NUCLEI_SAFE_TAGS + (NUCLEI_ACTIVE_TAGS if active else ()), NUCLEI_EXCLUDED_TAGS)
+
+
+def dast_scan(seed_url: str, marker: str, active: bool, budget: int = DAST_BUDGET_SECONDS) -> str:
+    """scan.sh for the DAST scanner container: nuclei first, then ZAP, both against the jail and
+    both inside one wall-clock budget. nuclei reads its templates from the read-only mount and
+    checks for no updates (the jail has no route out), and sends the marker canary on every
+    request so a request the target forwards out is attributable to this scan. ZAP runs offline
+    (`-silent` skips its add-on update and install) and writes its JSON report; its replacer
+    add-on adds the same marker header to every request it sends. Without --active it is the
+    baseline: a spider, then the passive scan, never an attack. With --active it is the full
+    scan: the spider, ZAP's active scan under the pinned policy (ZAP_POLICY) and the passive
+    scan, with the active scan capped at the time left so it stops itself and still writes its
+    reports, and a hook that writes the request/response evidence report. Each scanner's exit is
+    echoed on its own line: one failing never stops the other, and the summary reads them
+    separately. A scanner stopped at the deadline exits 124."""
+    tags, excluded = nuclei_tags(active)
+    zap_marker = " ".join(f"-config {ZAP_MARKER_RULE}.{key}={value}" for key, value in (
+        ("description", "sandbox-marker"), ("enabled", "true"), ("matchtype", "REQ_HEADER"),
+        ("matchstr", MARKER_HEADER), ("regex", "false"), ("replacement", "$marker")))
+    zap = f"""\
+echo "== zap: $url (full scan: spider {ZAP_SPIDER_MINUTES} min, active scan, policy {ZAP_POLICY.name})"
+mkdir -p /zap/wrk
+cd /zap
+rem=$(remaining); [ "$rem" -ge 120 ] || rem=120
+cap=$(( rem / 60 ))
+echo "== zap cap ${{cap}}m"
+zap_start=$(date +%s)
+timeout $(( cap * 60 + 120 )) python3 zap-full-scan.py -t "$url" -J zap.json -m {ZAP_SPIDER_MINUTES} -T {ZAP_PASSIVE_MINUTES} -I -j \\
+  -c /sandbox/{ZAP_POLICY.name} --hook /sandbox/zap-hook.py \\
+  -z "-silent -Xmx{ZAP_HEAP} {zap_marker} -config scanner.maxScanDurationInMins=$cap"
+""" if active else f"""\
+echo "== zap: $url (baseline: spider {ZAP_SPIDER_MINUTES} min, then passive scan)"
+mkdir -p /zap/wrk
+cd /zap
+rem=$(remaining); [ "$rem" -ge 120 ] || rem=120
+zap_start=$(date +%s)
+timeout "$rem" python3 zap-baseline.py -t "$url" -J zap.json -m {ZAP_SPIDER_MINUTES} -T {ZAP_PASSIVE_MINUTES} -I -j \\
+  -z "-silent -Xmx{ZAP_HEAP} {zap_marker}"
+"""
+    return f"""\
+# Written by jq-vet dast: nuclei, then ZAP ({"active" if active else "baseline"}), against the jailed target.
+# The budget covers both scanners: each gets the time left, and 124 means it was stopped there.
+marker={shlex.quote(marker)}
+url={shlex.quote(seed_url)}
+deadline=$(( $(date +%s) + {budget} ))
+remaining() {{ echo $(( deadline - $(date +%s) )); }}
+echo "== nuclei: $url (tags {','.join(tags)}; excluded {','.join(excluded)})"
+rem=$(remaining); [ "$rem" -ge 30 ] || rem=30
+timeout "$rem" /sandbox/nuclei -target "$url" -t /templates -tags {','.join(tags)} -etags {','.join(excluded)} \\
+  -duc -no-color -H "{MARKER_HEADER}: $marker" -jle /logs/nuclei.jsonl -se /logs/nuclei.sarif
+echo "== nuclei exit $?"
+{zap}code=$?
+echo "== zap ran $(( $(date +%s) - zap_start ))s"
+cp /zap/wrk/zap.json /logs/zap.json 2>/dev/null
+{"cp /zap/wrk/zap-plus.json /logs/zap-plus.json 2>/dev/null" if active else ""}
+echo "== zap exit $code"
+"""
+
+
+def zap_hook(seed_url: str) -> str:
+    """ZAP's hooks file for the active scan. zap_pre_shutdown runs after the scan and before ZAP
+    stops: it prints the scan's skipped reasons (so a scan stopped at the wall-clock cap says
+    "exceeded max scan time" in scanner.log instead of looking complete) and writes the
+    traditional-json-plus report. The -J report that jq-vet reads has no request or response in
+    it, only a message id per alert; the plus report carries both for every instance, and those
+    are the evidence jq-vet keeps for the high alerts."""
+    return f"""\
+# Written by jq-vet dast: ZAP hooks for the active scan (--hook).
+seed = {seed_url!r}
+
+
+def _last_scan_id(zap):
+    scans = zap.ascan.scans
+    if isinstance(scans, (list, tuple)):
+        return scans[-1] if scans else None
+    return str(scans).split(",")[-1].strip(" []'\\"")
+
+
+def zap_pre_shutdown(zap):
+    try:
+        scan_id = _last_scan_id(zap)
+        progress = str(zap.ascan.scan_progress(scan_id)) if scan_id is not None else ""
+        for line in progress.splitlines():
+            if "Skipped" in line:
+                print("== zap progress: " + line)
+    except Exception as e:  # noqa: BLE001 - a hook never fails the scan
+        print("== zap progress failed: %s" % e)
+    try:
+        zap.reports.generate(title="jq-vet active scan", template="traditional-json-plus",
+                             reportdir="/zap/wrk", reportfilename="zap-plus.json", sites=seed)
+        print("== zap evidence report written")
+    except Exception as e:  # noqa: BLE001
+        print("== zap evidence report failed: %s" % e)
+"""
+
+
+def read_nuclei(path: Path) -> tuple[list[dict], int]:
+    """nuclei's JSONL export as the summary's normalized findings, one per template, matcher and
+    URL, plus how many lines could not be read (a scan stopped mid-write leaves a truncated last
+    line). The SARIF export is kept too, but it drops the matched URL, the matcher and the
+    severity, so the JSONL is what gets parsed."""
+    findings: list[dict] = []
+    seen: set[tuple[str, str]] = set()
+    unreadable = 0
+    for line in path.read_text(encoding="utf-8").splitlines():
+        if not line.strip():
+            continue
+        try:
+            hit = json.loads(line)
+        except json.JSONDecodeError:
+            unreadable += 1
+            continue
+        info = hit.get("info") or {}
+        template = str(hit.get("template-id") or "unknown")
+        matcher = hit.get("matcher-name")
+        rule = f"{template}:{matcher}" if matcher else template
+        url = str(hit.get("matched-at") or hit.get("url") or hit.get("host") or "")
+        if (rule, url) in seen:
+            continue
+        seen.add((rule, url))
+        try:
+            severity = Severity(str(info.get("severity") or "info").lower()).value
+        except ValueError:
+            severity = Severity.INFO.value
+        title = str(info.get("name") or template)
+        findings.append({"tool": "nuclei", "id": rule, "severity": severity, "url": url,
+                         "message": title + (f" ({matcher})" if matcher and matcher not in title else "")})
+    return findings, unreadable
+
+
+# ZAP's risk codes: 3 High, 2 Medium, 1 Low, 0 Informational. ZAP has no critical level.
+ZAP_RISK = {"3": Severity.HIGH.value, "2": Severity.MEDIUM.value, "1": Severity.LOW.value, "0": Severity.INFO.value}
+
+
+def read_zap(path: Path, tool: str = "zap-baseline") -> list[dict]:
+    """ZAP's JSON report as the summary's normalized findings, one per alert, variant and URL.
+    The id is the alert's reference (the plugin id, with a suffix when one plugin reports
+    several variants), the severity comes from the risk code and the message is the alert name.
+    An instance with no URI falls back to the site's name, so nothing is dropped silently.
+    `tool` names which ZAP stage wrote it (zap-baseline, zap-active): the -J report has the same
+    shape either way."""
+    doc = json.loads(path.read_text(encoding="utf-8"))
+    findings: list[dict] = []
+    seen: set[tuple[str, str]] = set()
+    for site in doc.get("site") or []:
+        for alert in site.get("alerts") or []:
+            rule = str(alert.get("alertRef") or alert.get("pluginid") or "unknown")
+            severity = ZAP_RISK.get(str(alert.get("riskcode")), Severity.INFO.value)
+            message = str(alert.get("name") or alert.get("alert") or rule)
+            for instance in alert.get("instances") or [{}]:
+                url = str(instance.get("uri") or site.get("@name") or "")
+                if (rule, url) in seen:
+                    continue
+                seen.add((rule, url))
+                findings.append({"tool": tool, "id": rule, "severity": severity,
+                                 "url": url, "message": message})
+    return findings
+
+
+def read_zap_evidence(path: Path, dest: Path) -> dict[tuple[str, str], str]:
+    """The plus report's request/response evidence for each high alert instance, one file per
+    instance under `dest`, as {(rule, url): file name under dest}. The traditional JSON report
+    that read_zap reads has no request or response in it (only a message id per alert); this
+    report has both, and ZAP writes it from a hook. The content stays in raw/: the summary
+    carries only the file name, so nothing is pasted into a report a person copies around."""
+    doc = json.loads(path.read_text(encoding="utf-8"))
+    dest.mkdir(parents=True, exist_ok=True)
+    found: dict[tuple[str, str], str] = {}
+    for site in doc.get("site") or []:
+        for alert in site.get("alerts") or []:
+            if str(alert.get("riskcode")) != "3":  # high only: the others get no evidence file
+                continue
+            rule = str(alert.get("alertRef") or alert.get("pluginid") or "unknown")
+            for n, instance in enumerate(alert.get("instances") or [], 1):
+                url = str(instance.get("uri") or site.get("@name") or "")
+                if (rule, url) in found:
+                    continue
+                name = f"{rule}-{n}.http"
+                (dest / name).write_text("\n".join([
+                    f"# {alert.get('name') or rule} [{rule}] {alert.get('riskdesc') or ''}",
+                    f"# {instance.get('method') or ''} {url} param={instance.get('param') or ''} "
+                    f"attack={instance.get('attack') or ''}",
+                    str(instance.get("request-header") or ""), str(instance.get("request-body") or ""),
+                    "", "--- response ---", str(instance.get("response-header") or ""),
+                    str(instance.get("response-body") or "")]) + "\n", encoding="utf-8")
+                found[(rule, url)] = f"{dest.name}/{name}"
+    return found
+
+
+def http_get(url: str) -> bytes:
+    """Fetch a URL on the host. Only ever called with NUCLEI_TEMPLATES_URL."""
+    try:
+        with urllib.request.urlopen(url, timeout=120) as response:  # noqa: S310 - a constant https URL
+            return response.read()
+    except OSError as e:  # URLError is an OSError
+        raise DastError(f"could not download {url}: {e}") from e
+
+
+def extract_templates(data: bytes, dest: Path) -> None:
+    """Unpack the templates archive into dest: exactly one top-level folder, no absolute paths,
+    no `..`, no links. Raises DastError before writing anything outside dest."""
+    with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as tar:
+        members = tar.getmembers()
+        roots = {m.name.split("/", 1)[0] for m in members}
+        if len(roots) != 1:
+            raise DastError(f"the nuclei templates archive has {len(roots)} top-level entries, expected 1")
+        for m in members:
+            if m.name.startswith("/") or ".." in Path(m.name).parts:
+                raise DastError(f"the nuclei templates archive escapes its folder: {m.name}")
+            if m.issym() or m.islnk():
+                raise DastError(f"the nuclei templates archive holds a link: {m.name}")
+        tar.extractall(dest, members=members)  # noqa: S202 - every member is checked above
+
+
+def seed_templates(cache: Path, fetch: Callable[[str], bytes] = http_get) -> Path:
+    """The nuclei templates at the pinned version, downloaded once into `cache` and verified
+    against NUCLEI_TEMPLATES_SHA256. The scan then mounts them read-only and never updates them."""
+    if (cache / "http").is_dir():
+        return cache
+    data = fetch(NUCLEI_TEMPLATES_URL)
+    digest = hashlib.sha256(data).hexdigest()
+    if digest != NUCLEI_TEMPLATES_SHA256:
+        raise DastError(f"nuclei templates v{NUCLEI_TEMPLATES_VERSION}: sha256 {digest} does not match "
+                        f"the pin {NUCLEI_TEMPLATES_SHA256}")
+    cache.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=cache.parent, prefix="templates-") as tmp:
+        extract_templates(data, Path(tmp))
+        root = next(Path(tmp).iterdir())
+        if cache.exists():
+            shutil.rmtree(cache)
+        os.replace(root, cache)
+    return cache
+
+
+def extract_nuclei(image: str, dest: Path) -> Path:
+    """nuclei's executable, copied on the host out of its pinned image: the ZAP image that runs
+    the scan has no nuclei, and one scanner container runs both scanners against the jail.
+    Same digest, so the same binary the nuclei-only scan ran."""
+    name = f"vet-nuclei-{os.getpid()}"
+    made = subprocess.run(["docker", "create", "--name", name, image], capture_output=True, text=True)
+    if made.returncode:
+        raise DastError(f"could not copy nuclei from {image}: {tail(made.stderr)}")
+    try:
+        copied = subprocess.run(["docker", "cp", f"{name}:/usr/local/bin/nuclei", str(dest)],
+                                capture_output=True, text=True)
+        if copied.returncode:
+            raise DastError(f"could not copy nuclei from {image}: {tail(copied.stderr)}")
+    finally:
+        subprocess.run(["docker", "rm", "-f", name], capture_output=True)
+    dest.chmod(0o755)
+    return dest
+
+
+SCANNER_EXITS = re.compile(r"^== (nuclei|zap) exit (\d+)$", re.MULTILINE)
+DAST_SCANNERS = ("nuclei", "zap")
+
+
+def scanner_exits(log: str) -> dict[str, int]:
+    """Each scanner's exit code from scan.sh's own lines, so one scanner's failure never hides
+    or overwrites the other's."""
+    return {name: int(code) for name, code in SCANNER_EXITS.findall(log)}
+
+
+def dast_outcome(run_code: int, scanner_log: str, outputs: Mapping[str, bool],
+                 zap_stage: str = "zap") -> tuple[str, list[str], list[str]]:
+    """(error, coverage gaps, scanners that ran) from the sandbox run's exit code, scan.sh's
+    per-scanner exit lines and which output each scanner wrote. A target that never answered is
+    an error, never a pass. A scanner stopped at the time budget, that failed, or that wrote no
+    output is a gap, and the findings it did write are still read. Only when no scanner ran at
+    all, and the run was not stopped at the budget, is the run an error. `zap_stage` names the
+    ZAP scan in the gaps (zap-baseline, zap-active)."""
+    if run_code == EXIT_TARGET_DID_NOT_ANSWER:
+        return "the target never answered, so nothing was scanned", [], []
+    if run_code == EXIT_BUILD_FAILED:
+        return "the target's Dockerfile did not build, so nothing was scanned", [], []
+    timed_out = run_code == 124
+    gaps = ["the run was stopped at the sandbox time budget"] if timed_out else []
+    exits = scanner_exits(scanner_log)
+    ran, failed = [], []
+    for name in DAST_SCANNERS:
+        stage = zap_stage if name == "zap" else name
+        code, wrote = exits.get(name), outputs.get(name, False)
+        if wrote:
+            ran.append(stage)
+        if code is None:
+            gaps.append(f"{stage} wrote no exit line (stopped mid-run?)" if wrote
+                        else f"{stage} wrote no result (scanner.log)")
+            continue
+        if code in NOT_STARTED and not wrote:
+            failed.append(f"{stage} did not start (exit {code})")
+            continue
+        if code == 124:
+            gaps.append(f"{stage} was stopped at the sandbox time budget")
+        elif code:
+            gaps.append(f"{stage} exited {code}")
+        if not wrote:
+            gaps.append(f"{stage} wrote no output")
+    if not ran and not timed_out:
+        return "; ".join(failed) or "no scanner ran", gaps, []
+    return "", [*gaps, *failed], ran
+
+
+# ZAP's own words for an active scan stopped at its duration cap (Messages.properties:
+# ascan.progress.label.skipped.reason.maxScan), printed by the hook in zap_hook's progress lines,
+# and the ZAP step's elapsed time echoed by scan.sh.
+ZAP_CAP_HIT = re.compile(r"^== zap progress: .*exceeded max scan time", re.MULTILINE)
+ZAP_RAN = re.compile(r"^== zap ran (\d+)s$", re.MULTILINE)
+
+
+def zap_budget_gap(log: str) -> str | None:
+    """The coverage gap when ZAP's active scan was stopped at the run's wall-clock cap, else
+    None. ZAP reports the cap itself, so this is never inferred from elapsed time: a scan that
+    finished just under the cap is not a gap."""
+    if not ZAP_CAP_HIT.search(log):
+        return None
+    ran = ZAP_RAN.search(log)
+    return ("the ZAP active scan was stopped at the run's wall-clock cap"
+            + (f" after {ran.group(1)}s" if ran else "")
+            + " (exceeded max scan time); the findings it wrote before that are kept")
+
+
+TRIVY_IMAGE_SARIF = "trivy-image.sarif"
+
+
+def image_findings(sarif: Path, src: Path) -> list[dict]:
+    """The built image's trivy SARIF as dast-summary findings, read by the same SARIF reader as
+    trivy-fs and tagged trivy-image. The location is a path inside the image, not in src."""
+    return [{"tool": "trivy-image", "id": f.rule, "severity": f.severity.value,
+             "url": f.location or "", "message": f.message}
+            for f in parse_sarif(sarif, DAST_CHECK, src).findings]
+
+
+def scan_image(tag: str, out: Path, src: Path) -> tuple[list[dict], str | None]:
+    """Known-vulnerable packages in the image a Dockerfile target built, with the host's trivy
+    (SARIF kept in raw/). Returns (findings, coverage gap). A missing trivy or a failed scan is a
+    gap, never a pass: the image ran, but it was not scanned."""
+    if shutil.which("trivy") is None:
+        return [], "trivy is not installed, so the built image was not scanned for known vulnerabilities"
+    dest = out / "raw" / TRIVY_IMAGE_SARIF
+    done = subprocess.run(["trivy", "image", "--quiet", "--scanners", "vuln", "--format", "sarif",
+                           "--output", str(dest), tag], capture_output=True, text=True)
+    if done.returncode:
+        return [], f"trivy image exited {done.returncode}: {tail(done.stderr)}".strip()
+    try:
+        return image_findings(dest, src), None
+    except (ValueError, KeyError, TypeError, OSError) as e:
+        return [], f"trivy's SARIF could not be read: {type(e).__name__}"
+
+
+# The sandbox summary's canary types as dast-summary.json names them: a planted credential or
+# file, or the scanner's marker.
+CANARY_KINDS = {"marker": "marker", "credential": "credential", "data": "file"}
+def dast_canaries(sandbox: dict) -> list[dict]:
+    """The sandbox summary's canary sightings, compacted for dast-summary.json: one entry per
+    canary, host and outcome, its type renamed to a kind. The sandbox already decided what is
+    expected (its own service, or the marker back at the target); this carries that decision
+    over and never reclassifies it."""
+    seen: dict[tuple, dict] = {}
+    for leak in sandbox.get("leaks") or []:
+        entry = {"canary": leak["canary"], "host": leak["host"], "kind": CANARY_KINDS.get(leak["type"], "file"),
+                 "expected": leak["expected"], "blocked": leak["blocked"]}
+        seen.setdefault((entry["canary"], entry["host"], entry["kind"], entry["expected"], entry["blocked"]), entry)
+    return list(seen.values())
+
+
+def dast_report(summary: dict, target: Target, templates: Path, active: bool) -> str:
+    """The dast check's report for people: what started, what scanned, what was found, what the
+    target sent out while it was scanned, and what the scan could not cover. A high alert with
+    request/response evidence names the raw/ file that holds it."""
+    start = summary["start"]
+    tags, excluded = nuclei_tags(active)
+    zap = (f"ZAP active scan (full scan: spider {ZAP_SPIDER_MINUTES} min, active scan capped at the "
+           f"run's {DAST_BUDGET_SECONDS // 60}-minute budget under `{ZAP_POLICY.name}`, then passive scan)"
+           if active else f"ZAP baseline (spider {ZAP_SPIDER_MINUTES} min, passive scan only)")
+    lines = ["# DAST run", "",
+             f"- Target: `{target.spec}`" + (f" at `{target.sha[:12]}`" if target.sha else "")
+             + f", started in the sandbox jail ({start['mode']}) on port {start['port']}",
+             f"- Seed URL: {start['seed_url']}",
+             f"- Scanners: nuclei (tags {', '.join(tags)}; excluded {', '.join(excluded)}), {zap}",
+             f"- Templates: v{NUCLEI_TEMPLATES_VERSION} at `{templates}`", ""]
+    if summary.get("error"):
+        lines += [f"**{summary['error']}.**", ""]
+    lines += ["## Findings", ""]
+    if summary["findings"]:
+        for f in sorted(summary["findings"], key=lambda f: -RANK[Severity(f["severity"])]):
+            evidence = f"; evidence: raw/{f['evidence']}" if f.get("evidence") else ""
+            lines.append(f"- [{f['severity']}] {f['tool']} `{f['id']}` ({f['url']}): {f['message']}{evidence}")
+    else:
+        lines.append("None.")
+    lines += ["", "## What the target sent out", ""]
+    canaries = [c for c in summary.get("canaries") or [] if not c["expected"]]
+    if canaries:
+        for c in canaries:
+            if c["kind"] == "marker":
+                lines.append(f"- the scanner's marker reached `{c['host']}`: the target passed the scan's request on.")
+            else:
+                lines.append(f"- the planted {c['canary']} ({c['kind']}) was sent to `{c['host']}`"
+                             + ("; the sandbox blocked it." if c["blocked"] else ".")
+                             + " **Planted data would have left the machine.**")
+    else:
+        lines.append("None. No request carried a canary or the marker out of the jail.")
+    lines += ["", "## Coverage gaps", ""]
+    lines += [f"- {gap}" for gap in summary["coverage_gaps"]] or ["None: the scan covered what it ran."]
+    lines.append("")
+    return "\n".join(lines)
+
+
+def parse_cyclonedx(path: Path, check_id: str, src: Path) -> Parsed:
+    """An SBOM artifact makes no finding. It must be a CycloneDX document, so a tool that wrote
+    something else (or nothing) is an error and not a quiet pass."""
+    doc = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(doc, dict) or doc.get("bomFormat") != "CycloneDX" or not doc.get("specVersion"):
+        raise ValueError(f"{path.name} is not a CycloneDX document (needs bomFormat CycloneDX and a specVersion)")
+    if not isinstance(doc.get("components", []), list):
+        raise ValueError(f"{path.name} is not a valid CycloneDX document: components must be a list")
+    return Parsed([])
+
+
 PARSERS: dict[str, Callable[[Path, str, Path], Parsed]] = {
     "sarif": parse_sarif, "scorecard": parse_scorecard, "guarddog": parse_guarddog,
-    "privacy-audit": parse_privacy_audit, "sandbox": parse_sandbox}
+    "privacy-audit": parse_privacy_audit, "sandbox": parse_sandbox, "dast": parse_dast,
+    "cyclonedx": parse_cyclonedx, "ai-pentest": parse_ai_pentest}
 
 
 # --- verdict and report -----------------------------------------------------------------
@@ -1016,8 +1643,14 @@ def report_sections(results: list[CheckResult], checks: Mapping[str, Check], out
             for line in (f"## {stage.replace('-', ' ').capitalize()}", "", *items, "")]
 
 
+def release_line(rel: dict) -> str:
+    assets = ", ".join(a["name"] + (f" ({a['format']}{', ' + a['platform'] if a['platform'] else ''})" if a["format"] else "")
+                       for a in rel["assets"])
+    return f"- Release: tag `{rel['tag']}`; assets: {assets}" + (f"; left out: {', '.join(rel['skipped'])}" if rel["skipped"] else "")
+
+
 def render_report(target: Target, profile: str, facts: Mapping[str, bool], results: list[CheckResult],
-                  verdict: Verdict, policy: Policy, when: str, sections: list[str] = ()) -> str:
+                  verdict: Verdict, policy: Policy, when: str, sections: list[str] = (), rel: dict | None = None) -> str:
     merged = merge_findings(results)
     blockers = [m for m in merged if any(p.matches(m.finding) for p in policy.blocker)]
     decide_ = [m for m in merged if m not in blockers and any(p.matches(m.finding) for p in policy.decide)]
@@ -1025,7 +1658,9 @@ def render_report(target: Target, profile: str, facts: Mapping[str, bool], resul
     raw_count = sum(f.severity is not Severity.INFO for r in results for f in r.findings)
     gaps = [r for r in results if r.gap]
     lines = [f"# jq-vet verdict: {verdict.value}", "", VERDICT_TEXT[verdict], "",
-             f"- Target: `{target.spec}`" + (f" at `{target.sha}`" if target.sha else ""),
+             f"- Target: `{target.spec}`" + (f" at tag `{target.tag}`" if target.tag else "")
+             + (f" (`{target.sha}`)" if target.tag and target.sha else f" at `{target.sha}`" if target.sha else ""),
+             *([release_line(rel)] if rel else []),
              f"- Profile: {profile}; run {when}",
              "- Facts: " + ", ".join(f"{k}={'yes' if v else 'no'}" for k, v in facts.items()),
              f"- {raw_count} findings from all checks, {len(merged) - len(info)} after merging duplicates "
@@ -1056,7 +1691,8 @@ def render_report(target: Target, profile: str, facts: Mapping[str, bool], resul
 
 def summary(target: Target, profile: str, results: list[CheckResult], verdict: Verdict, report: Path) -> str:
     lines = [f"Verdict: {verdict.value}. {VERDICT_TEXT[verdict]}",
-             f"Target {target.spec}" + (f" at {target.sha[:12]}" if target.sha else "") + f", profile {profile}"]
+             f"Target {target.spec}" + (f" at tag {target.tag}" if target.tag else "")
+             + (f" ({target.sha[:12]})" if target.sha else "") + f", profile {profile}"]
     width = max((len(r.check) for r in results), default=0)
     lines += [f"  {r.check:<{width}}  {r.status.value:<8}  {r.reason}".rstrip() for r in results]
     lines.append(f"Report: {report}")
@@ -1102,7 +1738,7 @@ def write_run(out: Path, run: dict, target: Target, results: list[CheckResult], 
     (out / "results.json").write_text(to_json(doc) + "\n", encoding="utf-8")
     report = out / "report.md"
     report.write_text(render_report(target, run["profile"], run["facts"], results, verdict, cfg.policy, run["started"],
-                                    report_sections(results, cfg.checks, out)), encoding="utf-8")
+                                    report_sections(results, cfg.checks, out), run.get("release")), encoding="utf-8")
     print(to_json(doc) if as_json else summary(target, run["profile"], results, verdict, report))
     return verdict
 
@@ -1114,16 +1750,24 @@ def cmd_run(args) -> int:
     if profile not in cfg.profiles:
         raise ConfigError(f"--profile: unknown profile '{profile}' (profiles: {', '.join(cfg.profiles)})")
     stages = cfg.profiles[profile]
+    if args.asset and not args.release:
+        raise ConfigError("--asset needs --release")
+    if args.release and args.release.startswith("-"):
+        raise ConfigError(f"--release: '{args.release}' is not a tag")
+    repo = github_repo(locate(args.target)[1])
+    if args.release and not repo:
+        raise ConfigError("--release needs a GitHub repository: a github.com URL, or a clone whose origin is on GitHub")
 
-    def prepare(dest: Path):
-        target = fetch(args.target, dest)
-        facts = {**detect_facts(target.src, cfg.facts), "github_repo": target.repo is not None}
+    def prepare(root: Path):
+        rel = fetch_release(repo, args.release, args.asset, root / "release") if args.release else None
+        target = fetch(args.target, root / "source", rel["tag"] if rel else None)
+        facts = {**detect_facts(target.src, cfg.facts), "github_repo": target.repo is not None, **release_facts(rel)}
         steps = [(c, blocked(c, profile, stages, facts, os.environ, shutil.which)) for c in checks.values()]
-        return target, facts, steps
+        return target, rel, facts, steps
 
     if args.dry_run:
         with tempfile.TemporaryDirectory(prefix="vet-") as tmp:
-            target, facts, steps = prepare(Path(tmp) / "source")
+            target, rel, facts, steps = prepare(Path(tmp))
         def row(c: Check, r: CheckResult | None) -> dict:
             if r:
                 status, reason = r.status.value, r.reason
@@ -1136,9 +1780,12 @@ def cmd_run(args) -> int:
         plan = [row(c, r) for c, r in steps]
         if args.json:
             print(to_json({"target": target.spec, "sha": target.sha, "repo": target.repo, "profile": profile,
+                           "release": rel and {k: v for k, v in rel.items() if k not in ("dir", "linux_binary")},
                            "facts": facts, "plan": plan}))
         else:
             print(f"Target {target.spec}, profile {profile}")
+            if rel:
+                print(release_line(rel).removeprefix("- "))
             print("Facts: " + ", ".join(f"{k}={'yes' if v else 'no'}" for k, v in facts.items()))
             width = max((len(p["check"]) for p in plan), default=0)
             for p in plan:
@@ -1149,15 +1796,16 @@ def cmd_run(args) -> int:
     raw = out / "raw"
     raw.mkdir(parents=True, exist_ok=True)
     started = datetime.now(UTC).isoformat(timespec="seconds")
-    target, facts, steps = prepare(out / "source")
-    ctx = {"src": str(target.src), "out": str(raw), "repo": target.repo or "", "vet": str(SKILL_DIR)}
+    target, rel, facts, steps = prepare(out)
+    ctx = {"src": str(target.src), "out": str(raw), "repo": target.repo or "", "vet": str(SKILL_DIR),
+           "release": rel["dir"] if rel else "", "binary": (rel and rel["linux_binary"]) or "none", "python": sys.executable}
     results = []
     for check, skip in steps:
         execute = agent_check if check.kind is Kind.AGENT else run_check
         result = skip or execute(check, ctx, raw, target.src, cfg)
         print(f"vet: {check.id}: {result.status.value} {result.reason}".rstrip(), file=sys.stderr, flush=True)
         results.append(result)
-    run = {"target": target.spec, "source": str(target.src), "sha": target.sha, "repo": target.repo,
+    run = {"target": target.spec, "source": str(target.src), "sha": target.sha, "repo": target.repo, "release": rel,
            "profile": profile, "started": started, "facts": facts,
            "config_files": [str(Path(c).expanduser().resolve()) for c in args.config]}
     return exit_code(write_run(out, run, target, results, cfg, args.json), args.fail_on)
@@ -1175,6 +1823,20 @@ def sandbox_py(*args: str) -> subprocess.CompletedProcess:
                           stdin=subprocess.DEVNULL)
 
 
+def compose_file(src: Path, cfg: Config) -> Path | None:
+    """The compose file DAST starts, when the repo has one: the shallowest match of the
+    has_compose globs, a root compose.yaml first among equals. The sandbox resolves and
+    checks it before anything runs; this only picks which file."""
+    globs = [glob_regex(g) for g in cfg.facts.get("has_compose", ())]
+    found = []
+    for root, dirs, names in os.walk(src):
+        dirs[:] = [d for d in dirs if d not in SKIP_DIRS]
+        rel = Path(root).relative_to(src)
+        found += [src / rel / name for name in names if any(g.match((rel / name).as_posix()) for g in globs)]
+    return min(found, key=lambda p: (len(p.relative_to(src).parts), p.name != "compose.yaml", p.as_posix()),
+               default=None)
+
+
 def cmd_sandbox(args) -> int:
     """Run a run's pending sandbox check with jq-privacy-sandbox and no agent, then finish the run.
     Calling this is the go-ahead to run the target's code in Docker. In CI that is the person
@@ -1189,7 +1851,9 @@ def cmd_sandbox(args) -> int:
     if not SANDBOX_SCRIPT.is_file():
         raise SandboxError(f"{SANDBOX_SCRIPT} not found: jq-privacy-sandbox must sit next to jq-vet")
     check = load_config([Path(c) for c in doc["config_files"]]).checks[SANDBOX_CHECK]
-    prepared = sandbox_py("prepare", "--work", str(out / "sandbox"), "--target", doc["source"], "--mode", "registries",
+    binary = (doc.get("release") or {}).get("linux_binary")
+    what = ["--binary", binary] if binary else ["--target", doc["source"]]
+    prepared = sandbox_py("prepare", "--work", str(out / "sandbox"), *what, "--mode", "registries",
                           *(["--run", "\n".join(args.run)] if args.run else []),
                           *(["--profile", args.profile] if args.profile else []))
     if prepared.returncode:
@@ -1211,13 +1875,238 @@ def cmd_sandbox(args) -> int:
     return EXIT_SANDBOX_ERROR if status == Status.ERROR.value else code
 
 
+def web_target(args, doc: dict, cfg: Config, binary: str | None) -> tuple[list[str], Path | None, str | None]:
+    """How a web target is started, most specific first: an explicit image or --start, a release
+    Linux binary, else the repo's compose file (the sandbox sanitizes it and starts the stack in
+    the jail), else a Dockerfile (the sandbox builds it and runs the image). Returns the
+    sandbox.py prepare arguments naming the target, and the compose file or Dockerfile folder used."""
+    facts = doc.get("facts") or {}
+    explicit = args.target_image or binary or args.start
+    compose = compose_file(Path(doc["source"]), cfg) if not explicit and facts.get("has_compose") else None
+    dockerfile = doc["source"] if not (explicit or compose) and facts.get("has_dockerfile") else None
+    if args.target_image:
+        what = ["--target-image", args.target_image]
+    elif compose:
+        what = ["--compose", str(compose)]
+    elif dockerfile:
+        what = ["--dockerfile", dockerfile]
+    else:
+        what = ["--binary", binary] if binary else ["--target", doc["source"]]
+    return what, compose, dockerfile
+
+
+def cmd_dast(args) -> int:
+    """Run a run's pending dast check in the sandbox jail with nuclei and no agent, then finish
+    the run. Calling this is the go-ahead to run the target's code in Docker, as for `sandbox`
+    (ADR 0008, 0010)."""
+    out = Path(args.out).expanduser().resolve()
+    doc = read_run(out)
+    result = next((r for r in doc["results"] if r["check"] == DAST_CHECK), None)
+    if not result or result["status"] != Status.PENDING.value:
+        state = f"{result['status']}, {result['reason']}" if result else "not in this run"
+        raise RunDirError(f"{out}: the {DAST_CHECK} check is {state}; only a pending one can run "
+                          "(run with a profile that has the dast stage)")
+    if not SANDBOX_SCRIPT.is_file():
+        raise SandboxError(f"{SANDBOX_SCRIPT} not found: jq-privacy-sandbox must sit next to jq-vet")
+    cfg = load_config([Path(c) for c in doc["config_files"]])
+    check = cfg.checks[DAST_CHECK]
+    templates = seed_templates(cfg.data_dir / "vet" / "nuclei-templates" / NUCLEI_TEMPLATES_VERSION)
+    binary = (doc.get("release") or {}).get("linux_binary")
+    what, compose, dockerfile = web_target(args, doc, cfg, binary)
+    prepared = sandbox_py("prepare", "--work", str(out / "sandbox"), *what, "--web",
+                          *(["--start", args.start] if args.start else []),
+                          *(["--port", str(args.port)] if args.port else []),
+                          *(["--url", args.url] if args.url else []),
+                          "--mode", "registries", "--scanner-image", ZAP_IMAGE,
+                          "--scanner-mount", f"{templates}:/templates:ro", "--mem-limit", DAST_MEM_LIMIT,
+                          "--scan-timeout", str(DAST_BUDGET_SECONDS + DAST_BUDGET_GRACE_SECONDS))
+    if prepared.returncode:
+        raise SandboxError(f"sandbox.py prepare failed: {tail(prepared.stderr)}")
+    box = Path(json.loads(prepared.stdout)["sandbox"])
+    web = json.loads((box / "settings.json").read_text())["web"]
+    marker = json.loads((box / "sandbox" / "canaries.json").read_text())["input:marker"]
+    # The ZAP image has no nuclei: copy it out of its own pinned image on the host, into the
+    # folder the scanner mounts read-only. prepare writes a placeholder scan; jq-vet's scan
+    # replaces it (the marker is the sandbox's, so it is only known after prepare). --active
+    # also gets the pinned policy and the report hook, both data the scanner reads read-only.
+    extract_nuclei(NUCLEI_IMAGE, box / "sandbox" / "nuclei")
+    (box / "sandbox" / "scan.sh").write_text(dast_scan(web["seed_url"], marker, args.active))
+    if args.active:
+        shutil.copy(ZAP_POLICY, box / "sandbox" / ZAP_POLICY.name)
+        (box / "sandbox" / "zap-hook.py").write_text(zap_hook(web["seed_url"]))
+    try:
+        ran = sandbox_py("run", str(box))
+        print(tail(ran.stdout + ran.stderr), file=sys.stderr)
+        sandbox = json.loads((box / "sandbox-summary.json").read_text()) if (box / "sandbox-summary.json").is_file() else {}
+        for name in ("nuclei.jsonl", "nuclei.sarif", "zap.json", "zap-plus.json"):
+            if (box / "logs" / name).is_file():
+                shutil.copy(box / "logs" / name, out / "raw" / name)
+        # The image a Dockerfile target built is on the sandbox's daemon: scan it before clean
+        # removes it.
+        built = json.loads((box / "settings.json").read_text()).get("built_image")
+        image_findings_, image_gap = scan_image(built, out, Path(doc["source"])) if built else ([], None)
+    finally:
+        sandbox_py("clean", str(box))
+    nuclei_output, zap_output = box / "logs" / "nuclei.jsonl", box / "logs" / "zap.json"
+    findings, unreadable = read_nuclei(nuclei_output) if nuclei_output.is_file() else ([], 0)
+    # The full scanner log, not the summary's tail: each scanner's exit line can be far from the
+    # end once the other scanner has printed its own output.
+    scanner_log = box / "logs" / "scanner.log"
+    scanner_text = scanner_log.read_text(errors="replace") if scanner_log.is_file() else ""
+    error, gaps, scanned = dast_outcome(ran.returncode, scanner_text,
+                                       {"nuclei": nuclei_output.is_file(), "zap": zap_output.is_file()},
+                                       zap_stage="zap-active" if args.active else "zap-baseline")
+    if args.active:
+        if (capped := zap_budget_gap(scanner_text)):
+            gaps.append(capped)
+    if unreadable:
+        gaps.append(f"{unreadable} nuclei output line(s) could not be read (truncated?)")
+    if zap_output.is_file():
+        try:
+            findings += read_zap(zap_output, tool="zap-active" if args.active else "zap-baseline")
+        except (ValueError, KeyError, TypeError, AttributeError) as e:
+            gaps.append(f"zap.json could not be read: {type(e).__name__}")
+    evidence: dict[tuple[str, str], str] = {}
+    plus = out / "raw" / "zap-plus.json"
+    if args.active and plus.is_file():
+        try:
+            evidence = read_zap_evidence(plus, out / "raw" / "zap-evidence")
+        except (ValueError, KeyError, TypeError, AttributeError, OSError) as e:
+            gaps.append(f"zap-plus.json could not be read: {type(e).__name__}")
+    elif args.active and zap_output.is_file():
+        gaps.append("ZAP wrote no evidence report, so its high alerts have no request/response evidence")
+    for f in findings:
+        if f["severity"] == "high" and (f["id"], f["url"]) in evidence:
+            f["evidence"] = evidence[(f["id"], f["url"])]
+    findings += image_findings_
+    if image_gap:
+        gaps.append(image_gap)
+    elif built:
+        scanned = [*scanned, "trivy-image"]
+    urls = {web["seed_url"], *(f["url"] for f in findings if f["url"])}
+    summary = {"start": {"mode": "compose" if compose else "dockerfile" if dockerfile else "release-binary" if binary else
+                                  "image" if args.target_image else "source",
+                         "port": web["port"], "seed_url": web["seed_url"]},
+               "scanners": scanned,
+               "urls_crawled": len(urls) if scanned else 0,
+               "findings": findings, "canaries": dast_canaries(sandbox), "coverage_gaps": gaps}
+    if error:
+        summary["error"] = error
+    target = Target(spec=doc["target"], src=Path(doc["source"]), sha=doc["sha"], repo=doc["repo"],
+                    tag=(doc.get("release") or {}).get("tag"))
+    (out / "raw" / check.output).write_text(json.dumps(summary, indent=2) + "\n")
+    (out / "raw" / check.report).write_text(dast_report(summary, target, templates, args.active))
+    code = cmd_finish(args)
+    status = next(r["status"] for r in read_run(out)["results"] if r["check"] == DAST_CHECK)
+    return EXIT_SANDBOX_ERROR if status == Status.ERROR.value else code
+
+
+def pentest_scan(url: str, marker: str, script: str) -> str:
+    """scan.sh for a probe round: the agent's script behind a small header. `probe` is curl with
+    the sandbox marker on every request (so a request the target forwards out is attributable to
+    this scan, as in dast), `$TARGET` is the jail URL and `$EVID` the folder whose files vet.py
+    copies to raw/pentest/round-N/evidence/. The agent's script is data to the shell, never to
+    this module: it runs in the scanner container, which sits in the jail."""
+    return f"""\
+#!/bin/sh
+# Written by vet.py pentest: the agent's probe script, run in the sandbox jail's scanner container.
+TARGET={shlex.quote(url.rstrip("/"))}
+MARKER={shlex.quote(marker)}
+EVID=/logs/evidence
+mkdir -p "$EVID"
+probe() {{ curl -sS -m 30 -H "{MARKER_HEADER}: $MARKER" "$@"; }}
+echo "== probe: $TARGET (marker in {MARKER_HEADER})"
+(
+{script}
+)
+echo "== probe exit $?"
+"""
+
+
+def copy_evidence(src: Path, dest: Path) -> int:
+    """The files a probe left in logs/evidence, copied flat into the round's folder: regular files
+    only (no links), a bounded number, each cut at a size limit. Returns how many were kept."""
+    kept = 0
+    dest.mkdir(parents=True, exist_ok=True)
+    for path in sorted(src.iterdir()) if src.is_dir() else ():
+        if kept >= PENTEST_EVIDENCE_FILES:
+            break
+        if path.is_symlink() or not path.is_file():
+            continue
+        (dest / path.name).write_bytes(path.read_bytes()[:PENTEST_EVIDENCE_BYTES])
+        kept += 1
+    return kept
+
+
+def cmd_pentest(args) -> int:
+    """One probe round of a run's pending ai-pentest check: start the target in the sandbox jail,
+    run the agent's probe script in the scanner container, keep its evidence, tear down, and print
+    what the round saw. Calling this is the go-ahead to run the target's code in Docker, as for
+    `dast`. It does not finish the run: the agent reads the output, probes again, and writes
+    ai-pentest.json when it has what it can prove."""
+    out = Path(args.out).expanduser().resolve()
+    doc = read_run(out)
+    result = next((r for r in doc["results"] if r["check"] == PENTEST_CHECK), None)
+    if not result or result["status"] != Status.PENDING.value:
+        state = f"{result['status']}, {result['reason']}" if result else "not in this run"
+        raise RunDirError(f"{out}: the {PENTEST_CHECK} check is {state}; only a pending one can run "
+                          "(run the deep profile with --enable ai-pentest)")
+    if not SANDBOX_SCRIPT.is_file():
+        raise SandboxError(f"{SANDBOX_SCRIPT} not found: jq-privacy-sandbox must sit next to jq-vet")
+    script_path = Path(args.script).expanduser()
+    script = script_path.read_text(encoding="utf-8")
+    if len(script.encode()) > PENTEST_MAX_SCRIPT:
+        raise RunDirError(f"{script_path}: a probe script is at most {PENTEST_MAX_SCRIPT} bytes")
+    pentest_dir = out / "raw" / "pentest"
+    number = len(list(pentest_dir.glob("round-*"))) + 1 if pentest_dir.is_dir() else 1
+    if number > PENTEST_MAX_ROUNDS:
+        raise RunDirError(f"{out}: {PENTEST_MAX_ROUNDS} probe rounds have run, which is the cap; write ai-pentest.json "
+                          "from what you have and run `vet.py finish`")
+    cfg = load_config([Path(c) for c in doc["config_files"]])
+    binary = (doc.get("release") or {}).get("linux_binary")
+    what, _, _ = web_target(args, doc, cfg, binary)
+    prepared = sandbox_py("prepare", "--work", str(out / "sandbox"), *what, "--web",
+                          *(["--start", args.start] if args.start else []),
+                          *(["--port", str(args.port)] if args.port else []),
+                          *(["--url", args.url] if args.url else []),
+                          "--mode", "registries", "--mem-limit", DAST_MEM_LIMIT, "--scan-timeout", str(PENTEST_ROUND_SECONDS))
+    if prepared.returncode:
+        raise SandboxError(f"sandbox.py prepare failed: {tail(prepared.stderr)}")
+    box = Path(json.loads(prepared.stdout)["sandbox"])
+    web = json.loads((box / "settings.json").read_text())["web"]
+    marker = json.loads((box / "sandbox" / "canaries.json").read_text())["input:marker"]
+    (box / "sandbox" / "scan.sh").write_text(pentest_scan(web["seed_url"], marker, script))
+    round_dir = pentest_dir / f"round-{number}"
+    try:
+        ran = sandbox_py("run", str(box))
+        sandbox = json.loads((box / "sandbox-summary.json").read_text()) if (box / "sandbox-summary.json").is_file() else {}
+        scanner_log = box / "logs" / "scanner.log"
+        text = scanner_log.read_text(errors="replace") if scanner_log.is_file() else ""
+        kept = copy_evidence(box / "logs" / "evidence", round_dir / "evidence") if ran.returncode == 0 else 0
+    finally:
+        sandbox_py("clean", str(box))
+    if ran.returncode:
+        reason = ("the target never answered" if ran.returncode == EXIT_TARGET_DID_NOT_ANSWER
+                  else f"sandbox.py run exited {ran.returncode}")
+        print(f"vet: probe round {number} did not run: {reason}", file=sys.stderr)
+        return EXIT_SANDBOX_ERROR
+    (round_dir / "probe.sh").write_text(script)
+    (round_dir / "scanner.log").write_text(text)
+    # Written last: a round exists for the parser only once it ran and its canaries were read.
+    (round_dir / "canaries.json").write_text(json.dumps(dast_canaries(sandbox), indent=2) + "\n")
+    shown = text[-PENTEST_SHOW_CHARS:]
+    print(f"== round {number} of at most {PENTEST_MAX_ROUNDS}: {kept} evidence file(s) in {round_dir / 'evidence'}\n{shown}")
+    return 0
+
+
 def cmd_finish(args) -> int:
     """Read the outputs of PENDING agent checks that now exist, and recompute the verdict with the
     run's own config layers. Safe to repeat."""
     out = Path(args.out).expanduser().resolve()
     doc = read_run(out)
     cfg = load_config([Path(c) for c in doc["config_files"]])
-    target = Target(spec=doc["target"], src=Path(doc["source"]), sha=doc["sha"], repo=doc["repo"])
+    target = Target(spec=doc["target"], src=Path(doc["source"]), sha=doc["sha"], repo=doc["repo"],
+                    tag=(doc.get("release") or {}).get("tag"))
     results = [load_result(r) for r in doc["results"]]
     for i, r in enumerate(results):
         check = cfg.checks.get(r.check)
@@ -1235,7 +2124,7 @@ def cmd_list(args) -> int:
     print("Profiles: " + "; ".join(f"{name} = {', '.join(stages)}" for name, stages in cfg.profiles.items()))
     width = max(len(cid) for cid in cfg.checks)
     for c in cfg.checks.values():
-        tools = ", ".join([*([f"agent with skill {c.skill}"] if c.kind is Kind.AGENT else []),
+        tools = ", ".join([*(["agent" + (f" with skill {c.skill}" if c.skill else "")] if c.kind is Kind.AGENT else []),
                            *(["asks your go-ahead"] if c.consent else []),
                            *(f"{b} {'installed' if shutil.which(b) else 'MISSING'}" for b in c.requires)]) or "-"
         needs = " ".join([*(f"when={w}" for w in c.when), *(f"env={e}" for e in c.env)])
@@ -1252,6 +2141,10 @@ def main(argv: list[str] | None = None) -> int:
     for flag, text in (("--only", "run only these checks"), ("--skip", "turn these checks off"),
                        ("--enable", "turn these checks on")):
         run.add_argument(flag, action="append", default=[], metavar="IDS", help=f"{text} (comma-separated, repeatable)")
+    run.add_argument("--release", metavar="TAG", help="GitHub targets: vet the source at this release tag (or `latest`) "
+                     "and download its assets, never run, for the release stage")
+    run.add_argument("--asset", action="append", default=[], metavar="GLOB",
+                     help="with --release: download only assets matching this glob (repeatable; default: all but source archives)")
     run.add_argument("--out", help="output folder (default <data_dir>/vet/<target>/<date>)")
     run.add_argument("--dry-run", action="store_true", help="print the plan and stop")
     run.add_argument("--json", action="store_true", help="print JSON instead of the short summary")
@@ -1269,14 +2162,36 @@ def main(argv: list[str] | None = None) -> int:
                      help="a command to run in the sandbox after the install (repeatable; default: install only)")
     box.add_argument("--profile", choices=("work", "personal"), help="privacy profile for grading the hosts")
     box.add_argument("--json", action="store_true", help="print JSON instead of the short summary")
-    for sp in (run, fin, box):
+    dast = sub.add_parser("dast", help="run a run's pending dast check in the sandbox jail without an agent (this is "
+                                      "the go-ahead to run the target's code in Docker), then finish the run")
+    dast.add_argument("out", help="the folder a run wrote (holds results.json)")
+    dast.add_argument("--start", metavar="CMD", help="the command that starts the target as a server")
+    dast.add_argument("--port", type=int, help="the port the target listens on (or give --url)")
+    dast.add_argument("--url", help="the seed URL the scanner starts from (default http://target:<port>/)")
+    dast.add_argument("--active", action="store_true",
+                      help="attack as well as probe: vulnerability templates (never fuzz, dos or intrusive ones) and "
+                           "ZAP's active scan under the pinned policy that turns off destructive rules")
+    dast.add_argument("--target-image", metavar="IMAGE",
+                      help="run this container image as the target instead of the run's clone (it starts itself)")
+    dast.add_argument("--json", action="store_true", help="print JSON instead of the short summary")
+    pen = sub.add_parser("pentest", help="run one probe round of a run's pending ai-pentest check in the sandbox jail "
+                                          "(this is the go-ahead to run the target's code in Docker)")
+    pen.add_argument("out", help="the folder a run wrote (holds results.json)")
+    pen.add_argument("--script", required=True, metavar="FILE",
+                     help="the probe script: shell that uses probe, $TARGET and $EVID (see the check's prompt)")
+    pen.add_argument("--start", metavar="CMD", help="the command that starts the target as a server")
+    pen.add_argument("--port", type=int, help="the port the target listens on (or give --url)")
+    pen.add_argument("--url", help="the seed URL (default http://target:<port>/)")
+    pen.add_argument("--target-image", metavar="IMAGE", help="run this container image as the target (it starts itself)")
+    for sp in (run, fin, box, dast):
         sp.add_argument("--fail-on", choices=[v.value for v in reversed(Verdict)], metavar="VERDICT",
                         help=f"exit {EXIT_FAILED} when the verdict is this or worse "
                              f"({' < '.join(v.value for v in reversed(Verdict))}); default: exit 0")
     args = p.parse_args(argv)
     try:
-        return {"run": cmd_run, "list": cmd_list, "finish": cmd_finish, "sandbox": cmd_sandbox}[args.cmd](args)
-    except (ConfigError, FetchError, RunDirError, SandboxError) as e:
+        return {"run": cmd_run, "list": cmd_list, "finish": cmd_finish, "sandbox": cmd_sandbox, "dast": cmd_dast,
+                "pentest": cmd_pentest}[args.cmd](args)
+    except (ConfigError, FetchError, RunDirError, SandboxError, DastError) as e:
         print(f"vet: {e}", file=sys.stderr)
         return 2
 

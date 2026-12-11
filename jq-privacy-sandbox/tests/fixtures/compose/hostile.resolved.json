@@ -1,0 +1,65 @@
+{
+  "name": "jqvet-1",
+  "services": {
+    "app": {
+      "cap_add": [
+        "SYS_ADMIN",
+        "NET_BIND_SERVICE"
+      ],
+      "command": null,
+      "devices": [
+        {
+          "source": "/dev/kvm",
+          "target": "/dev/kvm",
+          "permissions": "rwm"
+        }
+      ],
+      "entrypoint": null,
+      "environment": {
+        "FROM_HOME": "/scrubbed",
+        "TOKEN": ""
+      },
+      "image": "nginx:alpine",
+      "network_mode": "host",
+      "pid": "host",
+      "ports": [
+        {
+          "mode": "ingress",
+          "target": 80,
+          "published": "8080",
+          "protocol": "tcp"
+        }
+      ],
+      "privileged": true,
+      "security_opt": [
+        "seccomp:unconfined"
+      ],
+      "volumes": [
+        {
+          "type": "volume",
+          "source": "data",
+          "target": "/data",
+          "volume": {}
+        }
+      ]
+    },
+    "db": {
+      "command": null,
+      "depends_on": {
+        "app": {
+          "condition": "service_started",
+          "restart": true,
+          "required": true
+        }
+      },
+      "entrypoint": null,
+      "image": "redis:7-alpine",
+      "network_mode": "service:app"
+    }
+  },
+  "volumes": {
+    "data": {
+      "name": "jqvet-1_data"
+    }
+  }
+}

@@ -14,3 +14,8 @@ becomes "Superseded by NNNN".
 | [0006](0006-run-jq-vet-agent-checks-through-the-driving-agent.md) | Run jq-vet agent checks through the driving agent and a finish step | Accepted |
 | [0007](0007-run-the-privacy-audit-and-sandbox-as-jq-vet-agent-checks.md) | Run the privacy audit and the sandbox as jq-vet agent checks with structured output | Accepted |
 | [0008](0008-run-jq-vet-on-a-throwaway-runner-from-a-private-repository.md) | Run jq-vet on a throwaway GitHub runner from a private repository | Accepted |
+| [0010](0010-run-dast-in-the-sandbox-jail.md) | Run DAST in the sandbox jail and treat its findings as decisions | Accepted |
+| [0011](0011-build-a-dockerfile-target-under-the-sandboxs-limits.md) | Build a Dockerfile target under the sandbox's limits, not the host's | Superseded by 0013 |
+| [0012](0012-start-a-compose-target-only-through-a-sanitized-override.md) | Start a compose target only through a sanitized override | Accepted |
+| [0013](0013-build-a-dockerfile-target-on-the-jail-through-a-relaying-proxy.md) | Build a Dockerfile target on the jail, through a proxy that relays allowed hosts | Accepted |
+| [0014](0014-run-the-ai-pentester-through-the-driving-agent-not-strix.md) | Run the AI pentester through the driving agent, not Strix | Accepted |

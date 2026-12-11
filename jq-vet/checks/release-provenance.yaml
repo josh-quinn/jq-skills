@@ -1,0 +1,17 @@
+# GitHub build attestations: `gh attestation verify <asset> --repo <owner>/<name>` for each
+# downloaded asset but the checksum files, and the attested source commit against the tag's.
+stage: release
+kind: tool
+when: [has_release]
+requires: [gh]
+env: [GITHUB_TOKEN]
+run: ["{python}", -I, "{vet}/scripts/release.py", provenance, "{release}", "{repo}", "{src}", "{out}/release-provenance.sarif"]
+output: release-provenance.sarif
+parse: sarif
+timeout: 900
+notes: >-
+  Tested with gh 2.103.0. gh needs some token even for a public repository's attestations:
+  GITHUB_TOKEN, or the job token in CI. A verified attestation from a commit other than the
+  tag's, or an attestation that fails verification, is critical and tagged malware. No
+  attestation is medium: most projects publish none. A gh failure that is not an answer
+  (auth, network, rate limit) is an ERROR, not a pass.

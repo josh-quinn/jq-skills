@@ -1,4 +1,4 @@
-.PHONY: test coverage lint check link unlink sandbox-smoke hooks install-shell uninstall-shell
+.PHONY: test coverage lint check link unlink sandbox-smoke dast-smoke hooks install-shell uninstall-shell
 
 PY = uv run --no-project --with pyyaml --with pytest
 
@@ -18,6 +18,7 @@ lint:
 check: test lint
 	sh -n scripts/link-skills.sh
 	sh -n scripts/sandbox-smoke.sh
+	sh -n scripts/dast-smoke.sh
 	sh -n scripts/install-shell.sh
 	sh -n jq-vet/ci/setup-vet-repo.sh
 	zsh -n jq-repo-setup/scripts/git-init-prompt.zsh
@@ -28,6 +29,12 @@ check: test lint
 # Runs a planted leaky package in a real sandbox (needs Docker); nothing leaves the machine.
 sandbox-smoke:
 	sh scripts/sandbox-smoke.sh
+
+# DAST benchmark against OWASP Juice Shop, baseline then active (needs Docker, several
+# minutes); fails outside the budget: a timeout, an unevidenced high alert, a missing
+# expected alert class, too many known-noise findings, or mostly-5xx responses.
+dast-smoke:
+	sh scripts/dast-smoke.sh
 
 link:
 	sh scripts/link-skills.sh

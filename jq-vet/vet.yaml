@@ -11,21 +11,27 @@ data_dir: ~/.local/share/jq-tools
 timeout: 900
 
 # A profile is the list of stages it runs. A check's stage must be one of these.
-# The privacy, sandbox and ai-audit stages hold agent checks: the coding agent runs them with
-# a skill. The sandbox runs the target's code and an ai-audit can cost money and hours, so
-# only `deep` includes them. `ci` is everything that needs no agent, for a CI runner.
+# The privacy, sandbox, dast and ai-audit stages hold agent checks: the coding agent runs them
+# with a skill. The sandbox and dast run the target's code and an ai-audit can cost money and
+# hours, so only `deep` includes them. `ci` is everything that needs no agent, for a CI runner.
+# The release stage checks the assets `--release` downloads; its checks need has_release, so
+# without --release they are NA. The binary stage reads a release binary with an agent.
 default_profile: quick
 profiles:
   quick: [static]
-  ci: [reputation, static]
-  full: [reputation, static, privacy]
-  deep: [reputation, static, privacy, sandbox, ai-audit]
+  ci: [reputation, static, release]
+  full: [reputation, static, release, privacy]
+  deep: [reputation, static, release, privacy, binary, sandbox, dast, ai-audit]
 
-# Facts a check can require in `when`. Each fact is true when any of its globs matches a file
+# Facts a check can require in `when`; `a|b` in `when` holds when either fact does.
+# Each fact is true when any of its globs matches a file
 # under the target. Globs are relative to the target root: `*` and `?` stay inside one folder,
 # `**/` matches any number of folders, and a glob with no folder matches the root only.
 # Files under .git/ and node_modules/ are ignored unless the glob names that folder.
 # github_repo is also available: the target is a GitHub URL or a clone whose origin is GitHub.
+# So are these, from --release: has_release (a release was downloaded), has_release_binary (an
+# asset is an ELF, Mach-O or PE executable, by its magic bytes) and has_linux_binary (one is a
+# Linux x86-64 ELF, which the sandbox can run).
 facts:
   has_lockfile:
     - "**/package-lock.json"
@@ -64,6 +70,45 @@ facts:
     - ".github/workflows/*.yaml"
     - "**/action.yml"
     - "**/action.yaml"
+  # A web application, by the files its framework or server leaves in the code (matched by file
+  # name only: the file's content is never read here). DAST runs against one. Globs are the
+  # step 6 design's: a name the user can extend, since it is data in vet.yaml.
+  is_web_app:
+    - "**/manage.py"
+    - "**/wsgi.py"
+    - "**/asgi.py"
+    - "**/app.py"
+    - "**/next.config.*"
+    - "**/nuxt.config.*"
+    - "**/vite.config.*"
+    - "**/svelte.config.*"
+    - "**/angular.json"
+    - "**/config.ru"
+    - "**/index.html"
+    - "**/*.html"
+  # How the target is started as a container: a compose file, or a Dockerfile.
+  has_compose:
+    - "compose.yaml"
+    - "compose.yml"
+    - "docker-compose.yaml"
+    - "docker-compose.yml"
+    - "**/docker-compose*.y*ml"
+  has_dockerfile:
+    - "Dockerfile"
+    - "**/Dockerfile"
+    - "**/*.Dockerfile"
+    - "Containerfile"
+  # Files that make an editor run commands or start a container when the folder is opened.
+  has_devcontainer:
+    - "**/devcontainer.json"
+    - "**/.devcontainer.json"
+    - "**/.vscode/tasks.json"
+  # An OpenAPI document, for the API scan from the spec.
+  has_openapi:
+    - "**/openapi*.y*ml"
+    - "**/openapi*.json"
+    - "**/swagger*.json"
+    - "**/swagger*.y*ml"
 
 # How findings become a verdict. A matcher matches a finding when every key it names matches:
 #   severity: this level or worse (critical > high > medium > low > info)
@@ -109,7 +154,36 @@ policy:
 # All other rules show only that code can do something (read env vars or files, open sockets,
 # spawn processes, minify, delete files) and stay medium with no tag. guarddog-npm, -pypi and
 # -go check the dependencies; the -code checks scan the target's own source with the same rules.
+#
+# release.py reports what it found as a rule; these entries grade the rules. A release asset
+# that differs from the published checksum, or whose attestation does not verify or names
+# another commit, is not what the project built from the tag, so it is malware. No checksum
+# file or no attestation is common and only weakens the evidence.
 classify:
+  # devcontainer.py reports rules; these grade them. An initializeCommand or a folderOpen task
+  # runs on the host the moment the folder is opened, and a privileged container or the docker
+  # socket hands the container the host: each needs the owner's decision. A host bind mount or the
+  # host network is weaker, and lifecycle commands only run inside the container.
+  - check: devcontainer
+    severity: high
+    rules: [devcontainer-initialize-command, devcontainer-folder-open-task, devcontainer-privileged,
+            devcontainer-docker-socket]
+  - check: devcontainer
+    severity: medium
+    rules: [devcontainer-host-mount, devcontainer-host-network]
+  - check: devcontainer
+    severity: low
+    rules: [devcontainer-lifecycle-command, devcontainer-unreadable]
+  - check: "release-*"
+    severity: critical
+    tags: [malware]
+    rules: [checksum-mismatch, provenance-invalid, provenance-commit-mismatch]
+  - check: "release-*"
+    severity: medium
+    rules: [checksum-file-missing, provenance-missing]
+  - check: "release-*"
+    severity: low
+    rules: [checksum-unlisted]
   - check: "guarddog-*"
     severity: high
     rules: &noisy
@@ -166,6 +240,13 @@ classify:
   - check: "guarddog-*"
     severity: high
     rules: *noisy
+
+  # ZAP's baseline also reports on the harness it scanned, not only on the app. A private
+  # address in a response (Private IP Disclosure, rule 2) is the sandbox jail's own network,
+  # so it says nothing about the target and is graded info.
+  - check: "dast"
+    severity: info
+    rules: ["2"]
 
 # Findings to drop from the verdict; they still appear in the report with the reason.
 #   - {check: semgrep, rule: "python.lang.*", path: "tests/*", reason: "test code, never shipped"}

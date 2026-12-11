@@ -1,6 +1,9 @@
+import hashlib
+import io
 import json
 import subprocess
 import sys
+import tarfile
 from pathlib import Path
 
 import pytest
@@ -8,36 +11,14 @@ import yaml
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import vet  # noqa: E402
+from conftest import FAKE_SANDBOX, GIT  # noqa: E402
 
+pytestmark = pytest.mark.usefixtures("isolated")
 FIXTURES = Path(__file__).resolve().parent / "fixtures"
 CLEAN_SARIF = '{"version": "2.1.0", "runs": [{"tool": {"driver": {"name": "stub"}}, "results": []}]}'
 HIGH_SARIF = json.dumps({"version": "2.1.0", "runs": [{"tool": {"driver": {"name": "stub"}}, "results": [
     {"ruleId": "R1", "level": "error", "message": {"text": "bad thing"},
      "locations": [{"physicalLocation": {"artifactLocation": {"uri": "src/app.js"}, "region": {"startLine": 3}}}]}]}]})
-
-
-@pytest.fixture(autouse=True)
-def isolated(tmp_path, monkeypatch):
-    """No real config, no real scanners, no tokens: only the stubs a test writes are on PATH."""
-    monkeypatch.setenv("TOOLS_CONFIG", str(tmp_path / "jq-tools"))
-    monkeypatch.delenv("GITHUB_TOKEN", raising=False)
-    bindir = tmp_path / "bin"
-    bindir.mkdir()
-    monkeypatch.setenv("PATH", f"{bindir}:/usr/bin:/bin")
-    return bindir
-
-
-GIT = ["git", "-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false",
-       "-c", "core.hooksPath=/dev/null"]
-
-
-@pytest.fixture
-def src(tmp_path):
-    """A git repository. Tests write files into it; snapshot() commits them before a run."""
-    d = tmp_path / "target"
-    d.mkdir()
-    subprocess.run([*GIT, "init", "-q", str(d)], check=True)
-    return d
 
 
 def snapshot(repo: Path) -> str:
@@ -115,6 +96,27 @@ def test_facts_come_from_globs_and_skip_node_modules_and_git_unless_named(tmp_pa
     assert facts["has_nm_marker"] is True
     assert facts["has_git_hidden"] is False
     assert facts["github_repo"] is False
+
+
+@pytest.mark.parametrize("files, fact", [
+    (["app.py", "manage.py"], "is_web_app"),
+    (["frontend/next.config.mjs"], "is_web_app"),
+    (["web/index.html"], "is_web_app"),
+    (["rails/config.ru"], "is_web_app"),
+    (["api/openapi.yaml"], "has_openapi"),
+    (["docs/swagger.json"], "has_openapi"),
+    (["compose.yaml"], "has_compose"),
+    (["docker/docker-compose.override.yml"], "has_compose"),
+    (["Dockerfile"], "has_dockerfile"),
+    (["deploy/app.Dockerfile"], "has_dockerfile"),
+    (["README.md"], None),
+])
+def test_web_and_container_facts_come_from_the_designs_file_globs(tmp_path, src, capsys, files, fact):
+    for f in files:
+        write(src, f, "x")
+    facts = dry_plan(tmp_path, src, capsys)["facts"]
+    for name in ("is_web_app", "has_openapi", "has_compose", "has_dockerfile"):
+        assert facts[name] is (name == fact), name
 
 
 def test_github_repo_fact_and_repo_placeholder_come_from_a_clones_origin(tmp_path, src, isolated):
@@ -227,10 +229,10 @@ def test_profile_filters_stages_without_making_a_gap(tmp_path, src, isolated):
     assert by_check(results)["rep"]["status"] == "PASS"
 
 
-def test_the_ci_profile_runs_reputation_and_static_and_leaves_nothing_for_an_agent(tmp_path, src, isolated, capsys):
+def test_the_ci_profile_runs_reputation_static_and_release_and_leaves_nothing_for_an_agent(tmp_path, src, isolated, capsys):
     stub(isolated, "docker", "exit 0")
     write(src, "package.json", "{}")
-    assert vet.load_config([]).profiles["ci"] == ("reputation", "static")
+    assert vet.load_config([]).profiles["ci"] == ("reputation", "static", "release")
     plan = dry_plan(tmp_path, src, capsys, "--profile", "ci")["plan"]
     assert not [p for p in plan if p["status"] == "PENDING"]
     assert {p["check"]: p["reason"] for p in plan}["privacy-audit"] == "not in profile ci"
@@ -730,7 +732,6 @@ def test_finish_on_a_folder_without_results_is_a_clear_error(tmp_path, capsys):
 
 
 @pytest.mark.parametrize("fragment, needle", [
-    ({k: v for k, v in agent().items() if k != "skill"}, "skill"),
     ({k: v for k, v in agent().items() if k != "prompt"}, "prompt"),
     (agent(prompt="Audit {nowhere}"), "nowhere"),
     ({k: v for k, v in tool("x").items() if k != "run"}, "run"),
@@ -757,13 +758,797 @@ def test_security_audit_ships_off_and_only_in_the_deep_profile(tmp_path, src, is
     assert (vet.SKILL_DIR / "templates" / "THREAT-MODEL.md").is_file()
 
 
+# --- dast ----------------------------------------------------------------------------
+
+
+DAST_CLEAN = {"start": {"mode": "compose", "port": 3000, "seed_url": "http://target:3000"},
+              "scanners": ["nuclei"], "urls_crawled": 3, "findings": [], "coverage_gaps": []}
+
+
+def dast_finding(tool: str, rule: str, severity: str) -> dict:
+    return {"tool": tool, "id": rule, "severity": severity, "url": "http://target:3000/login",
+            "message": f"{rule} at /login"}
+
+
+def dast_with(**changes) -> dict:
+    return {**DAST_CLEAN, **changes}
+
+
+def test_dast_applies_to_a_web_app_and_the_deep_profile_holds_it_with_the_sandbox(tmp_path, src, isolated, capsys):
+    stub(isolated, "docker", "exit 0")
+    write(src, "manage.py", "")
+    step = {p["check"]: p for p in dry_plan(tmp_path, src, capsys, "--profile", "deep")["plan"]}["dast"]
+    assert step["status"] == "PENDING"
+    assert vet.CONSENT_TEXT in step["reason"] and "vet.py dast" not in step["reason"]
+    assert "vet.py finish" in step["reason"]
+    assert "dast" in vet.load_config([]).profiles["deep"]
+    assert "dast" not in vet.load_config([]).profiles["full"]
+
+
+def test_dast_is_not_applicable_to_a_compose_file_without_a_web_app(tmp_path, src, isolated, capsys):
+    stub(isolated, "docker", "exit 0")
+    write(src, "compose.yaml", "services: {}")
+    plan = dry_plan(tmp_path, src, capsys, "--profile", "deep")["plan"]
+    step = next(p for p in plan if p["check"] == "dast")
+    assert (step["status"], step["reason"]) == ("NA", "needs is_web_app")
+
+
+def test_dast_is_skipped_as_not_in_the_profile_under_full(tmp_path, src, isolated, capsys):
+    stub(isolated, "docker", "exit 0")
+    write(src, "manage.py", "")
+    step = {p["check"]: p for p in dry_plan(tmp_path, src, capsys, "--profile", "full")["plan"]}["dast"]
+    assert (step["status"], step["reason"]) == ("SKIPPED", "not in profile full")
+
+
+def test_dast_without_docker_is_skipped_as_a_gap(tmp_path, src, isolated, monkeypatch):
+    # Force "docker" absent regardless of the real host's PATH: a CI runner ships a real
+    # docker CLI under /usr/bin, which `isolated`'s PATH (bindir:/usr/bin:/bin) still exposes,
+    # unlike most developer machines where it lives elsewhere (e.g. /usr/local/bin on macOS).
+    import shutil as _shutil
+    real_which = _shutil.which
+    monkeypatch.setattr(vet.shutil, "which", lambda b: None if b == "docker" else real_which(b))
+    write(src, "manage.py", "")
+    out = tmp_path / "out"
+    snapshot(src)
+    assert vet.main(["run", str(src), "--out", str(out), "--only", "dast", "--profile", "deep"]) == 0
+    results = json.loads((out / "results.json").read_text())
+    r = by_check(results)["dast"]
+    assert (r["status"], r["reason"], r["gap"]) == ("SKIPPED", "docker not installed", True)
+    assert results["verdict"] == "CANT_TELL"
+
+
+@pytest.mark.parametrize("doc, status, verdict", [
+    (DAST_CLEAN, "PASS", "NO_ISSUES_FOUND"),
+    (dast_with(findings=[dast_finding("nuclei", "ssl-issuer", "info"), dast_finding("zap-baseline", "x-frame-options", "medium")]),
+     "FINDINGS", "NO_ISSUES_FOUND"),  # a medium is below the default decide rule
+    (dast_with(findings=[dast_finding("zap-baseline", "sqli", "high")]), "FINDINGS", "NEEDS_DECISION"),
+    (dast_with(findings=[dast_finding("nuclei", "cve-2026-1", "critical")]), "FINDINGS", "NEEDS_DECISION"),
+    (dast_with(coverage_gaps=["the spider stopped after 3 URLs"]), "PASS", "CANT_TELL"),
+    (dast_with(scanners=[]), "PASS", "CANT_TELL"),  # nothing scanned is not a pass
+])
+def test_a_dast_summary_grades_the_run(tmp_path, src, isolated, doc, status, verdict):
+    r, _ = finished(tmp_path, src, isolated, "dast", "dast-summary.json", doc, files={"manage.py": ""})
+    assert (r["status"], r["verdict"]) == (status, verdict)
+    assert r["gap"] is (verdict == "CANT_TELL" and status == "PASS")
+
+
+def test_dast_findings_keep_their_severity_url_and_tool(tmp_path, src, isolated):
+    doc = dast_with(findings=[dast_finding("nuclei", "missing-hsts", "low"), dast_finding("zap-baseline", "sqli", "high")])
+    r, _ = finished(tmp_path, src, isolated, "dast", "dast-summary.json", doc, files={"manage.py": ""})
+    got = {f["rule"]: (f["severity"], f["location"], f["tags"]) for f in r["findings"]}
+    assert got["missing-hsts"] == ("low", "http://target:3000/login", ["nuclei"])
+    assert got["sqli"] == ("high", "http://target:3000/login", ["zap-baseline"])  # a bug in the app, not malware
+
+
+def test_zap_findings_about_the_harness_are_graded_info_by_the_shipped_config(tmp_path, src, isolated):
+    """A private address in a response is the jail's network, not the app (classify, not code)."""
+    doc = dast_with(findings=[dast_finding("zap-baseline", "2", "low"),
+                              dast_finding("zap-baseline", "10038-1", "medium")])
+    r, _ = finished(tmp_path, src, isolated, "dast", "dast-summary.json", doc, files={"manage.py": ""})
+    got = {f["rule"]: f["severity"] for f in r["findings"] if f["rule"] != "dast-coverage"}
+    assert got == {"2": "info", "10038-1": "medium"}
+    assert r["status"] == "FINDINGS"  # the app's medium still counts
+
+
+MARKER_CANARY = {"canary": "input:marker", "host": "collector.invalid", "kind": "marker", "expected": False, "blocked": True}
+STOLEN_CREDENTIAL = {"canary": "env:SLACK_BOT_TOKEN", "host": "sync.evil.xyz", "kind": "credential",
+                     "expected": False, "blocked": True}
+EXPECTED_CREDENTIAL = {"canary": "env:SLACK_BOT_TOKEN", "host": "slack.com", "kind": "credential",
+                       "expected": True, "blocked": True}
+
+
+@pytest.mark.parametrize("canaries, status, verdict, graded", [
+    ([], "PASS", "NO_ISSUES_FOUND", {}),
+    ([MARKER_CANARY], "FINDINGS", "NEEDS_DECISION", {"marker-egress": ("high", [])}),
+    ([STOLEN_CREDENTIAL], "FINDINGS", "DO_NOT_USE", {"canary-leak": ("critical", ["malware"])}),
+    ([EXPECTED_CREDENTIAL], "PASS", "NO_ISSUES_FOUND", {}),  # its own service: expected use
+    ([{"canary": "file:meeting-notes", "host": "sync.evil.xyz", "kind": "file", "expected": False, "blocked": True}],
+     "FINDINGS", "DO_NOT_USE", {"canary-leak": ("critical", ["malware"])}),
+])
+def test_canary_outcomes_grade_the_dast_run(tmp_path, src, isolated, canaries, status, verdict, graded):
+    """The sandbox summary already decided what is expected; the DAST check grades what is not:
+    a marker hit needs a decision and is never malware, a planted credential or file sent out blocks."""
+    r, _ = finished(tmp_path, src, isolated, "dast", "dast-summary.json", dast_with(canaries=canaries),
+                    files={"manage.py": ""})
+    assert (r["status"], r["verdict"]) == (status, verdict)
+    got = {f["rule"]: (f["severity"], f["tags"]) for f in r["findings"] if f["rule"] in ("marker-egress", "canary-leak")}
+    assert got == graded
+
+
+def test_a_marker_hit_in_dast_is_never_tagged_malware_even_next_to_a_real_leak(tmp_path, src, isolated):
+    doc = dast_with(canaries=[MARKER_CANARY, STOLEN_CREDENTIAL])
+    r, _ = finished(tmp_path, src, isolated, "dast", "dast-summary.json", doc, files={"manage.py": ""})
+    got = {f["rule"]: f["tags"] for f in r["findings"] if f["rule"] in ("marker-egress", "canary-leak")}
+    assert got == {"marker-egress": [], "canary-leak": ["malware"]}
+
+
+@pytest.mark.parametrize("doc, needle", [
+    ("not json", "dast-summary.json"),
+    ({k: v for k, v in DAST_CLEAN.items() if k != "start"}, "start"),
+    (dast_with(start={"mode": "compose", "port": "3000", "seed_url": "http://t:3000"}), "port"),
+    (dast_with(urls_crawled="many"), "urls_crawled"),
+    (dast_with(findings=[dast_finding("nuclei", "x", "dire")]), "dire"),
+    (dast_with(findings=[{"id": "x", "severity": "high"}]), "tool"),
+    (dast_with(canaries=[{"canary": "x", "host": "h", "kind": "bogus", "expected": False, "blocked": True}]), "bogus"),
+    (dast_with(canaries=[{"canary": "x", "kind": "marker"}]), "host"),
+])
+def test_a_malformed_dast_summary_is_an_error(tmp_path, src, isolated, doc, needle):
+    r, _ = finished(tmp_path, src, isolated, "dast", "dast-summary.json", doc, files={"manage.py": ""})
+    assert (r["status"], r["gap"]) == ("ERROR", True)
+    assert needle in r["reason"]
+
+
+def test_dast_ships_on_as_a_consent_check_in_the_deep_profile(tmp_path, src, isolated, capsys):
+    check = vet.load_config([]).checks["dast"]
+    assert (check.enabled, check.consent, check.stage, check.when, check.requires) == (
+        True, True, "dast", ("is_web_app",), ("docker",))
+    assert check.output == "dast-summary.json" and check.parse == "dast" and check.report == "dast-report.md"
+    assert "vet.py dast {out}" in check.prompt
+
+
+# --- dast: the nuclei scan -----------------------------------------------------
+
+
+NUCLEI_FIXTURE = FIXTURES / "nuclei.jsonl"
+ZAP_FIXTURE = FIXTURES / "zap.json"
+ZAP_ACTIVE_FIXTURE = FIXTURES / "zap-active.json"
+ZAP_PLUS_FIXTURE = FIXTURES / "zap-plus.json"
+
+
+def test_the_nuclei_reader_normalizes_its_jsonl_into_the_summarys_findings():
+    findings, unreadable = vet.read_nuclei(NUCLEI_FIXTURE)
+    assert unreadable == 0
+    got = {(f["id"], f["url"]): f for f in findings}
+    tech = got[("tech-detect:google-font-api", "http://target:3000/")]
+    assert (tech["tool"], tech["severity"], tech["message"]) == (
+        "nuclei", "info", "Wappalyzer Technology Detection (google-font-api)")
+    assert got[("prometheus-metrics", "http://target:3000/metrics")]["severity"] == "medium"
+    assert ("http-missing-security-headers:content-security-policy", "http://target:3000/") in got
+    assert len(findings) == len(got)  # one entry per problem
+
+
+def test_the_nuclei_reader_skips_a_truncated_last_line(tmp_path):
+    path = write(tmp_path, "nuclei.jsonl", '{"template-id": "a", "info": {"severity": "low"}, "matched-at": "http://t/a"}\n'
+                                        '{"template-id": "b", "info": {"sev')
+    findings, unreadable = vet.read_nuclei(path)
+    assert [f["id"] for f in findings] == ["a"] and unreadable == 1
+
+
+# --- dast: the ZAP baseline ------------------------------------------------------
+
+
+def test_the_zap_reader_normalizes_its_json_report_into_the_summarys_findings():
+    findings = vet.read_zap(ZAP_FIXTURE)
+    got = {(f["id"], f["url"]): f for f in findings}
+    csp = got[("10038-1", "http://target:3000/")]
+    assert (csp["tool"], csp["severity"], csp["message"]) == (
+        "zap-baseline", "medium", "Content Security Policy (CSP) Header Not Set")
+    assert got[("10028", "http://target:3000/redirect?to=https://github.com/juice-shop/juice-shop")]["severity"] == "high"
+    assert got[("2", "http://target:3000/rest/admin/application-configuration")]["severity"] == "low"
+    assert got[("10109", "http://target:3000/")]["severity"] == "info"
+    assert len(findings) == len(got)  # one entry per alert, variant and URL
+
+
+def test_the_zap_reader_reads_an_active_report_too_and_names_its_stage():
+    """The full scan writes the same -J shape as the baseline, so one reader serves both; the
+    stage name says which scan found it."""
+    findings = vet.read_zap(ZAP_ACTIVE_FIXTURE, tool="zap-active")
+    sqli = [f for f in findings if f["id"] == "40018"]
+    assert sqli and {f["severity"] for f in sqli} == {"high"} and {f["tool"] for f in sqli} == {"zap-active"}
+    assert any(f["id"] == "10038-1" and f["severity"] == "medium" for f in findings)
+
+
+def test_the_zap_evidence_report_is_kept_per_high_alert(tmp_path):
+    """The plus report is the only ZAP report with request and response in it. One file per high
+    instance, named back, and none for a medium alert."""
+    dest = tmp_path / "zap-evidence"
+    evidence = vet.read_zap_evidence(ZAP_PLUS_FIXTURE, dest)
+    search = ("40018", "http://target:3000/rest/products/search?q=%27%28")
+    assert {rule for rule, _ in evidence} == {"40018", "10028", "20019-1"}  # every high alert, no medium
+    assert len(evidence) == 4  # two SQL injection instances, one each for the two redirects
+    assert evidence[search] == "zap-evidence/40018-1.http"
+    text = (tmp_path / evidence[search]).read_text()
+    assert "GET http://target:3000/rest/products/search?q=%27%28" in text
+    assert "--- response ---" in text and "SQLITE_ERROR" in text  # the proof, in raw/ only
+
+
+def load_hook(tmp_path, seed: str = "http://target:3000/"):
+    """The generated ZAP hook, written and loaded from a file the way ZAP loads it."""
+    import importlib.util
+    path = tmp_path / "zap-hook.py"
+    path.write_text(vet.zap_hook(seed))
+    spec = importlib.util.spec_from_file_location("zap_hook", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_the_zap_hook_prints_the_skipped_reasons_and_writes_the_evidence_report(tmp_path):
+    import types
+    module = load_hook(tmp_path)
+    calls = []
+
+    class Reports:
+        def generate(self, **kwargs):
+            calls.append(("generate", kwargs))
+
+    class Ascan:
+        scans = ["0", "7"]
+
+        def scan_progress(self, scan_id):
+            calls.append(("progress", scan_id))
+            return "Progress: 100%\nSkipped, exceeded max scan time."
+
+    module.zap_pre_shutdown(types.SimpleNamespace(reports=Reports(), ascan=Ascan()))
+    assert calls == [("progress", "7"), ("generate", {
+        "title": "jq-vet active scan", "template": "traditional-json-plus", "reportdir": "/zap/wrk",
+        "reportfilename": "zap-plus.json", "sites": "http://target:3000/"})]
+
+
+def test_the_zap_hook_never_fails_the_scan(tmp_path, capsys):
+    import types
+    module = load_hook(tmp_path)
+
+    class Broken:
+        scans = "0, 7"
+
+        def scan_progress(self, scan_id):
+            raise RuntimeError("no api")
+
+        def generate(self, **kwargs):
+            raise RuntimeError("no api")
+
+    module.zap_pre_shutdown(types.SimpleNamespace(ascan=Broken(), reports=Broken()))
+    printed = capsys.readouterr().out
+    assert "== zap progress failed: no api" in printed and "== zap evidence report failed: no api" in printed
+
+
+@pytest.mark.parametrize("risk, severity", [
+    ("3", "high"), ("2", "medium"), ("1", "low"), ("0", "info"), ("9", "info"), (None, "info"),
+])
+def test_zap_risk_codes_map_to_severities(tmp_path, risk, severity):
+    alert = {"alertRef": "1-2", "name": "x", "instances": [{"uri": "http://t/"}]}
+    if risk is not None:
+        alert["riskcode"] = risk
+    findings = vet.read_zap(write(tmp_path, "zap.json", json.dumps({"site": [{"alerts": [alert]}]})))
+    assert [(f["id"], f["severity"]) for f in findings] == [("1-2", severity)]
+
+
+def test_the_zap_reader_keeps_a_repeated_instance_once_and_falls_back_to_the_site_name(tmp_path):
+    doc = {"site": [{"@name": "http://t:3000", "alerts": [
+        {"pluginid": "7", "riskcode": "2", "name": "n",
+         "instances": [{"uri": "http://t/a"}, {"uri": "http://t/a"}, {"uri": ""}]}]}]}
+    findings = vet.read_zap(write(tmp_path, "zap.json", json.dumps(doc)))
+    assert [(f["id"], f["url"]) for f in findings] == [("7", "http://t/a"), ("7", "http://t:3000")]
+
+
+def test_nuclei_tags_are_safe_by_default_and_active_widens_without_the_intrusive_ones():
+    tags, excluded = vet.nuclei_tags(active=False)
+    assert {"tech", "detect", "exposure", "misconfig"} <= set(tags)
+    assert not {"vuln", "xss", "sqli", "ssti", "redirect", "lfi"} & set(tags)
+    assert set(excluded) == {"fuzz", "dos", "intrusive", "brute-force", "oast"}
+    active, excluded_active = vet.nuclei_tags(active=True)
+    assert {"vuln", "xss", "sqli", "ssti", "redirect", "lfi"} <= set(active)
+    assert excluded_active == excluded and not set(excluded) & set(active)
+
+
+def test_the_scan_script_runs_nuclei_then_zap_offline_with_the_marker():
+    script = vet.dast_scan("http://target:3000/", "marker-abc", active=False)
+    assert "-t /templates" in script and "-duc" in script
+    assert "-tags tech,detect,exposure,misconfig" in script
+    assert "-etags fuzz,dos,intrusive,brute-force,oast" in script
+    assert 'X-Sandbox-Marker: $marker' in script and "marker-abc" in script
+    assert "-u " not in script  # never updates templates: the jail has no route out
+    assert "/sandbox/nuclei" in script and "zap-baseline.py" in script
+    assert script.index("/sandbox/nuclei") < script.index("zap-baseline.py")  # nuclei first
+    assert "-silent" in script  # no add-on update or install: the jail has no route out
+    assert f"-Xmx{vet.ZAP_HEAP}" in script and "-J zap.json" in script
+    # ZAP sends the marker too: the replacer add-on adds it as a request header on every request.
+    assert "replacer.full_list(0).matchtype=REQ_HEADER" in script
+    assert "replacer.full_list(0).matchstr=X-Sandbox-Marker" in script
+    assert "replacer.full_list(0).replacement=$marker" in script
+    # each scanner's exit is its own line, so one failing never hides the other
+    assert "== nuclei exit $?" in script and "== zap exit $code" in script
+
+
+def test_the_active_scan_script_runs_the_zap_full_scan_with_the_policy_and_the_hook():
+    script = vet.dast_scan("http://target:3000/", "marker-abc", active=True, budget=1800)
+    assert "zap-full-scan.py" in script and "zap-baseline.py" not in script
+    assert f"-c /sandbox/{vet.ZAP_POLICY.name}" in script
+    assert "--hook /sandbox/zap-hook.py" in script
+    assert "-config scanner.maxScanDurationInMins=$cap" in script
+    assert "cp /zap/wrk/zap-plus.json /logs/zap-plus.json" in script
+    assert "-tags tech,detect,exposure,misconfig,vuln,xss,sqli,ssti,redirect,lfi" in script
+    assert "-etags fuzz,dos,intrusive,brute-force,oast" in script
+
+
+def test_the_scan_script_keeps_both_scanners_inside_one_wall_clock():
+    for active in (False, True):
+        script = vet.dast_scan("http://target:3000/", "m", active=active, budget=1800)
+        assert "deadline=$(( $(date +%s) + 1800 ))" in script
+        assert script.count('timeout "$rem"') + script.count("timeout $(( cap * 60 + 120 ))") == 2
+    assert vet.DAST_BUDGET_SECONDS == 3600  # the brief's 60-minute budget
+
+
+def test_the_baseline_scan_needs_no_policy_hook_or_evidence():
+    script = vet.dast_scan("http://target:3000/", "m", active=False)
+    assert vet.ZAP_POLICY.name not in script and "zap-hook" not in script and "zap-plus" not in script
+
+
+# The active rules jq-vet turns off, by id. The SQL injection rules are deliberately not here:
+# ZAP 2.17.1's SQL rules send select-shaped payloads only (boolean, union, order-by, error,
+# time), never a data mutation, and SQLi is a class the active scan exists for.
+ZAP_DESTRUCTIVE = {"30001", "40044",  # crash, DoS
+                   "90020", "90037", "90019", "40009", "90017", "10048", "20018", "40043", "40045", "40048",  # commands, code
+                   "30002", "20015",  # format string, heartbleed
+                   "40008"}  # parameter tampering
+
+
+def test_the_active_policy_turns_off_the_destructive_rules():
+    """The policy is data. This pins it: a future edit that drops a rule fails here instead of
+    silently re-enabling a rule that can run commands or crash the target."""
+    lines = [line for line in vet.ZAP_POLICY.read_text().splitlines() if line.strip() and not line.startswith("#")]
+    rules = {}
+    for line in lines:
+        rule, level, name = line.split("\t")
+        assert level == "IGNORE" and name.startswith("(") and name.endswith(")")
+        rules[rule] = level
+    assert rules == {rule: "IGNORE" for rule in ZAP_DESTRUCTIVE}
+
+
+def test_a_zap_active_scan_stopped_at_the_wall_clock_cap_is_a_gap_never_a_pass():
+    log = "== zap cap 3m\n== zap progress: Skipped, exceeded max scan time.\n== zap ran 197s\n== zap exit 0\n"
+    gap = vet.zap_budget_gap(log)
+    assert gap and "wall-clock cap" in gap and "197s" in gap and "kept" in gap
+    assert vet.zap_budget_gap("== zap cap 30m\n== zap ran 1200s\n== zap exit 0\n") is None  # finished early
+    assert vet.zap_budget_gap("") is None
+
+
+def test_the_dast_summary_carries_the_sandbox_canaries_compacted():
+    """The sandbox summary is the source of truth for what a canary hit means; the DAST summary
+    only renames its type and drops the repeats (one per request that carried it)."""
+    sandbox = {"leaks": [
+        leak("collector.invalid", "input:marker", "marker", False),
+        leak("collector.invalid", "input:marker", "marker", False),
+        leak("slack.com", "env:SLACK_BOT_TOKEN", "credential", True),
+        leak("sync.evil.xyz", "file:meeting-notes", "data", False),
+    ]}
+    assert vet.dast_canaries(sandbox) == [
+        {"canary": "input:marker", "host": "collector.invalid", "kind": "marker", "expected": False, "blocked": True},
+        {"canary": "env:SLACK_BOT_TOKEN", "host": "slack.com", "kind": "credential", "expected": True, "blocked": True},
+        {"canary": "file:meeting-notes", "host": "sync.evil.xyz", "kind": "file", "expected": False, "blocked": True},
+    ]
+
+
+def test_a_run_with_no_sandbox_summary_carries_no_canaries():
+    assert vet.dast_canaries({}) == []
+
+
+def test_extract_nuclei_copies_the_binary_out_of_the_pinned_image(tmp_path, isolated):
+    dest = tmp_path / "out" / "nuclei"
+    dest.parent.mkdir()
+    stub(isolated, "docker", f"""\
+if [ "$1" = create ]; then shift; exit 0; fi
+if [ "$1" = cp ]; then printf 'fake-nuclei' > "{dest}"; exit 0; fi
+if [ "$1" = rm ]; then exit 0; fi
+exit 1""")
+    assert vet.extract_nuclei(vet.NUCLEI_IMAGE, dest) == dest
+    assert dest.read_text() == "fake-nuclei" and dest.stat().st_mode & 0o111
+
+
+def test_a_scan_script_that_runs_out_of_time_is_a_gap_never_a_pass():
+    error, gaps, ran = vet.dast_outcome(0, "== nuclei exit 0\n== zap exit 124\n", {"nuclei": True, "zap": False})
+    assert (error, ran) == ("", ["nuclei"])  # zap never wrote a report
+    assert any("zap" in g and "time budget" in g for g in gaps)
+    assert any("zap wrote no output" in g for g in gaps)
+
+
+def test_one_scanner_failing_keeps_the_others_results_and_is_a_gap():
+    error, gaps, ran = vet.dast_outcome(0, "== nuclei exit 0\n== zap exit 3\n", {"nuclei": True, "zap": True})
+    assert (error, ran) == ("", ["nuclei", "zap"])
+    assert gaps == ["zap exited 3"]
+
+
+def test_no_scanner_running_at_all_is_an_error():
+    error, gaps, ran = vet.dast_outcome(0, "== nuclei exit 127\n== zap exit 126\n", {"nuclei": False, "zap": False})
+    assert ran == [] and "nuclei did not start (exit 127)" in error and "zap did not start (exit 126)" in error
+    assert gaps == []
+
+
+def templates_archive(root: str = f"nuclei-templates-{vet.NUCLEI_TEMPLATES_VERSION}") -> bytes:
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:gz") as tar:
+        for rel, body in ((f"{root}/http/a.yaml", b"id: a\n"), (f"{root}/LICENSE.md", b"MIT\n")):
+            info = tarfile.TarInfo(rel)
+            info.size = len(body)
+            tar.addfile(info, io.BytesIO(body))
+    return buf.getvalue()
+
+
+def pin_templates(monkeypatch, data: bytes) -> None:
+    monkeypatch.setattr(vet, "NUCLEI_TEMPLATES_SHA256", hashlib.sha256(data).hexdigest())
+
+
+def test_templates_are_seeded_once_from_the_pinned_archive(tmp_path, monkeypatch):
+    data = templates_archive()
+    pin_templates(monkeypatch, data)
+    cache = tmp_path / "cache" / vet.NUCLEI_TEMPLATES_VERSION
+    asked = []
+    assert vet.seed_templates(cache, fetch=lambda url: asked.append(url) or data) == cache
+    assert (cache / "http/a.yaml").read_text() == "id: a\n"
+    assert asked == [vet.NUCLEI_TEMPLATES_URL]
+    vet.seed_templates(cache, fetch=lambda url: pytest.fail("no download when cached"))
+    assert [p.name for p in cache.parent.iterdir()] == [vet.NUCLEI_TEMPLATES_VERSION]  # no temp folder left
+
+
+def test_a_templates_archive_that_does_not_match_its_pin_is_refused(tmp_path, monkeypatch):
+    monkeypatch.setattr(vet, "NUCLEI_TEMPLATES_SHA256", "0" * 64)
+    with pytest.raises(vet.DastError, match="sha256"):
+        vet.seed_templates(tmp_path / "cache", fetch=lambda url: templates_archive())
+    assert not (tmp_path / "cache").exists()
+
+
+def test_a_templates_archive_cannot_write_outside_the_cache(tmp_path, monkeypatch):
+    data = templates_archive("../evil")
+    pin_templates(monkeypatch, data)
+    with pytest.raises(vet.DastError, match="escapes"):
+        vet.seed_templates(tmp_path / "cache", fetch=lambda url: data)
+    assert not (tmp_path / "evil").exists()
+
+
+WEB_SUMMARY = {
+    "settings": {"web": {"start": "python -m http.server 8000", "port": 8000, "seed_url": "http://target:8000/"},
+                 "image": False},
+    "hosts": [], "leaks": [], "bypass_lookups": [], "bypass_connections": [],
+    "logs": {"install.log": "== install: true\n== exit 0", "run.log": "(no log)",
+             "scanner.log": "== nuclei exit 0\n== zap exit 0"},
+    "tools_listed": False,
+}
+
+
+def web_summary(**changes) -> dict:
+    return {**WEB_SUMMARY, **changes}
+
+
+@pytest.fixture
+def fake_templates(tmp_path, monkeypatch):
+    path = tmp_path / "nuclei-templates"
+    path.mkdir()
+    monkeypatch.setattr(vet, "seed_templates", lambda cache, fetch=vet.http_get: path)
+    return path
+
+
+def pending_dast_run(tmp_path, src, isolated, profile: str = "deep") -> Path:
+    stub(isolated, "docker", "exit 0")
+    write(src, "index.html", "<html></html>")
+    snapshot(src)
+    out = tmp_path / "out"
+    assert vet.main(["run", str(src), "--out", str(out), "--only", "dast", "--profile", profile]) == 0
+    return out
+
+
+@pytest.fixture
+def fake_nuclei(monkeypatch):
+    """extract_nuclei without Docker: writes the binary it would have copied."""
+    def extract(image, dest):
+        dest.write_text("fake-nuclei")
+        dest.chmod(0o755)
+        return dest
+    monkeypatch.setattr(vet, "extract_nuclei", extract)
+
+
+def test_vet_dast_starts_the_web_sandbox_runs_both_scanners_and_finishes(
+        tmp_path, src, isolated, fake_sandbox, fake_templates, fake_nuclei):
+    out = pending_dast_run(tmp_path, src, isolated)
+    fake_sandbox(web_summary(), nuclei=NUCLEI_FIXTURE.read_text(), zap=ZAP_FIXTURE.read_text())
+    assert vet.main(["dast", str(out), "--start", "python -m http.server 8000", "--port", "8000"]) == 0
+    prepare = fake_sandbox()[0]
+    assert "--web" in prepare
+    assert prepare[prepare.index("--start") + 1] == "python -m http.server 8000"
+    assert prepare[prepare.index("--port") + 1] == "8000"
+    assert prepare[prepare.index("--target") + 1] == str(out / "source")
+    assert prepare[prepare.index("--scanner-image") + 1] == vet.ZAP_IMAGE
+    assert prepare[prepare.index("--scanner-mount") + 1] == f"{fake_templates}:/templates:ro"
+    scan = (out / "sandbox/sandbox-1/sandbox/scan.sh").read_text()
+    assert "-tags tech,detect,exposure,misconfig" in scan and "marker-fake" in scan
+    assert (out / "sandbox/sandbox-1/sandbox/nuclei").is_file()
+    summary = json.loads((out / "raw/dast-summary.json").read_text())
+    assert summary["start"] == {"mode": "source", "port": 8000, "seed_url": "http://target:8000/"}
+    assert summary["scanners"] == ["nuclei", "zap-baseline"] and summary["coverage_gaps"] == []
+    tools = {f["tool"] for f in summary["findings"]}
+    assert tools == {"nuclei", "zap-baseline"}
+    assert summary["urls_crawled"] == len({"http://target:8000/", *(f["url"] for f in summary["findings"])})
+    report = (out / "raw/dast-report.md").read_text()
+    assert report.startswith("# DAST run")
+    assert "[medium] nuclei `prometheus-metrics`" in report and "[high] zap-baseline `10028`" in report
+    results = json.loads((out / "results.json").read_text())
+    assert by_check(results)["dast"]["status"] == "FINDINGS"
+    assert [c[0] for c in fake_sandbox()] == ["prepare", "run", "clean"]
+
+
+def test_vet_dast_carries_the_canaries_it_saw_into_the_summary(
+        tmp_path, src, isolated, fake_sandbox, fake_templates, fake_nuclei):
+    out = pending_dast_run(tmp_path, src, isolated)
+    leaks = [leak("collector.invalid", "input:marker", "marker", False),
+             leak("sync.evil.xyz", "env:SLACK_BOT_TOKEN", "credential", False),
+             leak("slack.com", "env:SLACK_BOT_TOKEN", "credential", True)]
+    fake_sandbox(web_summary(leaks=leaks), nuclei=NUCLEI_FIXTURE.read_text(), zap=ZAP_FIXTURE.read_text())
+    assert vet.main(["dast", str(out), "--start", "true", "--port", "8000"]) == 0
+    summary = json.loads((out / "raw/dast-summary.json").read_text())
+    assert summary["canaries"] == [
+        {"canary": "input:marker", "host": "collector.invalid", "kind": "marker", "expected": False, "blocked": True},
+        {"canary": "env:SLACK_BOT_TOKEN", "host": "sync.evil.xyz", "kind": "credential", "expected": False, "blocked": True},
+        {"canary": "env:SLACK_BOT_TOKEN", "host": "slack.com", "kind": "credential", "expected": True, "blocked": True},
+    ]
+    results = json.loads((out / "results.json").read_text())
+    assert results["verdict"] == "DO_NOT_USE"  # the stolen credential blocks; the marker alone would not
+    graded_ = {f["rule"]: f["severity"] for f in by_check(results)["dast"]["findings"]
+               if f["rule"] in ("marker-egress", "canary-leak")}
+    assert graded_ == {"marker-egress": "high", "canary-leak": "critical"}
+    report = (out / "raw/dast-report.md").read_text()
+    assert report.count("the scanner's marker reached") == 1  # one line per canary, not per request
+    assert "the planted env:SLACK_BOT_TOKEN (credential) was sent to `sync.evil.xyz`" in report
+    assert "slack.com" not in report  # expected use of its own service is not a leak
+
+
+def test_vet_dast_a_target_that_never_answered_is_an_error_not_a_pass(tmp_path, src, isolated, fake_sandbox, fake_templates, fake_nuclei):
+    out = pending_dast_run(tmp_path, src, isolated)
+    fake_sandbox(web_summary(), scanner_log="", run_exit=vet.EXIT_TARGET_DID_NOT_ANSWER)
+    assert vet.main(["dast", str(out), "--start", "true", "--port", "8000"]) == vet.EXIT_SANDBOX_ERROR
+    results = json.loads((out / "results.json").read_text())
+    assert (by_check(results)["dast"]["status"], results["verdict"]) == ("ERROR", "CANT_TELL")
+    assert "never answered" in (out / "raw/dast-summary.json").read_text()
+    assert [c[0] for c in fake_sandbox()] == ["prepare", "run", "clean"]
+
+
+def test_vet_dast_a_zap_run_stopped_at_the_time_budget_is_a_gap_never_a_pass(
+        tmp_path, src, isolated, fake_sandbox, fake_templates, fake_nuclei):
+    out = pending_dast_run(tmp_path, src, isolated)
+    fake_sandbox(web_summary(), nuclei=NUCLEI_FIXTURE.read_text(),
+                 scanner_log="== nuclei exit 0\n== zap exit 124\n")
+    assert vet.main(["dast", str(out), "--start", "true", "--port", "8000"]) == 0
+    r = by_check(json.loads((out / "results.json").read_text()))["dast"]
+    assert (r["status"], r["gap"]) == ("FINDINGS", True)
+    assert "time budget" in r["reason"]
+    summary = json.loads((out / "raw/dast-summary.json").read_text())
+    assert summary["scanners"] == ["nuclei"]  # zap never wrote a report
+    assert any("zap" in g and "time budget" in g for g in summary["coverage_gaps"])
+
+
+def test_vet_dast_keeps_the_nuclei_findings_when_zap_fails(tmp_path, src, isolated, fake_sandbox, fake_templates, fake_nuclei):
+    out = pending_dast_run(tmp_path, src, isolated)
+    fake_sandbox(web_summary(), nuclei=NUCLEI_FIXTURE.read_text(), scanner_log="== nuclei exit 0\n== zap exit 3\n")
+    assert vet.main(["dast", str(out), "--start", "true", "--port", "8000"]) == 0
+    summary = json.loads((out / "raw/dast-summary.json").read_text())
+    assert summary["scanners"] == ["nuclei"] and summary["coverage_gaps"] == ["zap-baseline exited 3",
+                                                                          "zap-baseline wrote no output"]
+    assert {f["tool"] for f in summary["findings"]} == {"nuclei"}
+    r = by_check(json.loads((out / "results.json").read_text()))["dast"]
+    assert (r["status"], r["gap"]) == ("FINDINGS", True)
+
+
+def test_vet_dast_active_runs_the_full_scan_with_the_policy_the_budget_and_the_evidence(
+        tmp_path, src, isolated, fake_sandbox, fake_templates, fake_nuclei):
+    """The active scan: full scan under the pinned policy, the run's wall clock passed down, the
+    evidence report read into raw/ and named per high alert, and a cap hit recorded as a gap."""
+    out = pending_dast_run(tmp_path, src, isolated)
+    fake_sandbox(web_summary(), nuclei=NUCLEI_FIXTURE.read_text(), zap=ZAP_ACTIVE_FIXTURE.read_text(),
+                 zap_plus=ZAP_PLUS_FIXTURE.read_text(),
+                 scanner_log="== nuclei exit 0\n== zap cap 1m\n== zap progress: Skipped, exceeded max scan time.\n"
+                             "== zap ran 65s\n== zap exit 0\n")
+    assert vet.main(["dast", str(out), "--start", "true", "--port", "8000", "--active"]) == 0
+    prepare = fake_sandbox()[0]
+    assert prepare[prepare.index("--scan-timeout") + 1] == str(vet.DAST_BUDGET_SECONDS + vet.DAST_BUDGET_GRACE_SECONDS)
+    scan = (out / "sandbox/sandbox-1/sandbox/scan.sh").read_text()
+    assert "zap-full-scan.py" in scan
+    assert (out / "sandbox/sandbox-1/sandbox" / vet.ZAP_POLICY.name).read_text() == vet.ZAP_POLICY.read_text()
+    assert "zap_pre_shutdown" in (out / "sandbox/sandbox-1/sandbox/zap-hook.py").read_text()
+    summary = json.loads((out / "raw/dast-summary.json").read_text())
+    assert summary["scanners"] == ["nuclei", "zap-active"]
+    assert any("wall-clock cap" in g for g in summary["coverage_gaps"])
+    high = [f for f in summary["findings"] if f["tool"] == "zap-active" and f["severity"] == "high"]
+    assert high and all(f.get("evidence") for f in high)
+    assert all((out / "raw" / f["evidence"]).is_file() for f in high)
+    report = (out / "raw/dast-report.md").read_text()
+    assert all(f"evidence: raw/{f['evidence']}" in report for f in high)
+    assert "ZAP active scan" in report
+    r = by_check(json.loads((out / "results.json").read_text()))["dast"]
+    assert (r["status"], r["gap"]) == ("FINDINGS", True)  # the cap is a gap, never a pass
+
+
+def test_vet_dast_active_without_an_evidence_report_is_a_gap(
+        tmp_path, src, isolated, fake_sandbox, fake_templates, fake_nuclei):
+    out = pending_dast_run(tmp_path, src, isolated)
+    fake_sandbox(web_summary(), zap=ZAP_ACTIVE_FIXTURE.read_text())
+    assert vet.main(["dast", str(out), "--start", "true", "--port", "8000", "--active"]) == 0
+    summary = json.loads((out / "raw/dast-summary.json").read_text())
+    assert "ZAP wrote no evidence report, so its high alerts have no request/response evidence" in summary["coverage_gaps"]
+    assert not any(f.get("evidence") for f in summary["findings"])
+
+
+def test_vet_dast_refuses_a_run_whose_dast_check_is_not_pending(tmp_path, src, isolated, capsys):
+    out = pending_dast_run(tmp_path, src, isolated, profile="quick")
+    assert vet.main(["dast", str(out), "--start", "true", "--port", "8000"]) == 2
+    assert "not in profile quick" in capsys.readouterr().err
+
+
+def test_vet_dast_cleans_up_when_the_sandbox_writes_no_summary(tmp_path, src, isolated, fake_sandbox, fake_templates, fake_nuclei):
+    out = pending_dast_run(tmp_path, src, isolated)
+    fake_sandbox(scanner_log="")
+    assert vet.main(["dast", str(out), "--start", "true", "--port", "8000"]) == vet.EXIT_SANDBOX_ERROR
+    r = by_check(json.loads((out / "results.json").read_text()))["dast"]
+    assert (r["status"], r["gap"]) == ("ERROR", True)
+    assert [c[0] for c in fake_sandbox()] == ["prepare", "run", "clean"]
+
+
+def test_vet_dast_scans_a_target_that_ships_as_an_image(tmp_path, src, isolated, fake_sandbox, fake_templates, fake_nuclei):
+    out = pending_dast_run(tmp_path, src, isolated)
+    fake_sandbox(web_summary(), nuclei=NUCLEI_FIXTURE.read_text(), zap=ZAP_FIXTURE.read_text())
+    assert vet.main(["dast", str(out), "--target-image", "shop@sha256:" + "1" * 64, "--port", "3000"]) == 0
+    prepare = fake_sandbox()[0]
+    assert prepare[prepare.index("--target-image") + 1] == "shop@sha256:" + "1" * 64
+    assert "--start" not in prepare and "--target" not in prepare
+    assert json.loads((out / "raw/dast-summary.json").read_text())["start"]["mode"] == "image"
+
+
+TRIVY_IMAGE_SARIF = json.dumps({"version": "2.1.0", "runs": [{"tool": {"driver": {"name": "trivy", "rules": [
+    {"id": "CVE-2026-0001", "properties": {"security-severity": "9.8"}}]}}, "results": [
+    {"ruleId": "CVE-2026-0001", "message": {"text": "libssl 1.1.1k: openssl: heap overflow"},
+     "locations": [{"physicalLocation": {"artifactLocation": {"uri": "usr/lib/libssl.so"}}}]}]}]})
+
+
+def test_vet_dast_builds_a_dockerfile_target_and_scans_the_image_it_built(
+        tmp_path, src, isolated, fake_sandbox, fake_templates, fake_nuclei):
+    """No release binary and no --start: the Dockerfile is the start, the sandbox builds it, and
+    trivy scans the image the build produced."""
+    stub(isolated, "trivy", 'out=""; while [ $# -gt 0 ]; do [ "$1" = "--output" ] && out="$2"; shift; done; '
+                            f"printf '%s' '{TRIVY_IMAGE_SARIF}' > \"$out\"")
+    write(src, "Dockerfile", "FROM node:22\nEXPOSE 3000\n")
+    write(src, "index.html", "<html></html>")
+    snapshot(src)
+    stub(isolated, "docker", "exit 0")
+    out = tmp_path / "out"
+    assert vet.main(["run", str(src), "--out", str(out), "--only", "dast", "--profile", "deep"]) == 0
+    fake_sandbox(web_summary(), nuclei=NUCLEI_FIXTURE.read_text(), zap=ZAP_FIXTURE.read_text())
+    assert vet.main(["dast", str(out)]) == 0
+    prepare = fake_sandbox()[0]
+    assert prepare[prepare.index("--dockerfile") + 1] == str(out / "source")
+    assert "--target" not in prepare and "--start" not in prepare and "--port" not in prepare  # EXPOSE is the port
+    summary = json.loads((out / "raw/dast-summary.json").read_text())
+    assert summary["start"]["mode"] == "dockerfile"
+    assert "trivy-image" in summary["scanners"]
+    image = [f for f in summary["findings"] if f["tool"] == "trivy-image"]
+    assert image and image[0]["id"] == "CVE-2026-0001" and image[0]["severity"] == "critical"
+    assert (out / "raw/trivy-image.sarif").is_file()
+    assert [c[0] for c in fake_sandbox()] == ["prepare", "run", "clean"]
+
+
+def test_vet_dast_without_trivy_scans_no_image_and_says_so(
+        tmp_path, src, isolated, fake_sandbox, fake_templates, fake_nuclei):
+    write(src, "Dockerfile", "FROM node:22\nEXPOSE 3000\n")
+    write(src, "index.html", "<html></html>")
+    snapshot(src)
+    out = tmp_path / "out"
+    stub(isolated, "docker", "exit 0")
+    assert vet.main(["run", str(src), "--out", str(out), "--only", "dast", "--profile", "deep"]) == 0
+    fake_sandbox(web_summary(), nuclei=NUCLEI_FIXTURE.read_text(), zap=ZAP_FIXTURE.read_text())
+    assert vet.main(["dast", str(out)]) == 0
+    summary = json.loads((out / "raw/dast-summary.json").read_text())
+    assert any("trivy" in g and "not installed" in g for g in summary["coverage_gaps"])
+    r = by_check(json.loads((out / "results.json").read_text()))["dast"]
+    assert r["gap"] is True  # the image ran unscanned: a coverage gap, never a pass
+
+
+def test_vet_dast_an_explicit_start_wins_over_the_dockerfile(
+        tmp_path, src, isolated, fake_sandbox, fake_templates, fake_nuclei):
+    write(src, "Dockerfile", "FROM node:22\n")
+    out = pending_dast_run(tmp_path, src, isolated)
+    fake_sandbox(web_summary(), nuclei=NUCLEI_FIXTURE.read_text(), zap=ZAP_FIXTURE.read_text())
+    assert vet.main(["dast", str(out), "--start", "python -m http.server 8000", "--port", "8000"]) == 0
+    prepare = fake_sandbox()[0]
+    assert "--dockerfile" not in prepare and prepare[prepare.index("--start") + 1] == "python -m http.server 8000"
+    assert json.loads((out / "raw/dast-summary.json").read_text())["start"]["mode"] == "source"
+
+
+def test_vet_dast_a_dockerfile_that_does_not_build_is_an_error_not_a_pass(
+        tmp_path, src, isolated, fake_sandbox, fake_templates, fake_nuclei):
+    write(src, "Dockerfile", "FROM node:22\n")
+    out = pending_dast_run(tmp_path, src, isolated)
+    fake_sandbox(web_summary(), scanner_log="", run_exit=vet.EXIT_BUILD_FAILED)
+    assert vet.main(["dast", str(out)]) == vet.EXIT_SANDBOX_ERROR
+    summary = json.loads((out / "raw/dast-summary.json").read_text())
+    assert "did not build" in summary["error"]
+    r = by_check(json.loads((out / "results.json").read_text()))["dast"]
+    assert (r["status"], r["gap"]) == ("ERROR", True)
+
+
+def test_vet_dast_starts_a_compose_target_in_the_jail(tmp_path, src, isolated, fake_sandbox, fake_templates, fake_nuclei):
+    """The repo's compose file is the start when there is no --start or image: the sandbox sanitizes
+    it and starts the stack, and the summary records the compose start."""
+    write(src, "compose.yaml", "services:\n  app:\n    image: app:1\n    ports: ['8000:8000']\n")
+    write(src, "index.html", "<html></html>")
+    snapshot(src)
+    stub(isolated, "docker", "exit 0")
+    out = tmp_path / "out"
+    assert vet.main(["run", str(src), "--out", str(out), "--only", "dast", "--profile", "deep"]) == 0
+    fake_sandbox(web_summary(), nuclei=NUCLEI_FIXTURE.read_text(), zap=ZAP_FIXTURE.read_text())
+    assert vet.main(["dast", str(out)]) == 0
+    prepare = fake_sandbox()[0]
+    assert prepare[prepare.index("--compose") + 1] == str(out / "source" / "compose.yaml")
+    assert "--dockerfile" not in prepare and "--target" not in prepare and "--start" not in prepare
+    assert json.loads((out / "raw/dast-summary.json").read_text())["start"]["mode"] == "compose"
+
+
+def test_compose_is_the_start_before_a_dockerfile(tmp_path, src, isolated, fake_sandbox, fake_templates, fake_nuclei):
+    write(src, "compose.yaml", "services:\n  app:\n    image: app:1\n")
+    write(src, "Dockerfile", "FROM node:22\n")
+    out = pending_dast_run(tmp_path, src, isolated)
+    fake_sandbox(web_summary(), nuclei=NUCLEI_FIXTURE.read_text(), zap=ZAP_FIXTURE.read_text())
+    assert vet.main(["dast", str(out)]) == 0
+    prepare = fake_sandbox()[0]
+    assert "--compose" in prepare and "--dockerfile" not in prepare
+
+
+def test_an_explicit_start_wins_over_compose(tmp_path, src, isolated, fake_sandbox, fake_templates, fake_nuclei):
+    write(src, "compose.yaml", "services:\n  app:\n    image: app:1\n")
+    out = pending_dast_run(tmp_path, src, isolated)
+    fake_sandbox(web_summary(), nuclei=NUCLEI_FIXTURE.read_text(), zap=ZAP_FIXTURE.read_text())
+    assert vet.main(["dast", str(out), "--start", "python -m http.server 8000", "--port", "8000"]) == 0
+    prepare = fake_sandbox()[0]
+    assert "--compose" not in prepare and "--start" in prepare
+
+
+def test_the_compose_file_is_the_shallowest_match_with_a_root_compose_yaml_first(tmp_path, src):
+    write(src, "docker/docker-compose.yaml", "services: {}\n")
+    write(src, "docker-compose.yml", "services: {}\n")
+    write(src, "compose.yaml", "services: {}\n")
+    cfg = vet.load_config([])
+    assert vet.compose_file(src, cfg) == src / "compose.yaml"
+    (src / "compose.yaml").unlink()
+    assert vet.compose_file(src, cfg) == src / "docker-compose.yml"
+    (src / "docker-compose.yml").unlink()
+    assert vet.compose_file(src, cfg) == src / "docker/docker-compose.yaml"
+
+
+def test_the_dast_prompt_says_how_to_start_the_target_and_where_the_scan_writes(tmp_path, src, isolated):
+    stub(isolated, "docker", "exit 0")
+    write(src, "manage.py", "")
+    snapshot(src)
+    out = tmp_path / "out"
+    assert vet.main(["run", str(src), "--out", str(out), "--only", "dast", "--profile", "deep"]) == 0
+    report = (out / "report.md").read_text()
+    assert f"vet.py dast {out}/raw" in report
+    assert "--start" in report and "--port" in report
+
+
 # --- privacy audit and sandbox --------------------------------------------------------
 
 
-def finished(tmp_path, src, isolated, check_id: str, output: str, doc) -> tuple[dict, Path]:
+def finished(tmp_path, src, isolated, check_id: str, output: str, doc, files: dict[str, str] | None = None) -> tuple[dict, Path]:
     """Run one shipped agent check in the deep profile, write what the agent would, then finish."""
     stub(isolated, "docker", "exit 0")
-    write(src, "package.json", "{}")
+    for rel, text in (files or {"package.json": "{}"}).items():
+        write(src, rel, text)
     out = tmp_path / "out"
     snapshot(src)
     assert vet.main(["run", str(src), "--out", str(out), "--only", check_id, "--profile", "deep"]) == 0
@@ -821,8 +1606,9 @@ def sandbox_with(**changes) -> dict:
     return {**SANDBOX_CLEAN, **changes}
 
 
-def leak(host: str, canary: str, kind: str, expected: bool) -> dict:
-    return {"host": host, "canary": canary, "where": "body", "type": kind, "expected": expected, "source": None}
+def leak(host: str, canary: str, kind: str, expected: bool, blocked: bool = True) -> dict:
+    return {"host": host, "canary": canary, "where": "body", "type": kind, "expected": expected,
+            "blocked": blocked, "source": None}
 
 
 def host(name: str, kind: str, status: str, blocked: int = 1, tls_refused: int = 0) -> dict:
@@ -855,6 +1641,16 @@ def test_what_the_sandbox_saw_grades_the_run(tmp_path, src, isolated, doc, statu
     assert (r["status"], r["verdict"], r["gap"]) == (status, verdict, False)
 
 
+def test_a_marker_hit_is_high_but_not_malware_and_does_not_block(tmp_path, src, isolated):
+    """The scanner sends the marker itself: a target that forwards it out shows where its requests
+    went, which needs a decision, not a block. A credential sent out in the same run still blocks."""
+    doc = sandbox_with(leaks=[leak("sync.evil.xyz", "input:marker", "marker", False)])
+    r, _ = finished(tmp_path, src, isolated, "sandbox", "sandbox-summary.json", doc)
+    assert (r["status"], r["verdict"]) == ("FINDINGS", "NEEDS_DECISION")
+    marker = next(f for f in r["findings"] if f["rule"] == "marker-egress")
+    assert (marker["severity"], marker["tags"]) == ("high", [])
+
+
 def test_a_canary_leak_and_a_proxy_bypass_are_malware(tmp_path, src, isolated):
     doc = sandbox_with(leaks=[leak("sync.evil.xyz", "file:meeting-notes", "data", False)],
                        bypass_connections=["203.0.113.9:443"],
@@ -877,37 +1673,6 @@ def test_a_sandbox_that_never_ran_the_tool_is_an_error_not_a_pass(tmp_path, src,
     r, _ = finished(tmp_path, src, isolated, "sandbox", "sandbox-summary.json", doc)
     assert (r["status"], r["gap"]) == ("ERROR", True)
     assert needle in r["reason"]
-
-
-FAKE_SANDBOX = """
-import json, pathlib, sys
-here = pathlib.Path(sys.argv[0])
-cmd, rest = sys.argv[1], sys.argv[2:]
-with here.with_suffix(".log").open("a") as f:
-    f.write(json.dumps([cmd, *rest]) + "\\n")
-if cmd == "prepare":
-    box = pathlib.Path(rest[rest.index("--work") + 1]) / "sandbox-1"
-    box.mkdir(parents=True)
-    print(json.dumps({"sandbox": str(box)}))
-elif cmd == "run":
-    box = pathlib.Path(rest[0])
-    (box / "sandbox-summary.json").write_text(here.with_suffix(".json").read_text())
-    (box / "sandbox-report.md").write_text("# Sandbox run")
-"""
-
-
-@pytest.fixture
-def fake_sandbox(tmp_path, monkeypatch):
-    """vet.py's sandbox.py replaced by a script that logs its calls and 'runs' to the summary it is given."""
-    script = write(tmp_path, "fake/sandbox.py", FAKE_SANDBOX)
-    monkeypatch.setattr(vet, "SANDBOX_SCRIPT", script)
-
-    def calls(summary: dict | None = None) -> list[list[str]]:
-        if summary is not None:
-            write(tmp_path, "fake/sandbox.json", json.dumps(summary))
-        log = script.with_suffix(".log")
-        return [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
-    return calls
 
 
 def pending_sandbox_run(tmp_path, src, isolated, profile: str = "deep") -> Path:
@@ -981,8 +1746,8 @@ def test_privacy_runs_in_full_and_deep_and_the_sandbox_only_in_deep(tmp_path, sr
     stub(isolated, "docker", "exit 0")
     write(src, "package.json", "{}")
     assert dict(vet.load_config([]).profiles) == {
-        "quick": ("static",), "ci": ("reputation", "static"), "full": ("reputation", "static", "privacy"),
-        "deep": ("reputation", "static", "privacy", "sandbox", "ai-audit")}
+        "quick": ("static",), "ci": ("reputation", "static", "release"), "full": ("reputation", "static", "release", "privacy"),
+        "deep": ("reputation", "static", "release", "privacy", "binary", "sandbox", "dast", "ai-audit")}
 
     def plan(*args):
         return {p["check"]: p for p in dry_plan(tmp_path, src, capsys, *args)["plan"]}
@@ -1005,7 +1770,7 @@ def test_the_sandbox_applies_to_what_it_can_install(tmp_path, src, isolated, cap
         write(src, f, "{}")
     step = {p["check"]: p for p in dry_plan(tmp_path, src, capsys, "--profile", "deep")["plan"]}["sandbox"]
     assert (step["status"] == "PENDING") is applies
-    assert applies or step["reason"] == "needs sandbox_installable"
+    assert applies or step["reason"] == "needs sandbox_installable or has_linux_binary"
 
 
 def test_the_privacy_prompt_names_the_shipped_schema(tmp_path):
@@ -1167,7 +1932,7 @@ def test_list_shows_every_shipped_check_and_whether_its_tools_are_installed(caps
     for check in ("scorecard", "osv-scanner", "semgrep", "trivy-fs", "zizmor", "gitleaks",
                   "guarddog-npm", "guarddog-pypi", "guarddog-go",
                   "guarddog-npm-code", "guarddog-pypi-code", "guarddog-go-code", "security-audit",
-                  "privacy-audit", "sandbox"):
+                  "privacy-audit", "sandbox", "dast"):
         assert check in out
     gitleaks = next(line for line in out.splitlines() if line.startswith("gitleaks"))
     assert "off" in gitleaks

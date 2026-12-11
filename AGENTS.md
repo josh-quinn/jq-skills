@@ -27,6 +27,24 @@ One repo for all the owner's agent skills. Each skill is a top-level folder with
 - Nothing under audit is ever run outside the sandbox, and the sandbox never runs without the
   user's go-ahead.
 
+## jq-vet
+
+- Checks are data: one YAML file per check under `jq-vet/checks/`, layered config
+  (`jq-vet/vet.yaml` built in, then `$TOOLS_CONFIG/vet/config.yaml`, then `--config` files,
+  then `--only`/`--skip`/`--enable`). Don't hard-code a check's severity or tags in code; grade
+  it with `classify:` in `vet.yaml`.
+- Verdict policy: only `malware`-tagged and `privacy-blocker` findings block (`DO_NOT_USE`); a
+  critical CVE is `NEEDS_DECISION` (ADR 0005). A check that can't run pushes the verdict to
+  `CANT_TELL`, never to a clean result.
+- `make dast-smoke` runs jq-vet's DAST benchmark against OWASP Juice Shop, baseline then active
+  (needs Docker, several minutes); `jq-vet/scripts/dast_smoke.py` grades each run against
+  expected alert classes, evidence and a false-positive budget, and exits non-zero outside it.
+- Agent checks (`privacy-audit`, `sandbox`, `dast`, `ai-pentest`, `security-audit`) run through
+  the driving coding agent, never through a separate model or API key (ADR 0006, 0014). The
+  sandbox and DAST run the target's code in Docker and always ask the user first.
+- `jq-vet/SKILL.md` is the detailed how-to: running it locally, agent checks, the DAST scan
+  and AI pentest, and running it on GitHub (`jq-vet/ci/`) from a private repo.
+
 ## jq-openssf-common, jq-openssf-passing
 
 - Criteria are read live (`jq-openssf-common/scripts/badge.py`). Don't hard-code criterion lists

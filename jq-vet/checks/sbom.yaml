@@ -1,0 +1,11 @@
+# The target's bill of materials, as a CycloneDX artifact (sbom.cdx.json in raw/). It makes no
+# finding: it records what the repo's lockfiles say it contains, for the report and for later
+# comparison. The parser checks the file really is CycloneDX, so a broken run is an error.
+stage: static
+kind: tool
+requires: [trivy]
+run: [trivy, fs, --quiet, --skip-dirs, "**/node_modules", --format, cyclonedx,
+      --output, "{out}/sbom.cdx.json", "{src}"]
+output: sbom.cdx.json
+parse: cyclonedx
+notes: Tested with trivy 0.77.0 (brew install trivy). Reads lockfiles and manifests; no vulnerability database needed.
