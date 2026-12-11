@@ -166,6 +166,54 @@ def test_a_source_target_keeps_the_hosts_platform(tmp_path):
     assert "platform" not in target
 
 
+# --- a container image as the target -------------------------------------------
+
+
+IMAGE = "shop.example/app@sha256:" + "1" * 64
+
+
+def prepare_image(tmp_path, *extra):
+    return sandbox.prepare(sandbox.cli_args(["prepare", "--work", str(tmp_path / "work"), "--target-image", IMAGE, *extra]))
+
+
+def test_an_image_target_runs_the_images_own_entrypoint_in_the_jail(tmp_path):
+    import yaml
+    box = prepare_image(tmp_path, "--web", "--port", "3000")
+    target = yaml.safe_load((box / "compose.yaml").read_text())["services"]["target"]
+    assert target["image"] == IMAGE
+    assert "build" not in target and "command" not in target and "entrypoint" not in target
+    assert not any(":/target" in v for v in target["volumes"])
+    settings = json.loads((box / "settings.json").read_text())
+    assert (settings["kind"], settings["install"], settings["target"], settings["image"]) == ("image", "true", IMAGE, True)
+    assert settings["web"]["start"] == "the image's own entrypoint"
+    assert not (box / "sandbox/start.sh").exists() and not (box / "sandbox/start-target.sh").exists()
+
+
+def test_an_image_target_needs_no_start_command_in_web_mode(tmp_path):
+    box = prepare_image(tmp_path, "--web", "--port", "8000")
+    assert json.loads((box / "settings.json").read_text())["web"]["seed_url"] == "http://target:8000/"
+
+
+def test_an_image_target_refuses_a_start_command_it_would_not_run(tmp_path):
+    with pytest.raises(SystemExit) as e:
+        prepare_image(tmp_path, "--web", "--port", "8000", "--start", "/app/server --port 8000")
+    assert "--target-image" in str(e.value) and "--start" in str(e.value)
+
+
+def test_an_image_target_is_an_alternative_to_a_source_or_binary_target(tmp_path):
+    with pytest.raises(SystemExit):
+        sandbox.main(["prepare", "--work", str(tmp_path / "work"), "--target-image", IMAGE, "--target", str(tmp_path)])
+    with pytest.raises(SystemExit):
+        sandbox.main(["prepare", "--work", str(tmp_path / "work"), "--target-image", IMAGE, "--binary", str(tmp_path / "x")])
+
+
+def test_an_image_target_that_ran_says_it_started_even_with_no_install_log(tmp_path):
+    box = prepare_image(tmp_path, "--web", "--port", "8000")
+    (box / "logs/scanner.log").write_text("== scan: x\n== exit 0\n")
+    text = sandbox.format_report(sandbox.summarise(box))
+    assert "The sandbox did not start" not in text
+
+
 def test_binary_and_target_are_alternatives(tmp_path, capsys):
     with pytest.raises(SystemExit):
         sandbox.main(["prepare", "--work", str(tmp_path), "--target", str(tmp_path), "--binary", str(tmp_path / "x")])
@@ -264,6 +312,21 @@ def test_the_port_can_come_from_the_seed_url_instead_of_port(tmp_path):
 def test_a_binary_target_still_needs_no_start_command(tmp_path):
     box = prepare_binary(tmp_path, "tool-linux", elf(0x3E))
     assert json.loads((box / "settings.json").read_text())["web"] is None
+
+
+def test_the_scanner_runs_the_scan_script_and_gets_extra_volumes(tmp_path):
+    import yaml
+    box = prepare_web(tmp_path, "--start", "true", "--port", "8000", "--scanner-mount", "/host/tpl:/templates:ro")
+    scanner = yaml.safe_load((box / "compose.yaml").read_text())["services"]["scanner"]
+    assert scanner["entrypoint"] == ["sh"] and scanner["command"] == ["/sandbox/scan.sh"]
+    assert "/host/tpl:/templates:ro" in scanner["volumes"]
+
+
+def test_the_probe_falls_back_to_wget_when_the_scanner_image_has_no_curl():
+    """The nuclei image has no curl; the default curl image has no wget problem. The wait loop
+    must work with either."""
+    probe = sandbox.target_probe("http://target:8000/")
+    assert "curl" in probe and "wget" in probe and "http://target:8000/" in probe
 
 
 @pytest.mark.parametrize("answers, ready, probes", [

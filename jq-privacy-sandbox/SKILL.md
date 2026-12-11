@@ -44,7 +44,7 @@ SB="uv run --no-project --with pyyaml python -I <this skill's directory>/scripts
    $SB prepare --work <work_dir> --target <source dir>    # or --package npm:<name>@<ver> / pypi:<name>==<ver>
                [--run "<command>"]                        # after install, e.g. "node dist/cli.js import ~/Documents/meeting-notes"
                [--web --start "<server command>" --port <n> [--url http://target:<n>/] [--scan <script>]
-                      [--scanner-image <image>]]         # a web target and what probes it
+                      [--scanner-image <image>] [--scanner-mount <host>:<container>[:ro]]
                [--mcp "<server command>" --calls list|auto|calls.json]
                [--mode registries|block|trusted] [--own slack.com] [--allow host,...]
                [--timeout 120] [--linger 8]
@@ -55,6 +55,9 @@ SB="uv run --no-project --with pyyaml python -I <this skill's directory>/scripts
      `--run "./<file name> --help"`. The container runs on the platform the ELF header
      names (linux/amd64 or linux/arm64), emulated when the host's CPU differs. A macOS or
      Windows binary is refused: the sandbox is a Linux container.
+   - `--target-image <image>` runs a container image as the target with its own entrypoint,
+     nothing mounted or installed: for a target that ships as an image. In web mode it needs
+     no `--start` (the image starts itself).
    - `--web` is for a target that is a server, such as a web app being scanned: `--start`
      runs after the install and the target stays up, while a `scanner` container on the
      same jail network (no route out) probes `http://target:<port>/` and writes

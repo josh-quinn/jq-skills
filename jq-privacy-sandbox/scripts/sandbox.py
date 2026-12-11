@@ -104,7 +104,7 @@ def default_install(kind: str, package: str | None) -> str:
             return f"pip install --no-cache-dir {shlex.quote(spec)}"
         privacy.die(f"--package takes npm:<name> or pypi:<name>, not {package!r}")
     return {"node": "npm install --no-audit --no-fund", "python": "pip install --no-cache-dir .", "generic": "true",
-            "binary": "true"}[kind]
+            "binary": "true", "image": "true"}[kind]
 
 
 # ELF e_machine -> the Docker platform that runs it. The container is Linux, so nothing else runs.
@@ -136,6 +136,7 @@ def allow_list(mode: str, policy: privacy.Policy, extra: list[str]) -> list[str]
 
 def prepare(args) -> Path:
     work = Path(args.work).expanduser().resolve()
+    image = args.target_image
     binary = Path(args.binary).expanduser().resolve() if args.binary else None
     platform = linux_platform(binary) if binary else None
     n = 1
@@ -149,9 +150,9 @@ def prepare(args) -> Path:
         shutil.copyfile(binary, box / "binary" / binary.name)
         (box / "binary" / binary.name).chmod(0o755)
     target = Path(args.target).expanduser().resolve() if args.target else box / ("binary" if binary else "empty")
-    if not target.is_dir():
+    if not image and not target.is_dir():
         privacy.die(f"{target} is not a folder")
-    kind = args.kind or ("binary" if binary else detect(target) if args.target else "generic")
+    kind = args.kind or ("image" if image else "binary" if binary else detect(target) if args.target else "generic")
 
     cfg = privacy.load_config()
     profile, source = privacy.resolve_profile(cfg, args.profile)
@@ -208,7 +209,8 @@ def prepare(args) -> Path:
         # Web mode: the target is a server that stays up, and the scanner is the container that
         # runs to completion. No timeout on the start: the run's wait loop bounds it instead.
         marker = canaries[MARKER_ID]
-        (box / "sandbox" / "start.sh").write_text(f"""\
+        if not image:
+            (box / "sandbox" / "start.sh").write_text(f"""\
 # Written by sandbox.py prepare (web mode).
 cp -R /target/. /work/ 2>/dev/null
 cd /work
@@ -216,7 +218,7 @@ cd /work
 echo "== start: $(cat /sandbox/start-target.sh)"
 exec sh /sandbox/start-target.sh
 """)
-        (box / "sandbox" / "start-target.sh").write_text(web["start"] + "\n")
+            (box / "sandbox" / "start-target.sh").write_text(web["start"] + "\n")
         scan = Path(args.scan).expanduser().read_text() if args.scan else default_scan(web["seed_url"], marker)
         (box / "sandbox" / "scan.sh").write_text(scan)
     else:
@@ -230,11 +232,18 @@ sleep {args.linger}
 """)
     for f in ("addon.py", "mcp_drive.py"):
         shutil.copy(ASSETS / f, box / "sandbox" / f)
-    shutil.copy(ASSETS / "Dockerfile", box / "Dockerfile")
+    if not image:
+        shutil.copy(ASSETS / "Dockerfile", box / "Dockerfile")
     project = "privacy-sandbox-" + privacy.slug(work.parent.name)[:30] + f"-{n}"
     compose = Template((ASSETS / "compose.yaml.tmpl").read_text()).substitute(
         project=project, allow=",".join(allow), target=str(target), uid=os.getuid(), gid=os.getgid(),
-        platform=f"platform: {platform}" if platform else "", target_script="start.sh" if web else "run.sh",
+        platform=f"platform: {platform}" if platform else "",
+        # An image target runs the image's own entrypoint: nothing is mounted at /target and no
+        # start script replaces its command.
+        target_image=(f"image: {image}" if image else
+                      "build: {context: ., dockerfile: Dockerfile}\n    image: privacy-sandbox-target:1"),
+        target_volume="" if image else f'- "{target}:/target:ro"',
+        target_command="" if image else f'command: ["sh", "/sandbox/{("start" if web else "run")}.sh"]',
         # The target shares the watch container's network namespace, so it has no service name of
         # its own: the alias on watch gives the scanner http://target:<port>/ and the proxy logs
         # the name when the target sends something out.
@@ -242,18 +251,20 @@ sleep {args.linger}
         scanner=f"""\
   scanner:
     image: {args.scanner_image}
+    entrypoint: ["sh"]
     depends_on:
       target: {{condition: service_started}}
     networks: [jail]
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
-    volumes: ["./sandbox:/sandbox:ro", "./logs:/logs"]
-    command: ["sh", "/sandbox/scan.sh"]
+    volumes: ["./sandbox:/sandbox:ro", "./logs:/logs"{''.join(', ' + json.dumps(m) for m in args.scanner_mount)}]
+    command: ["/sandbox/scan.sh"]
 """ if web else "")
     (box / "compose.yaml").write_text(compose)
     (box / "settings.json").write_text(json.dumps({
-        "target": str(binary or target), "package": args.package, "kind": kind, "mode": args.mode, "allow": allow,
+        "target": image or str(binary or target), "package": args.package, "kind": kind, "mode": args.mode, "allow": allow,
         "profile": profile, "own": own, "install": install, "run": run, "timeout": args.timeout, "web": web,
+        "image": bool(image),
     }, indent=2))
     return box
 
@@ -265,7 +276,11 @@ def web_settings(args, binary: Path | None) -> dict | None:
         return None
     if args.run:
         privacy.die("--web starts the target with --start; --run is for a command that finishes")
-    if binary:  # the ELF is the server itself: no start command to give
+    if getattr(args, "target_image", None):
+        if args.start:  # the image's entrypoint is the start: overriding it would need its command line
+            privacy.die("--target-image runs the image's own entrypoint; --start is for a source or binary target")
+        start = "the image's own entrypoint"
+    elif binary:  # the ELF is the server itself: no start command to give
         start = f"./{binary.name}"
     else:
         start = args.start
@@ -352,10 +367,18 @@ def wait_for_target(probe: Callable[[], str | None], deadline: int, sleep=sleep,
 WAIT_INTERVAL = 2  # seconds between probes of the target while it starts
 
 
+def target_probe(seed_url: str) -> str:
+    """The shell probe of the seed URL from the scanner container: curl when the image has it,
+    else busybox wget (the nuclei image ships wget and no curl). Prints the HTTP status, or 000."""
+    url = shlex.quote(seed_url)
+    return (f"code=$(curl -s -o /dev/null -m 5 -w '%{{http_code}}' {url} 2>/dev/null); "
+            f"[ -n \"$code\" ] || {{ wget -q -O /dev/null -T 5 {url} && echo 200 || echo 000; }}")
+
+
 def target_status(box: Path, seed_url: str) -> str | None:
     """The HTTP status the scanner container gets from the seed URL, or None if it could not run."""
     full = ["docker", "compose", "-f", str(box / "compose.yaml"), "run", "--rm", "-T", "--no-deps",
-            "--entrypoint", "sh", "scanner", "-c", f"curl -s -o /dev/null -m 5 -w '%{{http_code}}' {shlex.quote(seed_url)}"]
+            "--entrypoint", "sh", "scanner", "-c", target_probe(seed_url)]
     try:
         done = subprocess.run(full, cwd=box, capture_output=True, text=True, timeout=30)
     except subprocess.TimeoutExpired:
@@ -552,7 +575,7 @@ def format_report(s: dict) -> str:
         out += [f"`logs/{name}` (tail):", "```", text, "```"]
     if s["tools_listed"]:
         out.append("\nMCP tools and their descriptions: `logs/tools.json`; calls and results: `logs/calls.jsonl`.")
-    started = re.search(r"^== exit \d+$", s["logs"]["install.log"], re.MULTILINE)
+    started = st.get("image") or re.search(r"^== exit \d+$", s["logs"]["install.log"], re.MULTILINE)
     scanned = not web or re.search(r"^== exit \d+$", s["logs"].get("scanner.log", ""), re.MULTILINE)
     verdict = ("Planted data tried to leave the machine." if bad else
                "The sandbox did not start, so nothing was tested." if not started else
@@ -599,6 +622,8 @@ def cli_args(argv):
     src.add_argument("--target", help="folder with the tool's source")
     src.add_argument("--package", help="npm:<name>[@version] or pypi:<name>[==version], installed inside")
     src.add_argument("--binary", help="one Linux executable (ELF), copied in with no install; run it as ./<its name>")
+    src.add_argument("--target-image", help="a container image to run as the target, with its own entrypoint "
+                                            "(nothing is mounted or installed)")
     p.add_argument("--kind", choices=("node", "python", "generic"))
     p.add_argument("--install", help="install command (default: by kind)")
     p.add_argument("--run", help="command that exercises the tool, run after install")
@@ -610,6 +635,8 @@ def cli_args(argv):
     p.add_argument("--scan", help="web mode: a script the scanner runs, in place of the default curl")
     p.add_argument("--scanner-image", default=DEFAULT_SCANNER_IMAGE,
                    help="web mode: the scanner service's image (default: a pinned curl)")
+    p.add_argument("--scanner-mount", action="append", default=[], metavar="HOST:CONTAINER[:ro]",
+                   help="web mode: an extra volume for the scanner service (repeatable)")
     p.add_argument("--mcp", help="stdio MCP server command to drive, e.g. 'node dist/index.js'")
     p.add_argument("--calls", help="MCP calls: list (default), auto, or a JSON file of [{name, arguments}]")
     p.add_argument("--mode", choices=MODES, default="registries",

@@ -39,8 +39,7 @@ services:
     volumes: ["./logs:/logs"]
     networks: ${watch_networks}
   target:
-    build: {context: ., dockerfile: Dockerfile}
-    image: privacy-sandbox-target:1
+    ${target_image}
     # Set for a --binary target: the platform its ELF header names, emulated if the host differs.
     ${platform}
     depends_on:
@@ -54,10 +53,10 @@ services:
     mem_limit: 2g
     env_file: [./sandbox/target.env]
     volumes:
-      - "${target}:/target:ro"
+      ${target_volume}
       - "./ca:/ca:ro"
       - "./sandbox:/sandbox:ro"
       - "./home:/root"
       - "./logs:/logs"
-    command: ["sh", "/sandbox/${target_script}"]
+    ${target_command}
 ${scanner}
