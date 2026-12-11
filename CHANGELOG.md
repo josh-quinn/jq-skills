@@ -110,6 +110,20 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Versions follow [SemVer
   `jq-vet/tests/fixtures/dockerfile-curl` (a RUN that must fail) and `dockerfile-app`
   (installs at start, through the proxy)
   ([ADR 0011](docs/adr/0011-build-a-dockerfile-target-under-the-sandboxs-limits.md)).
+- `jq-vet` DAST, unit 8: a target whose repo ships a compose file is started from it
+  (`start.mode` is `compose`; the stack is preferred over a Dockerfile). `sandbox.py prepare
+  --compose <file> --web` never trusts the file: it is interpolated with a scrubbed
+  environment and a temporary HOME, resolved with `docker compose config
+  --no-env-resolution`, and checked. Mounts outside the compose file's folder, external
+  networks and volumes, volume drivers, secrets/env/label files outside it, build-only
+  services and services named like the sandbox's are refused, naming the service and the
+  field. A generated override then puts every service on the jail network with the sandbox's
+  limits, no host ports, no host mounts outside the folder, no extra capabilities, the
+  sandbox's canaries and proxy and `dns` pinned to `127.0.0.1`, and the merged config is
+  checked again before the stack starts. The stack is its own project (`jqvet-<n>`, never
+  the user's), its named volumes are project-scoped, and `run` starts it after the sandbox's
+  services, waits for it to answer, scans, and always tears it down with `down -v`
+  ([ADR 0012](docs/adr/0012-start-a-compose-target-only-through-a-sanitized-override.md)).
 
 ### Fixed
 

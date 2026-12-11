@@ -1757,6 +1757,20 @@ def sandbox_py(*args: str) -> subprocess.CompletedProcess:
                           stdin=subprocess.DEVNULL)
 
 
+def compose_file(src: Path, cfg: Config) -> Path | None:
+    """The compose file DAST starts, when the repo has one: the shallowest match of the
+    has_compose globs, a root compose.yaml first among equals. The sandbox resolves and
+    checks it before anything runs; this only picks which file."""
+    globs = [glob_regex(g) for g in cfg.facts.get("has_compose", ())]
+    found = []
+    for root, dirs, names in os.walk(src):
+        dirs[:] = [d for d in dirs if d not in SKIP_DIRS]
+        rel = Path(root).relative_to(src)
+        found += [src / rel / name for name in names if any(g.match((rel / name).as_posix()) for g in globs)]
+    return min(found, key=lambda p: (len(p.relative_to(src).parts), p.name != "compose.yaml", p.as_posix()),
+               default=None)
+
+
 def cmd_sandbox(args) -> int:
     """Run a run's pending sandbox check with jq-privacy-sandbox and no agent, then finish the run.
     Calling this is the go-ahead to run the target's code in Docker. In CI that is the person
@@ -1813,11 +1827,17 @@ def cmd_dast(args) -> int:
     templates = seed_templates(cfg.data_dir / "vet" / "nuclei-templates" / NUCLEI_TEMPLATES_VERSION)
     binary = (doc.get("release") or {}).get("linux_binary")
     # Start modes, most specific first: an explicit image or --start, a release Linux binary,
-    # else a Dockerfile if the repo has one (the sandbox builds it and runs the image).
-    dockerfile = (doc["source"] if not (args.target_image or binary or args.start)
+    # else the repo's compose file (the sandbox sanitizes it and starts the stack in the jail),
+    # else a Dockerfile (the sandbox builds it and runs the image).
+    compose = (compose_file(Path(doc["source"]), cfg)
+               if not (args.target_image or binary or args.start) and (doc.get("facts") or {}).get("has_compose")
+               else None)
+    dockerfile = (doc["source"] if not (args.target_image or binary or args.start or compose)
                   and (doc.get("facts") or {}).get("has_dockerfile") else None)
     if args.target_image:
         what = ["--target-image", args.target_image]
+    elif compose:
+        what = ["--compose", str(compose)]
     elif dockerfile:
         what = ["--dockerfile", dockerfile]
     else:
@@ -1893,7 +1913,7 @@ def cmd_dast(args) -> int:
     elif built:
         scanned = [*scanned, "trivy-image"]
     urls = {web["seed_url"], *(f["url"] for f in findings if f["url"])}
-    summary = {"start": {"mode": "dockerfile" if dockerfile else "release-binary" if binary else
+    summary = {"start": {"mode": "compose" if compose else "dockerfile" if dockerfile else "release-binary" if binary else
                                   "image" if args.target_image else "source",
                          "port": web["port"], "seed_url": web["seed_url"]},
                "scanners": scanned,

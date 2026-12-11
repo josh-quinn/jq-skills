@@ -87,7 +87,7 @@ skill to load and the rendered prompt. The shipped ones:
 |---|---|---|
 | `privacy-audit` | full, deep | `jq-privacy-audit` on the clone. It writes its report and `privacy-audit.json`, which must match `schemas/privacy-audit.schema.json`. |
 | `sandbox` | deep | `jq-privacy-sandbox`: installs the target and runs a few of its commands in Docker. Needs `docker` and a target the sandbox can install. Its reason says **needs your go-ahead**. |
-| `dast` | deep | A web app (`is_web_app`) started in the sandbox jail and scanned: `vet.py dast` runs nuclei with safe tags against the local copy, never a live site, then ZAP's baseline (`--active` adds vulnerability templates and ZAP's active scan under a pinned policy). Needs `docker`. Its reason says **needs your go-ahead**. It writes `dast-summary.json`, which must match `schemas/dast-summary.schema.json`, and `dast-report.md`. |
+| `dast` | deep | A web app (`is_web_app`) started in the sandbox jail and scanned: `vet.py dast` starts the repo's compose stack (sanitized first: see jq-privacy-sandbox) or its Dockerfile, or the given `--start` command or image, runs nuclei with safe tags against the local copy, never a live site, then ZAP's baseline (`--active` adds vulnerability templates and ZAP's active scan under a pinned policy). Needs `docker`. Its reason says **needs your go-ahead**. It writes `dast-summary.json`, which must match `schemas/dast-summary.schema.json`, and `dast-report.md`. |
 | `security-audit` | deep, off | Cloudflare's skill. It can cost money and hours, and its notes give the cost. Turn it on with `--enable security-audit` only when the user asks for it. |
 
 For each pending check:

@@ -1470,6 +1470,54 @@ def test_vet_dast_a_dockerfile_that_does_not_build_is_an_error_not_a_pass(
     assert (r["status"], r["gap"]) == ("ERROR", True)
 
 
+def test_vet_dast_starts_a_compose_target_in_the_jail(tmp_path, src, isolated, fake_sandbox, fake_templates, fake_nuclei):
+    """The repo's compose file is the start when there is no --start or image: the sandbox sanitizes
+    it and starts the stack, and the summary records the compose start."""
+    write(src, "compose.yaml", "services:\n  app:\n    image: app:1\n    ports: ['8000:8000']\n")
+    write(src, "index.html", "<html></html>")
+    snapshot(src)
+    stub(isolated, "docker", "exit 0")
+    out = tmp_path / "out"
+    assert vet.main(["run", str(src), "--out", str(out), "--only", "dast", "--profile", "deep"]) == 0
+    fake_sandbox(web_summary(), nuclei=NUCLEI_FIXTURE.read_text(), zap=ZAP_FIXTURE.read_text())
+    assert vet.main(["dast", str(out)]) == 0
+    prepare = fake_sandbox()[0]
+    assert prepare[prepare.index("--compose") + 1] == str(out / "source" / "compose.yaml")
+    assert "--dockerfile" not in prepare and "--target" not in prepare and "--start" not in prepare
+    assert json.loads((out / "raw/dast-summary.json").read_text())["start"]["mode"] == "compose"
+
+
+def test_compose_is_the_start_before_a_dockerfile(tmp_path, src, isolated, fake_sandbox, fake_templates, fake_nuclei):
+    write(src, "compose.yaml", "services:\n  app:\n    image: app:1\n")
+    write(src, "Dockerfile", "FROM node:22\n")
+    out = pending_dast_run(tmp_path, src, isolated)
+    fake_sandbox(web_summary(), nuclei=NUCLEI_FIXTURE.read_text(), zap=ZAP_FIXTURE.read_text())
+    assert vet.main(["dast", str(out)]) == 0
+    prepare = fake_sandbox()[0]
+    assert "--compose" in prepare and "--dockerfile" not in prepare
+
+
+def test_an_explicit_start_wins_over_compose(tmp_path, src, isolated, fake_sandbox, fake_templates, fake_nuclei):
+    write(src, "compose.yaml", "services:\n  app:\n    image: app:1\n")
+    out = pending_dast_run(tmp_path, src, isolated)
+    fake_sandbox(web_summary(), nuclei=NUCLEI_FIXTURE.read_text(), zap=ZAP_FIXTURE.read_text())
+    assert vet.main(["dast", str(out), "--start", "python -m http.server 8000", "--port", "8000"]) == 0
+    prepare = fake_sandbox()[0]
+    assert "--compose" not in prepare and "--start" in prepare
+
+
+def test_the_compose_file_is_the_shallowest_match_with_a_root_compose_yaml_first(tmp_path, src):
+    write(src, "docker/docker-compose.yaml", "services: {}\n")
+    write(src, "docker-compose.yml", "services: {}\n")
+    write(src, "compose.yaml", "services: {}\n")
+    cfg = vet.load_config([])
+    assert vet.compose_file(src, cfg) == src / "compose.yaml"
+    (src / "compose.yaml").unlink()
+    assert vet.compose_file(src, cfg) == src / "docker-compose.yml"
+    (src / "docker-compose.yml").unlink()
+    assert vet.compose_file(src, cfg) == src / "docker/docker-compose.yaml"
+
+
 def test_the_dast_prompt_says_how_to_start_the_target_and_where_the_scan_writes(tmp_path, src, isolated):
     stub(isolated, "docker", "exit 0")
     write(src, "manage.py", "")
