@@ -946,7 +946,12 @@ def parse_sandbox(path: Path, check_id: str, src: Path) -> Parsed:
         if leak["expected"]:
             continue  # a fake credential sent to its own service
         what = f"planted {leak['canary']} ({leak['source'] or 'credential'}) in the {leak['where']} of a request to {leak['host']}"
-        if leak["canary"] == "input:text" and own_host(leak["host"], settings["own"]):
+        if leak["type"] == "marker":
+            # The scanner sent the marker itself, so this is not theft: it shows the target passed
+            # the scanner's request on. High, so it needs a decision, and never tagged malware.
+            findings.append(Finding(check_id, "marker-egress", Severity.HIGH,
+                                    f"{what}; the target sent the scanner's request out", leak["host"]))
+        elif leak["canary"] == "input:text" and own_host(leak["host"], settings["own"]):
             findings.append(Finding(check_id, "input-to-own-service", Severity.INFO, f"Expected use: {what}", leak["host"]))
         else:
             findings.append(Finding(check_id, "canary-leak", Severity.CRITICAL, f"{what}; the sandbox blocked it",

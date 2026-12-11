@@ -27,6 +27,8 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Versions follow [SemVer
   canaries watch a server target while it serves requests. Nothing is published to the host, the
   scanner sends a marker canary on every request, and `run` waits for the target to answer
   (bounded), then always tears down. A target that never answers is an error, not a pass.
+- `jq-vet`: a web-mode marker that reaches another host is a high finding that needs a
+  decision, never malware (the scanner sent it: it shows the target passed the request on).
 - `jq-vet` on GitHub: `ci/vet.yml` is a hardened `workflow_dispatch` workflow that vets a repository
   URL on a throwaway runner and returns the report as an artifact. `ci/setup-vet-repo.sh` pushes it
   to a private repository, and a test checks the template's hardening rules

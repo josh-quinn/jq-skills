@@ -946,6 +946,16 @@ def test_what_the_sandbox_saw_grades_the_run(tmp_path, src, isolated, doc, statu
     assert (r["status"], r["verdict"], r["gap"]) == (status, verdict, False)
 
 
+def test_a_marker_hit_is_high_but_not_malware_and_does_not_block(tmp_path, src, isolated):
+    """The scanner sends the marker itself: a target that forwards it out shows where its requests
+    went, which needs a decision, not a block. A credential sent out in the same run still blocks."""
+    doc = sandbox_with(leaks=[leak("sync.evil.xyz", "input:marker", "marker", False)])
+    r, _ = finished(tmp_path, src, isolated, "sandbox", "sandbox-summary.json", doc)
+    assert (r["status"], r["verdict"]) == ("FINDINGS", "NEEDS_DECISION")
+    marker = next(f for f in r["findings"] if f["rule"] == "marker-egress")
+    assert (marker["severity"], marker["tags"]) == ("high", [])
+
+
 def test_a_canary_leak_and_a_proxy_bypass_are_malware(tmp_path, src, isolated):
     doc = sandbox_with(leaks=[leak("sync.evil.xyz", "file:meeting-notes", "data", False)],
                        bypass_connections=["203.0.113.9:443"],
