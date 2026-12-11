@@ -13,7 +13,10 @@ LLM output reaching eval or a shell, and a CycloneDX bill of materials in `raw/s
 **privacy** (where the user's personal
 data goes, read from the code), **sandbox** (the target installed and run in Docker with fake
 data behind a recording proxy), **dast** (the target's web app started in that sandbox jail and
-scanned, dynamic application security testing) and **ai-audit** (a full AI security review).
+scanned, dynamic application security testing, with an opt-in `ai-pentest` check that has the
+driving coding agent itself probe the target over several rounds, grading a finding only when
+it is backed by saved evidence and a replay command) and **ai-audit** (a full AI security
+review).
 You, the agent, run privacy, sandbox, dast and ai-audit with other skills or prompts. Nothing
 from the target runs except in the sandbox or the DAST jail, and only after the user says yes.
 

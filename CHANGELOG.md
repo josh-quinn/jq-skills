@@ -110,6 +110,19 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Versions follow [SemVer
   `jq-vet/tests/fixtures/dockerfile-curl` (a RUN that must fail) and `dockerfile-app`
   (installs at start, through the proxy)
   ([ADR 0011](docs/adr/0011-build-a-dockerfile-target-under-the-sandboxs-limits.md)).
+- `jq-vet` DAST, unit 10 ([ADR 0014](docs/adr/0014-run-the-ai-pentester-through-the-driving-agent-not-strix.md)):
+  the `ai-pentest` agent check, opt-in (`--enable ai-pentest` in `deep`), runs an AI pentest
+  through the driving coding agent instead of Strix (no API key needed, and a routed
+  subscription login is against Anthropic's terms). The agent writes a probe script and runs
+  `vet.py pentest {out} --script <file> ...` one round at a time: it starts the target fresh
+  in the sandbox jail, runs the script in the scanner container, and saves anything it wrote
+  under `$EVID` to `raw/pentest/round-N/evidence/` (rounds capped by `PENTEST_MAX_ROUNDS`,
+  script size capped). The agent writes `ai-pentest.json` (schema:
+  `schemas/ai-pentest.schema.json`); `parse_ai_pentest` only counts a finding as verified
+  with a real evidence file and a replay command, caps a verified severity at high, and
+  grades any canary a probe set off the same way `dast` does. Verified against a real Juice
+  Shop container: a UNION SQL injection in `/rest/products/search` was confirmed with saved
+  evidence and graded high/verified.
 - `jq-vet` DAST, unit 9: three static additions. `devcontainer` (when the repo has a
   `devcontainer.json` or `.vscode/tasks.json`) reads them as JSON with comments and reports an
   `initializeCommand` (runs on the host), a `folderOpen` task, a privileged container, the docker
