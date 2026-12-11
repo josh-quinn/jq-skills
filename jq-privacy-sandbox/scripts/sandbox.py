@@ -43,7 +43,9 @@ from time import sleep
 
 HERE = Path(__file__).resolve().parent
 ASSETS = HERE.parent / "assets"
+sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(HERE.parent.parent / "jq-privacy-common" / "scripts"))
+import compose_sanitize  # noqa: E402
 import privacy  # noqa: E402
 
 REGISTRIES = ["registry.npmjs.org", "registry.yarnpkg.com", "pypi.org", "files.pythonhosted.org"]
@@ -105,7 +107,7 @@ def default_install(kind: str, package: str | None) -> str:
             return f"pip install --no-cache-dir {shlex.quote(spec)}"
         privacy.die(f"--package takes npm:<name> or pypi:<name>, not {package!r}")
     return {"node": "npm install --no-audit --no-fund", "python": "pip install --no-cache-dir .", "generic": "true",
-            "binary": "true", "image": "true", "dockerfile": "true"}[kind]
+            "binary": "true", "image": "true", "dockerfile": "true", "compose": "true"}[kind]
 
 
 # ELF e_machine -> the Docker platform that runs it. The container is Linux, so nothing else runs.
@@ -211,6 +213,7 @@ def prepare(args) -> Path:
     image = args.target_image
     binary = Path(args.binary).expanduser().resolve() if args.binary else None
     dockerfile = dockerfile_dir(args.dockerfile) if args.dockerfile else None
+    compose_file = Path(args.compose).expanduser().resolve() if args.compose else None
     platform = linux_platform(binary) if binary else None
     n = 1
     while (work / f"sandbox-{n}").exists():
@@ -223,10 +226,11 @@ def prepare(args) -> Path:
         shutil.copyfile(binary, box / "binary" / binary.name)
         (box / "binary" / binary.name).chmod(0o755)
     target = (Path(args.target).expanduser().resolve() if args.target
+              else compose_file.parent if compose_file
               else dockerfile or box / ("binary" if binary else "empty"))
     if not image and not target.is_dir():
         privacy.die(f"{target} is not a folder")
-    kind = args.kind or ("dockerfile" if dockerfile else
+    kind = args.kind or ("compose" if compose_file else "dockerfile" if dockerfile else
                          "image" if image else "binary" if binary else detect(target) if args.target else "generic")
 
     cfg = privacy.load_config()
@@ -269,8 +273,22 @@ def prepare(args) -> Path:
     (box / "canary-meta.json").write_text(json.dumps(meta, indent=2))
 
     install = args.install if args.install is not None else default_install(kind, args.package)
-    web = web_settings(args, binary)
     project = "privacy-sandbox-" + privacy.slug(work.parent.name)[:30] + f"-{n}"
+    # A compose target: the stack is resolved, checked and started in the jail, in a project
+    # of its own (jqvet-<n>), never the user's. The jail network is the sandbox's own.
+    compose_target = None
+    if compose_file:
+        if not getattr(args, "web", False):
+            privacy.die("--compose is for web mode (--web): the stack stays up while the scanner probes it")
+        target_project = "jqvet-" + privacy.slug(work.parent.name)[:30] + f"-{n}"
+        try:
+            compose_target = compose_sanitize.sanitize(target, compose_file, box, target_project,
+                                                      f"{project}_jail", args.mem_limit,
+                                                      env=dict(os.environ), container_env=env)
+        except compose_sanitize.ComposeError as e:
+            privacy.die(str(e))
+        compose_target.update(file=str(compose_file), project=target_project, jail=f"{project}_jail")
+    web = web_settings(args, binary, compose_target)
     tag = built_image(project) if dockerfile else None
     runs_image = bool(image or dockerfile)  # the target service starts an image, nothing is mounted at /target
     if dockerfile:
@@ -315,6 +333,11 @@ sleep {args.linger}
         shutil.copy(ASSETS / f, box / "sandbox" / f)
     if not runs_image:
         shutil.copy(ASSETS / "Dockerfile", box / "Dockerfile")
+    # A compose target's stack is started separately (its own project), so the scanner waits
+    # for nothing here: the run's wait loop has already seen the target answer.
+    scanner_depends = "" if compose_target else """
+    depends_on:
+      target: {condition: service_started}"""
     compose = Template((ASSETS / "compose.yaml.tmpl").read_text()).substitute(
         project=project, allow=",".join(allow), target=str(target), uid=os.getuid(), gid=os.getgid(),
         platform=f"platform: {platform}" if platform else "", mem_limit=args.mem_limit,
@@ -349,9 +372,7 @@ sleep {args.linger}
         scanner=f"""\
   scanner:
     image: {args.scanner_image}
-    entrypoint: ["sh"]
-    depends_on:
-      target: {{condition: service_started}}
+    entrypoint: ["sh"]{scanner_depends}
     networks: [jail]
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
@@ -363,21 +384,34 @@ sleep {args.linger}
         "target": image or tag or str(binary or target), "package": args.package, "kind": kind, "mode": args.mode,
         "allow": allow, "profile": profile, "own": own, "install": install, "run": run, "timeout": args.timeout,
         "web": web, "image": runs_image, "built_image": tag, "build_mem": args.build_mem if dockerfile else None,
-        "mem_limit": args.mem_limit, "scan_timeout": args.scan_timeout,
+        "mem_limit": args.mem_limit, "scan_timeout": args.scan_timeout, "compose": compose_target,
     }, indent=2))
     return box
 
 
-def web_settings(args, binary: Path | None) -> dict | None:
+def web_settings(args, binary: Path | None, compose: dict | None = None) -> dict | None:
     """The web mode's settings: target start command, port and seed URL. None outside web mode.
     The port comes from --port, else from the port in --url, else from the Dockerfile's EXPOSE,
-    else from the settings file."""
+    else from the settings file. For a compose target it comes from the compose file's own
+    expose or published ports, and the seed host is the service that has it."""
     if not getattr(args, "web", False):
         if getattr(args, "scan_timeout", None):
             privacy.die("--scan-timeout is for web mode (--web): it bounds the scanner that probes the target")
         return None
     if args.run:
         privacy.die("--web starts the target with --start; --run is for a command that finishes")
+    if compose is not None:
+        if args.start:
+            privacy.die("--compose starts its own services; --start is for a source or binary target")
+        port = (args.port or port_of(args.url) or compose.get("port")
+                or port_of(privacy.load_config().get("web_url")))
+        host = compose.get("service") or (compose.get("services") or ["target"])[0]
+        if not port:
+            privacy.die("--web needs --port: the compose file exposes no port to read one from")
+        seed = args.url or f"http://{host}:{port}/"
+        if port_of(seed) != port:
+            privacy.die(f"--port {port} and the seed URL {seed} disagree; give one --url with the port")
+        return {"start": "the compose services", "port": port, "seed_url": seed}
     if getattr(args, "target_image", None) or getattr(args, "dockerfile", None):
         if args.start:  # the image's entrypoint is the start: overriding it would need its command line
             privacy.die(f"--{'target-image' if args.target_image else 'dockerfile'} runs the image's own "
@@ -424,18 +458,31 @@ echo "== exit $([ "$code" = 000 ] && echo 1 || echo 0)"
 # --- run --------------------------------------------------------------------
 
 
-def compose(box: Path, *cmd: str, timeout: int | None = None) -> int:
-    full = ["docker", "compose", "-f", str(box / "compose.yaml"), *cmd]
+def docker_run(cmd: list[str], box: Path, timeout: int | None) -> int:
     try:
-        return subprocess.run(full, cwd=box, timeout=timeout).returncode
+        return subprocess.run(cmd, cwd=box, timeout=timeout).returncode
     except subprocess.TimeoutExpired:
         print(f"sandbox: gave up after {timeout}s", file=sys.stderr)
         return 124
 
 
+def compose(box: Path, *cmd: str, timeout: int | None = None) -> int:
+    return docker_run(["docker", "compose", "-f", str(box / "compose.yaml"), *cmd], box, timeout)
+
+
+def target_compose(box: Path, settings: dict, *cmd: str, timeout: int | None = None) -> int:
+    """docker compose for the TARGET's own stack: its resolved file and the jail override, in
+    the project the sandbox named (jqvet-<n>), never one of the user's. `down -v` removes its
+    containers, its network attachments and its volumes (renamed project-scoped)."""
+    spec = settings["compose"]
+    return docker_run(["docker", "compose", "-p", spec["project"], "-f", spec["target_file"],
+                       "-f", spec["override_file"], *cmd], box, timeout)
+
+
 def run(box: Path) -> int:
     settings = json.loads((box / "settings.json").read_text())
     web = settings.get("web")
+    target = settings.get("compose")
     budget = 2 * int(settings["timeout"]) + 180
     try:
         # A Dockerfile target's image must exist before compose creates the target container,
@@ -446,16 +493,29 @@ def run(box: Path) -> int:
                 return EXIT_BUILD_FAILED
         if not web:
             return compose(box, "up", "--build", "--exit-code-from", "target", timeout=budget)
-        started = compose(box, "up", "-d", "--build", "proxy", "watch", "target", timeout=budget)
+        # A compose target has no target service to start: its stack is its own project, and
+        # it joins the jail network the sandbox's services create, so they start first.
+        services = ("proxy", "watch") if target else ("proxy", "watch", "target")
+        started = compose(box, "up", "-d", "--build", *services, timeout=budget)
         if started:
             return started
+        if target:
+            started = target_compose(box, settings, "up", "-d", timeout=budget)
+            if started:
+                return started
         if not wait_for_target(lambda: target_status(box, web["seed_url"]), deadline=web_wait_seconds(settings)):
             return EXIT_TARGET_DID_NOT_ANSWER
         # The scanner's own budget (a DAST scan sets one); the compose default still bounds it.
         return compose(box, "up", "--exit-code-from", SCANNER, SCANNER,
                        timeout=int(settings.get("scan_timeout") or budget))
     finally:
-        save_service_logs(box, (*SERVICES, SCANNER) if web else SERVICES)
+        logs = (*SERVICES, SCANNER) if web else SERVICES
+        if target:
+            logs = (SCANNER, "proxy", "watch")  # the target's own services are logged from its project
+        save_service_logs(box, logs)
+        if target:
+            save_target_logs(box, settings)
+            target_compose(box, settings, "down", "-v", "--remove-orphans", "--timeout", "2", timeout=120)
         compose(box, "down", "--remove-orphans", "--timeout", "2", timeout=120)
 
 
@@ -507,16 +567,27 @@ def target_status(box: Path, seed_url: str) -> str | None:
     return done.stdout.strip() or None
 
 
-def save_service_logs(box: Path, services: tuple[str, ...]) -> None:
+def save_logs(box: Path, prefix: list[str], services, file_prefix: str = "") -> None:
     """Each container's own output, saved before `down` removes it: when a container fails to
     start, this is the only record of why."""
     for service in services:
-        with (box / "logs" / f"{service}.log").open("w") as f:
-            full = ["docker", "compose", "-f", str(box / "compose.yaml"), "logs", "--no-color", "--no-log-prefix", service]
+        with (box / "logs" / f"{file_prefix}{service}.log").open("w") as f:
+            full = [*prefix, "logs", "--no-color", "--no-log-prefix", service]
             try:
                 subprocess.run(full, cwd=box, timeout=60, stdout=f, stderr=subprocess.STDOUT)
             except subprocess.TimeoutExpired:
                 f.write(f"(docker compose logs {service} gave up after 60s)\n")
+
+
+def save_service_logs(box: Path, services: tuple[str, ...]) -> None:
+    save_logs(box, ["docker", "compose", "-f", str(box / "compose.yaml")], services)
+
+
+def save_target_logs(box: Path, settings: dict) -> None:
+    """The target stack's own services' output, from its project, before `down -v` removes it."""
+    spec = settings["compose"]
+    save_logs(box, ["docker", "compose", "-p", spec["project"], "-f", spec["target_file"],
+                    "-f", spec["override_file"]], spec["services"], "compose-")
 
 
 # --- report -----------------------------------------------------------------
@@ -627,13 +698,15 @@ def summarise(box: Path) -> dict:
             direct.add(value)
     proxied = set(hosts)
     service_logs = [f"{s}.log" for s in (*SERVICES, SCANNER) if (box / "logs" / f"{s}.log").exists()]
+    compose_logs = [f"compose-{s}.log" for s in (settings.get("compose") or {}).get("services", [])
+                    if (box / "logs" / f"compose-{s}.log").exists()]
     return {
         "settings": settings,
         "hosts": sorted(hosts.values(), key=lambda h: (privacy.STATUS_ORDER.index(h["status"]), h["host"])),
         "leaks": leaks,
         "bypass_lookups": sorted(lookups - proxied),
         "bypass_connections": sorted(direct),
-        "logs": {name: tail(box / "logs" / name) for name in ("install.log", "run.log", *service_logs)},
+        "logs": {name: tail(box / "logs" / name) for name in ("install.log", "run.log", *service_logs, *compose_logs)},
         "tools_listed": (box / "logs" / "tools.json").exists(),
     }
 
@@ -654,6 +727,10 @@ def format_report(s: dict) -> str:
         f"- Run: `{st['run']}`",
         *([f"- Web mode: the target stays up (`{web['start']}`), and the scanner probes {web['seed_url']} "
            f"on the same jail network"] if web else []),
+        *([f"- Compose: `{st['compose']['file']}` as project `{st['compose']['project']}` (services: "
+           f"{', '.join(st['compose']['services'])})"
+           + ("; dropped by the jail: " + "; ".join(st["compose"]["neutralized"]) if st["compose"]["neutralized"] else "")]
+          if st.get("compose") else []),
         "",
         "## Planted data seen on the wire",
         "",
@@ -697,7 +774,7 @@ def format_report(s: dict) -> str:
         out += [f"`logs/{name}` (tail):", "```", text, "```"]
     if s["tools_listed"]:
         out.append("\nMCP tools and their descriptions: `logs/tools.json`; calls and results: `logs/calls.jsonl`.")
-    started = st.get("image") or re.search(r"^== exit \d+$", s["logs"]["install.log"], re.MULTILINE)
+    started = st.get("image") or st.get("compose") or re.search(r"^== exit \d+$", s["logs"]["install.log"], re.MULTILINE)
     scanned = not web or re.search(r"^== exit \d+$", s["logs"].get("scanner.log", ""), re.MULTILINE)
     verdict = ("Planted data tried to leave the machine." if bad else
                "The sandbox did not start, so nothing was tested." if not started else
@@ -748,6 +825,8 @@ def cli_args(argv):
                                             "(nothing is mounted or installed)")
     src.add_argument("--dockerfile", help="a folder with a Dockerfile (or Containerfile): it is built in the "
                                          "sandbox, and the target runs the image it built")
+    src.add_argument("--compose", help="a compose file: its services are resolved, checked and started in the jail "
+                                      "(the folder it is in is the target); needs --web")
     p.add_argument("--kind", choices=("node", "python", "generic"))
     p.add_argument("--install", help="install command (default: by kind)")
     p.add_argument("--run", help="command that exercises the tool, run after install")
@@ -797,8 +876,11 @@ def main(argv=None):
         print(save_report(args.box.resolve()))
     elif args.cmd == "clean":
         box = args.box.resolve()
+        settings = json.loads((box / "settings.json").read_text()) if (box / "settings.json").exists() else {}
+        if settings.get("compose"):  # the target's own project first: its containers hold the jail network
+            target_compose(box, settings, "down", "-v", "--remove-orphans", "--timeout", "2", timeout=120)
         compose(box, "down", "--remove-orphans", "--rmi", "local", "--timeout", "2", timeout=120)
-        tag = json.loads((box / "settings.json").read_text()).get("built_image") if (box / "settings.json").exists() else None
+        tag = settings.get("built_image")
         if tag:  # the image a Dockerfile target built is not compose's, so `down --rmi` leaves it
             subprocess.run(["docker", "rmi", "-f", tag], capture_output=True)
     return 0

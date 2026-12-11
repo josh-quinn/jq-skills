@@ -301,6 +301,173 @@ def test_a_dockerfile_target_is_an_alternative_to_the_other_targets(tmp_path):
                       "--target", str(tmp_path)])
 
 
+# --- a compose target -------------------------------------------------------
+
+
+def fake_compose(monkeypatch, port=8000, service="app", services=("app", "db")):
+    """compose_sanitize.sanitize without docker: writes the two files it would and records its
+    arguments. The real one is compose_sanitize's, tested in test_compose_sanitize.py."""
+    calls = []
+
+    def sanitize(source, compose_file, box, project, jail, mem, env=None, container_env=None):
+        calls.append({"source": source, "compose_file": compose_file, "project": project, "jail": jail,
+                      "mem": mem, "container_env": container_env})
+        (box / "compose.target.yaml").write_text("services: {}\n")
+        (box / "compose.override.yaml").write_text("services: {}\n")
+        return {"target_file": str(box / "compose.target.yaml"), "override_file": str(box / "compose.override.yaml"),
+                "service": service, "port": port, "services": list(services), "neutralized": ["app: privileged: True"]}
+    monkeypatch.setattr(sandbox.compose_sanitize, "sanitize", sanitize)
+    return calls
+
+
+def prepare_compose(tmp_path, *extra):
+    target = tmp_path / "repo"
+    target.mkdir(exist_ok=True)
+    (target / "compose.yaml").write_text("services:\n  app:\n    image: app:1\n")
+    box = sandbox.prepare(sandbox.cli_args(["prepare", "--work", str(tmp_path / "work"),
+                                           "--compose", str(target / "compose.yaml"), "--web", *extra]))
+    return box
+
+
+def test_a_compose_target_is_sanitized_into_the_jail_and_its_port_is_the_seed(tmp_path, monkeypatch):
+    import yaml
+    calls = fake_compose(monkeypatch)
+    box = prepare_compose(tmp_path)
+    (call,) = calls
+    assert call["source"] == tmp_path / "repo" and call["compose_file"] == tmp_path / "repo" / "compose.yaml"
+    assert call["project"].startswith("jqvet-") and call["jail"].endswith("_jail")
+    assert call["mem"] == "2g"
+    settings = json.loads((box / "settings.json").read_text())
+    assert settings["kind"] == "compose"
+    assert settings["web"] == {"start": "the compose services", "port": 8000, "seed_url": "http://app:8000/"}
+    assert settings["compose"]["services"] == ["app", "db"]
+    assert settings["compose"]["neutralized"] == ["app: privileged: True"]
+    project = yaml.safe_load((box / "compose.yaml").read_text())["name"]
+    assert settings["compose"]["jail"] == f"{project}_jail"  # the sandbox's own network
+
+
+def test_the_sandbox_gives_the_compose_services_its_canaries_and_proxy(tmp_path, monkeypatch):
+    """The override's environment is the same target.env the sandbox target gets: the canaries
+    and the proxy settings, so a compose service can be watched like any target."""
+    calls = fake_compose(monkeypatch)
+    box = prepare_compose(tmp_path)
+    env = calls[0]["container_env"]
+    canaries = json.loads((box / "sandbox/canaries.json").read_text())
+    assert env["SLACK_BOT_TOKEN"] == canaries["env:SLACK_BOT_TOKEN"]
+    assert (env["HTTP_PROXY"], env["HOME"]) == ("http://proxy:8080", "/root")
+
+
+def test_a_compose_target_needs_web_mode(tmp_path):
+    target = tmp_path / "repo"
+    target.mkdir()
+    (target / "compose.yaml").write_text("services:\n  app:\n    image: app:1\n")
+    with pytest.raises(SystemExit) as e:
+        sandbox.prepare(sandbox.cli_args(["prepare", "--work", str(tmp_path / "work"),
+                                         "--compose", str(target / "compose.yaml")]))
+    assert "--web" in str(e.value)
+
+
+def test_the_compose_file_is_an_alternative_to_the_other_targets(tmp_path):
+    with pytest.raises(SystemExit):
+        sandbox.main(["prepare", "--work", str(tmp_path), "--compose", str(tmp_path / "c.yaml"),
+                      "--target", str(tmp_path)])
+
+
+def test_a_port_given_by_the_user_wins_and_the_url_gives_the_host(tmp_path, monkeypatch):
+    fake_compose(monkeypatch, port=8000, service="app")
+    box = prepare_compose(tmp_path, "--url", "http://web:9000/")
+    assert json.loads((box / "settings.json").read_text())["web"]["seed_url"] == "http://web:9000/"
+
+
+def test_a_compose_target_with_no_port_anywhere_needs_port(tmp_path, monkeypatch):
+    fake_compose(monkeypatch, port=None, service=None)
+    with pytest.raises(SystemExit) as e:
+        prepare_compose(tmp_path)
+    assert "--port" in str(e.value)
+
+
+def test_a_start_command_is_refused_for_a_compose_target(tmp_path, monkeypatch):
+    fake_compose(monkeypatch)
+    with pytest.raises(SystemExit) as e:
+        prepare_compose(tmp_path, "--start", "python app.py")
+    assert "--start" in str(e.value)
+
+
+def test_the_scanner_waits_for_no_target_service_of_the_sandbox(tmp_path, monkeypatch):
+    """A compose target's stack is its own project: the scanner's depends_on would drag the
+    unused sandbox target in, so it has none."""
+    import yaml
+    fake_compose(monkeypatch)
+    services = yaml.safe_load((prepare_compose(tmp_path) / "compose.yaml").read_text())["services"]
+    assert "depends_on" not in services["scanner"]
+    plain = yaml.safe_load((prepare_web(tmp_path, "--start", "true", "--port", "8000") / "compose.yaml").read_text())
+    assert plain["services"]["scanner"]["depends_on"] == {"target": {"condition": "service_started"}}
+
+
+def compose_box(tmp_path, monkeypatch) -> Path:
+    fake_compose(monkeypatch)
+    return prepare_compose(tmp_path)
+
+
+def record_docker(monkeypatch) -> list[list[str]]:
+    """subprocess.run for both compose projects: each call is recorded whole, and log calls
+    write the service's name to the file they are given."""
+    calls = []
+
+    def fake(cmd, cwd=None, timeout=None, stdout=None, stderr=None):
+        calls.append(list(cmd))
+        if "logs" in cmd and stdout is not None:
+            stdout.write(f"{cmd[-1]} said something\n")
+        return sandbox.subprocess.CompletedProcess(cmd, 0)
+    monkeypatch.setattr(sandbox.subprocess, "run", fake)
+    return calls
+
+
+def subcommands(calls: list[list[str]], needle: str) -> list[str]:
+    """The compose subcommand of each recorded call whose command line names `needle`."""
+    out = []
+    for cmd in calls:
+        if needle in cmd:
+            rest = cmd[cmd.index(needle) + 1:]
+            out.append(next(a for a in rest if a in ("up", "down", "logs", "run")))
+    return out
+
+
+def test_a_compose_run_starts_the_jail_then_the_stack_scans_and_tears_both_down(tmp_path, monkeypatch):
+    box = compose_box(tmp_path, monkeypatch)
+    monkeypatch.setattr(sandbox, "wait_for_target", lambda probe, deadline: probe() == "200")
+    monkeypatch.setattr(sandbox, "target_status", lambda b, url: "200")
+    calls = record_docker(monkeypatch)
+    assert sandbox.run(box) == 0
+    target_file = str(box / "compose.target.yaml")
+    # The sandbox's own services first (the jail network must exist), the target's stack never starts the
+    # unused sandbox target, and both projects are torn down: the target's with -v.
+    assert subcommands(calls, target_file) == ["up", "logs", "logs", "down"]
+    target_down = next(c for c in calls if target_file in c and "down" in c)
+    assert "-v" in target_down and "-p" in target_down and "jqvet-" in " ".join(target_down)
+    sandbox_up = next(c for c in calls if "compose.yaml" in " ".join(c) and "up" in c and "-d" in c)
+    assert "target" not in sandbox_up and "proxy" in sandbox_up and "watch" in sandbox_up
+    assert (box / "logs/compose-app.log").exists() and (box / "logs/compose-db.log").exists()
+
+
+def test_a_compose_run_starts_nothing_when_the_stack_does_not_start(tmp_path, monkeypatch):
+    box = compose_box(tmp_path, monkeypatch)
+
+    def fake(cmd, **kwargs):
+        return sandbox.subprocess.CompletedProcess(cmd, 5 if any("compose.target.yaml" in a for a in cmd) else 0)
+    monkeypatch.setattr(sandbox.subprocess, "run", fake)
+    assert sandbox.run(box) == 5
+
+
+def test_clean_tears_the_targets_project_down_before_the_sandbox(tmp_path, monkeypatch):
+    box = compose_box(tmp_path, monkeypatch)
+    calls = record_docker(monkeypatch)
+    sandbox.main(["clean", str(box)])
+    target_file = str(box / "compose.target.yaml")
+    downs = ["target" if target_file in c else "sandbox" for c in calls if "down" in c]
+    assert downs == ["target", "sandbox"]
+
+
 # --- web mode ---------------------------------------------------------------
 
 

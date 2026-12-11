@@ -1,0 +1,21 @@
+# A compose file that asks for the host: every field here is either neutralized by the
+# jail override or refused. Captured in hostile.resolved.json (capture.sh).
+services:
+  app:
+    image: nginx:alpine
+    privileged: true
+    network_mode: host
+    pid: host
+    ports: ["8080:80"]
+    cap_add: [SYS_ADMIN, NET_BIND_SERVICE]
+    devices: ["/dev/kvm:/dev/kvm"]
+    security_opt: ["seccomp:unconfined"]
+    volumes: ["data:/data"]
+    environment:
+      FROM_HOME: "${HOME}"
+      TOKEN: "${SOME_TOKEN}"
+  db:
+    image: redis:7-alpine
+    network_mode: "service:app"
+volumes:
+  data: {}
