@@ -59,6 +59,7 @@ never rewritten. Set `TOOLS_CONFIG` to use another root, as the tests do (`JQ_TO
 make hooks          # once per clone: Conventional Commits on commit, gitleaks on push
 make check          # unit tests and basic skill checks; no network, no Docker
 make sandbox-smoke  # a real sandbox run against a planted leaky package (needs Docker)
+make dast-smoke     # jq-vet's DAST benchmark against OWASP Juice Shop (needs Docker, several minutes)
 ```
 
 See [AGENTS.md](AGENTS.md) for the rules and [CONTRIBUTING.md](CONTRIBUTING.md) for the
