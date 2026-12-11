@@ -67,6 +67,8 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Versions follow [SemVer
   and only when neither ran is the check an `ERROR`. ZAP's Private IP Disclosure is graded
   info by a `classify` entry: on the jail's private network it reports the harness, not the
   app.
+- `jq-privacy-sandbox`: each canary sighting in `sandbox-summary.json` says whether the proxy
+  blocked the request that carried it (`blocked`).
 - `jq-privacy-sandbox`: the target probe prints its HTTP status whichever of curl or wget it
   used (a silent probe read as no answer, so a target that answered was reported as never
   having answered), and `sandbox.py run` exits with the run's code (125: the target never

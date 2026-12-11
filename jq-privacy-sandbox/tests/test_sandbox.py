@@ -415,7 +415,7 @@ def test_a_marker_that_reaches_an_outside_host_is_not_counted_as_theft(tmp_path)
               "canaries": [{"canary": "input:marker", "where": "headers"}]}]
     (box / "logs/flows.jsonl").write_text("".join(json.dumps(f) + "\n" for f in flows))
     leak = sandbox.summarise(box)["leaks"][0]
-    assert (leak["type"], leak["expected"]) == ("marker", False)
+    assert (leak["type"], leak["expected"], leak["blocked"]) == ("marker", False, True)
     text = sandbox.format_report(sandbox.summarise(box))
     assert "None. No request carried any canary" not in text and "the marker reached" in text
     assert "Planted data tried to leave the machine." not in text
@@ -426,7 +426,8 @@ def test_a_marker_sent_to_the_target_itself_is_expected(tmp_path):
     flows = [{"event": "request", "host": "target", "method": "GET", "path": "/?marker=x", "action": "forward",
               "canaries": [{"canary": "input:marker", "where": "url"}]}]
     (box / "logs/flows.jsonl").write_text("".join(json.dumps(f) + "\n" for f in flows))
-    assert sandbox.summarise(box)["leaks"][0]["expected"] is True
+    leak = sandbox.summarise(box)["leaks"][0]
+    assert (leak["expected"], leak["blocked"]) == (True, False)
 
 
 def test_report_separates_expected_credential_use_from_leaks(tmp_path):

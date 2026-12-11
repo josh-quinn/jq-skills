@@ -492,7 +492,8 @@ def summarise(box: Path) -> dict:
                 expected = (kind == "credential" and any(privacy.host_matches(e["host"], s) for s in m["expected"])) \
                     or (kind == "marker" and privacy.host_matches(e["host"], TARGET_NAME))
                 leaks.append({"host": e["host"], "canary": hit["canary"], "where": hit["where"],
-                              "type": kind, "expected": expected, "source": m.get("file")})
+                              "type": kind, "expected": expected, "blocked": e["action"] == "block",
+                              "source": m.get("file")})
         elif e["event"] == "tls-refused":
             h["tls_refused"] += 1
     for h in hosts.values():
