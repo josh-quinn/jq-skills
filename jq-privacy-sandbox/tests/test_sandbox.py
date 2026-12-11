@@ -3,6 +3,7 @@ import json
 import re
 import shlex
 import struct
+import subprocess
 import sys
 from pathlib import Path
 
@@ -337,6 +338,32 @@ def test_the_probe_falls_back_to_wget_when_the_scanner_image_has_no_curl():
     assert "curl" in probe and "wget" in probe and "http://target:8000/" in probe
 
 
+def run_probe(tmp_path, monkeypatch, curl: str | None, wget: str | None) -> str:
+    """The probe as the shell runs it, with stub curl/wget on a PATH of their own."""
+    bindir = tmp_path / "probe-bin"
+    bindir.mkdir()
+    for name, body in (("curl", curl), ("wget", wget)):
+        if body is not None:
+            stub = bindir / name
+            stub.write_text("#!/bin/sh\n" + body + "\n")
+            stub.chmod(0o755)
+    monkeypatch.setenv("PATH", str(bindir))
+    done = subprocess.run(["/bin/sh", "-c", sandbox.target_probe("http://target:8000/")],
+                          capture_output=True, text=True)
+    return done.stdout.strip()
+
+
+@pytest.mark.parametrize("curl, wget, status", [
+    ("printf 200", None, "200"),   # curl answered: the status must reach the wait loop
+    ("printf 000", None, "000"),   # curl could not connect: still printed, so it is not silence
+    (None, "exit 0", "200"),       # no curl: wget succeeded
+    (None, "exit 1", "000"),       # no curl, wget failed
+], ids=["curl-ok", "curl-no-connection", "wget-ok", "wget-fails"])
+def test_the_probe_always_prints_the_status(tmp_path, monkeypatch, curl, wget, status):
+    """A probe that prints nothing reads as no answer, whatever the scanner image has."""
+    assert run_probe(tmp_path, monkeypatch, curl, wget) == status
+
+
 @pytest.mark.parametrize("answers, ready, probes", [
     ([None], False, 4),             # never answered: probes at 3, 6, 9 s, then 12 s is past the deadline
     ([None, "000"], False, 4),      # curl could not connect yet: same as no answer
@@ -474,7 +501,7 @@ def test_cli_run_saves_the_report_and_prints_the_exit_code(tmp_path, capsys, mon
     monkeypatch.setattr(sandbox, "run", lambda b: 3)
     monkeypatch.setattr(sandbox, "summarise", lambda b: {})
     monkeypatch.setattr(sandbox, "format_report", lambda s: "R\n")
-    sandbox.main(["run", str(box)])
+    assert sandbox.main(["run", str(box)]) == 3  # the caller (vet.py dast) reads this code
     out = capsys.readouterr().out
     assert "target exit code 3" in out and (box / "sandbox-report.md").exists()
 

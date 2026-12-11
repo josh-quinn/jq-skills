@@ -369,10 +369,12 @@ WAIT_INTERVAL = 2  # seconds between probes of the target while it starts
 
 def target_probe(seed_url: str) -> str:
     """The shell probe of the seed URL from the scanner container: curl when the image has it,
-    else busybox wget (the nuclei image ships wget and no curl). Prints the HTTP status, or 000."""
+    else busybox wget (the nuclei image ships wget and no curl). Prints the HTTP status, or 000
+    on no answer: a probe that prints nothing would read as no answer even when the target is up."""
     url = shlex.quote(seed_url)
     return (f"code=$(curl -s -o /dev/null -m 5 -w '%{{http_code}}' {url} 2>/dev/null); "
-            f"[ -n \"$code\" ] || {{ wget -q -O /dev/null -T 5 {url} && echo 200 || echo 000; }}")
+            f"[ -n \"$code\" ] || {{ wget -q -O /dev/null -T 5 {url} && code=200 || code=000; }}; "
+            f"echo \"$code\"")
 
 
 def target_status(box: Path, seed_url: str) -> str | None:
@@ -659,15 +661,18 @@ def main(argv=None):
         box = prepare(args)
         print(json.dumps({"sandbox": str(box), "settings": json.loads((box / "settings.json").read_text()),
                           "next": f"sandbox.py run {box}   (runs the target's code: ask first)"}, indent=2))
-    elif args.cmd == "run":
+        return 0
+    if args.cmd == "run":
         code = run(args.box.resolve())
         print(save_report(args.box.resolve()))
         print(f"target exit code {code}; report saved to {args.box / 'sandbox-report.md'}")
-    elif args.cmd == "report":
+        return code  # 125: the target never answered; 124: stopped at the time budget
+    if args.cmd == "report":
         print(save_report(args.box.resolve()))
     elif args.cmd == "clean":
         compose(args.box.resolve(), "down", "--remove-orphans", "--rmi", "local", "--timeout", "2", timeout=120)
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

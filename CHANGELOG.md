@@ -57,6 +57,10 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Versions follow [SemVer
   and sha256 and seeded on the host, so the jail needs no route out. A target that never
   answered is an `ERROR`; a timeout is a coverage gap.
 - `jq-privacy-sandbox`: `--mem-limit` sets the target container's memory limit (default `2g`).
+- `jq-privacy-sandbox`: the target probe prints its HTTP status whichever of curl or wget it
+  used (a silent probe read as no answer, so a target that answered was reported as never
+  having answered), and `sandbox.py run` exits with the run's code (125: the target never
+  answered, 124: stopped at the time budget) so a caller can tell the two apart.
 
 ### Fixed
 
