@@ -110,6 +110,13 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Versions follow [SemVer
   `jq-vet/tests/fixtures/dockerfile-curl` (a RUN that must fail) and `dockerfile-app`
   (installs at start, through the proxy)
   ([ADR 0011](docs/adr/0011-build-a-dockerfile-target-under-the-sandboxs-limits.md)).
+- `jq-vet` DAST, unit 7 reworked ([ADR 0013](docs/adr/0013-build-a-dockerfile-target-on-the-jail-through-a-relaying-proxy.md),
+  supersedes 0011): the Dockerfile build runs on the legacy builder (`DOCKER_BUILDKIT=0`) on
+  the jail network instead of `--network none`, through its own `buildproxy` that relays an
+  allowed host's TLS untouched (`SANDBOX_TLS_RELAY=1`) and blocks the rest, so `RUN npm
+  install` builds and a RUN step reaching an unlisted host fails with the block in
+  `logs/build-flows.jsonl`. BuildKit-only syntax is a reported gap. Fixtures:
+  `dockerfile-install`, `dockerfile-proxied`, `dockerfile-curl`.
 - `jq-vet` DAST, unit 8: a target whose repo ships a compose file is started from it
   (`start.mode` is `compose`; the stack is preferred over a Dockerfile). `sandbox.py prepare
   --compose <file> --web` never trusts the file: it is interpolated with a scrubbed

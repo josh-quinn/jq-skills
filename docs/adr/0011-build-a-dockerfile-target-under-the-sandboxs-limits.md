@@ -1,6 +1,6 @@
 # 0011. Build a Dockerfile target under the sandbox's limits, not the host's
 
-- **Status**: Accepted
+- **Status**: Superseded by [0013](0013-build-a-dockerfile-target-on-the-jail-through-a-relaying-proxy.md)
 - **Date**: 2026-12-11
 
 ## Context
