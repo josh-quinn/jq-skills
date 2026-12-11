@@ -47,6 +47,7 @@ BUILTIN_CHECKS = SKILL_DIR / "checks"
 SANDBOX_SCRIPT = SKILL_DIR.parent / "jq-privacy-sandbox" / "scripts" / "sandbox.py"
 SANDBOX_CHECK = "sandbox"
 DAST_CHECK = "dast"
+PENTEST_CHECK = "ai-pentest"
 # sandbox.py run in web mode: the target never answered, so nothing was scanned.
 EXIT_TARGET_DID_NOT_ANSWER = 125
 # sandbox.py run in web mode: the target's Dockerfile did not build, so nothing was started.
@@ -85,6 +86,11 @@ NUCLEI_EXCLUDED_TAGS = ("fuzz", "dos", "intrusive", "brute-force", "oast")
 # A target under a full template scan holds far more than a one-shot run: Juice Shop's node
 # process hits its heap limit at the sandbox's 2g default. Still a bound, just a scan-sized one.
 DAST_MEM_LIMIT = "4g"
+PENTEST_MAX_ROUNDS = 8  # the agent's probe rounds per run; data here, not the agent's to widen
+PENTEST_MAX_SCRIPT = 64 * 1024  # bytes of probe script
+PENTEST_ROUND_SECONDS = 600  # a probe round's wall clock
+PENTEST_EVIDENCE_FILES, PENTEST_EVIDENCE_BYTES = 200, 1_000_000
+PENTEST_SHOW_CHARS = 6000  # of a round's output printed back to the agent
 # The web-mode marker: the sandbox plants it and both scanners send it on every request, so a
 # request the target forwards out is attributable to the scan. ZAP's replacer add-on (shipped in
 # the image) adds it as a request header; nuclei takes the same header with -H.
@@ -1030,6 +1036,27 @@ def parse_sandbox(path: Path, check_id: str, src: Path) -> Parsed:
     return Parsed(findings)
 
 
+def canary_findings(check_id: str, canaries: list[dict]) -> list[Finding]:
+    """Grade the sandbox's canary sightings (see dast_canaries): the expected ones are skipped
+    (a planted credential at its own service, or the marker back at the target). A marker that
+    reached another host is high and never malware: the scanner sent it itself, so it shows the
+    target passed the request on. A planted credential or file sent anywhere else is critical
+    and malware."""
+    findings = []
+    for c in canaries:
+        if c["expected"]:
+            continue
+        what = f"the {c['kind']} {c['canary']} reached {c['host']}"
+        if c["kind"] == "marker":
+            findings.append(Finding(check_id, "marker-egress", Severity.HIGH,
+                                    f"{what}: the target sent the scan's request out", c["host"]))
+        else:
+            findings.append(Finding(check_id, "canary-leak", Severity.CRITICAL,
+                                    f"planted {what}" + ("; the sandbox blocked it" if c["blocked"] else ""),
+                                    c["host"], ("malware",)))
+    return findings
+
+
 DAST_SEVERITY = {s.value: s for s in Severity}
 
 
@@ -1048,19 +1075,7 @@ def parse_dast(path: Path, check_id: str, src: Path) -> Parsed:
     start = doc["start"]
     findings = [Finding(check_id, f["id"], DAST_SEVERITY[f["severity"]], f["message"], f["url"], (f["tool"],))
                 for f in doc["findings"]]
-    for c in doc.get("canaries", []):
-        if c["expected"]:
-            continue  # a planted credential at its own service, or the marker back at the target
-        what = f"the {c['kind']} {c['canary']} reached {c['host']}"
-        if c["kind"] == "marker":
-            # The scanner sent the marker itself, so this is not theft: it shows the target passed
-            # the scan's request on. High, so it needs a decision, and never tagged malware.
-            findings.append(Finding(check_id, "marker-egress", Severity.HIGH,
-                                    f"{what}: the target sent the scan's request out", c["host"]))
-        else:
-            findings.append(Finding(check_id, "canary-leak", Severity.CRITICAL,
-                                    f"planted {what}" + ("; the sandbox blocked it" if c["blocked"] else ""),
-                                    c["host"], ("malware",)))
+    findings += canary_findings(check_id, doc.get("canaries", []))
     findings.append(Finding(check_id, "dast-coverage", Severity.INFO,
                             f"DAST started the target with {start['mode']} on port {start['port']} at {start['seed_url']}; "
                             f"scanners: {', '.join(doc['scanners']) or 'none'}; {doc['urls_crawled']} URLs crawled", ""))
@@ -1069,6 +1084,45 @@ def parse_dast(path: Path, check_id: str, src: Path) -> Parsed:
         gaps.append("no scanner ran, so nothing was tested")
     if not doc["urls_crawled"]:
         gaps.append("the crawler reached no URL")
+    return Parsed(findings, tuple(gaps))
+
+
+def pentest_evidence(raw: Path, claimed: str) -> bool:
+    """Whether `claimed` names a real file under raw/pentest/: the only place a probe round
+    saves evidence, so an agent cannot cite a file it did not get from the target."""
+    if not claimed:
+        return False
+    try:
+        path = (raw / claimed).resolve()
+        return path.is_file() and path.is_relative_to((raw / "pentest").resolve())
+    except (OSError, ValueError):
+        return False
+
+
+def parse_ai_pentest(path: Path, check_id: str, src: Path) -> Parsed:
+    """The ai-pentest agent check's JSON (schemas/ai-pentest.schema.json). The agent's claims are
+    not taken on trust: a finding is verified only with a saved evidence file and a replay command,
+    and then its severity is capped at high (only the sandbox's canaries can make malware).
+    Everything else is an info note. A canary a probe set off is graded as in dast. Rounds are
+    counted from the folders `vet.py pentest` wrote, not from the agent's own number."""
+    doc = json.loads(path.read_text(encoding="utf-8"))
+    conform(doc, json.loads((SKILL_DIR / "schemas" / "ai-pentest.schema.json").read_text(encoding="utf-8")), path.name)
+    raw = path.parent
+    rounds = sorted((raw / "pentest").glob("round-*/canaries.json"))  # written last: a round that ran
+    findings = []
+    for f in doc["findings"]:
+        verified = bool(rounds) and f["verified"] and bool(f.get("replay")) and pentest_evidence(raw, f.get("evidence", ""))
+        claimed = DAST_SEVERITY[f["severity"]]
+        severity = (claimed if RANK[claimed] <= RANK[Severity.HIGH] else Severity.HIGH) if verified else Severity.INFO
+        message = f["title"] + (f": {f['impact']}" if f["impact"] else "")
+        findings.append(Finding(check_id, f.get("class") or "ai-pentest-finding", severity,
+                                message if verified else f"Unverified: {message}", f["url"],
+                                ("ai-pentest", "verified" if verified else "unverified")))
+    for canaries in rounds:
+        findings += canary_findings(check_id, json.loads(canaries.read_text(encoding="utf-8")))
+    gaps = list(doc["coverage_gaps"])
+    if not rounds:
+        gaps.append("no probe round ran (vet.py pentest), so nothing was tested")
     return Parsed(findings, tuple(gaps))
 
 
@@ -1500,7 +1554,7 @@ def parse_cyclonedx(path: Path, check_id: str, src: Path) -> Parsed:
 PARSERS: dict[str, Callable[[Path, str, Path], Parsed]] = {
     "sarif": parse_sarif, "scorecard": parse_scorecard, "guarddog": parse_guarddog,
     "privacy-audit": parse_privacy_audit, "sandbox": parse_sandbox, "dast": parse_dast,
-    "cyclonedx": parse_cyclonedx}
+    "cyclonedx": parse_cyclonedx, "ai-pentest": parse_ai_pentest}
 
 
 # --- verdict and report -----------------------------------------------------------------
@@ -1821,6 +1875,26 @@ def cmd_sandbox(args) -> int:
     return EXIT_SANDBOX_ERROR if status == Status.ERROR.value else code
 
 
+def web_target(args, doc: dict, cfg: Config, binary: str | None) -> tuple[list[str], Path | None, str | None]:
+    """How a web target is started, most specific first: an explicit image or --start, a release
+    Linux binary, else the repo's compose file (the sandbox sanitizes it and starts the stack in
+    the jail), else a Dockerfile (the sandbox builds it and runs the image). Returns the
+    sandbox.py prepare arguments naming the target, and the compose file or Dockerfile folder used."""
+    facts = doc.get("facts") or {}
+    explicit = args.target_image or binary or args.start
+    compose = compose_file(Path(doc["source"]), cfg) if not explicit and facts.get("has_compose") else None
+    dockerfile = doc["source"] if not (explicit or compose) and facts.get("has_dockerfile") else None
+    if args.target_image:
+        what = ["--target-image", args.target_image]
+    elif compose:
+        what = ["--compose", str(compose)]
+    elif dockerfile:
+        what = ["--dockerfile", dockerfile]
+    else:
+        what = ["--binary", binary] if binary else ["--target", doc["source"]]
+    return what, compose, dockerfile
+
+
 def cmd_dast(args) -> int:
     """Run a run's pending dast check in the sandbox jail with nuclei and no agent, then finish
     the run. Calling this is the go-ahead to run the target's code in Docker, as for `sandbox`
@@ -1838,22 +1912,7 @@ def cmd_dast(args) -> int:
     check = cfg.checks[DAST_CHECK]
     templates = seed_templates(cfg.data_dir / "vet" / "nuclei-templates" / NUCLEI_TEMPLATES_VERSION)
     binary = (doc.get("release") or {}).get("linux_binary")
-    # Start modes, most specific first: an explicit image or --start, a release Linux binary,
-    # else the repo's compose file (the sandbox sanitizes it and starts the stack in the jail),
-    # else a Dockerfile (the sandbox builds it and runs the image).
-    compose = (compose_file(Path(doc["source"]), cfg)
-               if not (args.target_image or binary or args.start) and (doc.get("facts") or {}).get("has_compose")
-               else None)
-    dockerfile = (doc["source"] if not (args.target_image or binary or args.start or compose)
-                  and (doc.get("facts") or {}).get("has_dockerfile") else None)
-    if args.target_image:
-        what = ["--target-image", args.target_image]
-    elif compose:
-        what = ["--compose", str(compose)]
-    elif dockerfile:
-        what = ["--dockerfile", dockerfile]
-    else:
-        what = ["--binary", binary] if binary else ["--target", doc["source"]]
+    what, compose, dockerfile = web_target(args, doc, cfg, binary)
     prepared = sandbox_py("prepare", "--work", str(out / "sandbox"), *what, "--web",
                           *(["--start", args.start] if args.start else []),
                           *(["--port", str(args.port)] if args.port else []),
@@ -1942,6 +2001,104 @@ def cmd_dast(args) -> int:
     return EXIT_SANDBOX_ERROR if status == Status.ERROR.value else code
 
 
+def pentest_scan(url: str, marker: str, script: str) -> str:
+    """scan.sh for a probe round: the agent's script behind a small header. `probe` is curl with
+    the sandbox marker on every request (so a request the target forwards out is attributable to
+    this scan, as in dast), `$TARGET` is the jail URL and `$EVID` the folder whose files vet.py
+    copies to raw/pentest/round-N/evidence/. The agent's script is data to the shell, never to
+    this module: it runs in the scanner container, which sits in the jail."""
+    return f"""\
+#!/bin/sh
+# Written by vet.py pentest: the agent's probe script, run in the sandbox jail's scanner container.
+TARGET={shlex.quote(url.rstrip("/"))}
+MARKER={shlex.quote(marker)}
+EVID=/logs/evidence
+mkdir -p "$EVID"
+probe() {{ curl -sS -m 30 -H "{MARKER_HEADER}: $MARKER" "$@"; }}
+echo "== probe: $TARGET (marker in {MARKER_HEADER})"
+(
+{script}
+)
+echo "== probe exit $?"
+"""
+
+
+def copy_evidence(src: Path, dest: Path) -> int:
+    """The files a probe left in logs/evidence, copied flat into the round's folder: regular files
+    only (no links), a bounded number, each cut at a size limit. Returns how many were kept."""
+    kept = 0
+    dest.mkdir(parents=True, exist_ok=True)
+    for path in sorted(src.iterdir()) if src.is_dir() else ():
+        if kept >= PENTEST_EVIDENCE_FILES:
+            break
+        if path.is_symlink() or not path.is_file():
+            continue
+        (dest / path.name).write_bytes(path.read_bytes()[:PENTEST_EVIDENCE_BYTES])
+        kept += 1
+    return kept
+
+
+def cmd_pentest(args) -> int:
+    """One probe round of a run's pending ai-pentest check: start the target in the sandbox jail,
+    run the agent's probe script in the scanner container, keep its evidence, tear down, and print
+    what the round saw. Calling this is the go-ahead to run the target's code in Docker, as for
+    `dast`. It does not finish the run: the agent reads the output, probes again, and writes
+    ai-pentest.json when it has what it can prove."""
+    out = Path(args.out).expanduser().resolve()
+    doc = read_run(out)
+    result = next((r for r in doc["results"] if r["check"] == PENTEST_CHECK), None)
+    if not result or result["status"] != Status.PENDING.value:
+        state = f"{result['status']}, {result['reason']}" if result else "not in this run"
+        raise RunDirError(f"{out}: the {PENTEST_CHECK} check is {state}; only a pending one can run "
+                          "(run the deep profile with --enable ai-pentest)")
+    if not SANDBOX_SCRIPT.is_file():
+        raise SandboxError(f"{SANDBOX_SCRIPT} not found: jq-privacy-sandbox must sit next to jq-vet")
+    script_path = Path(args.script).expanduser()
+    script = script_path.read_text(encoding="utf-8")
+    if len(script.encode()) > PENTEST_MAX_SCRIPT:
+        raise RunDirError(f"{script_path}: a probe script is at most {PENTEST_MAX_SCRIPT} bytes")
+    pentest_dir = out / "raw" / "pentest"
+    number = len(list(pentest_dir.glob("round-*"))) + 1 if pentest_dir.is_dir() else 1
+    if number > PENTEST_MAX_ROUNDS:
+        raise RunDirError(f"{out}: {PENTEST_MAX_ROUNDS} probe rounds have run, which is the cap; write ai-pentest.json "
+                          "from what you have and run `vet.py finish`")
+    cfg = load_config([Path(c) for c in doc["config_files"]])
+    binary = (doc.get("release") or {}).get("linux_binary")
+    what, _, _ = web_target(args, doc, cfg, binary)
+    prepared = sandbox_py("prepare", "--work", str(out / "sandbox"), *what, "--web",
+                          *(["--start", args.start] if args.start else []),
+                          *(["--port", str(args.port)] if args.port else []),
+                          *(["--url", args.url] if args.url else []),
+                          "--mode", "registries", "--mem-limit", DAST_MEM_LIMIT, "--scan-timeout", str(PENTEST_ROUND_SECONDS))
+    if prepared.returncode:
+        raise SandboxError(f"sandbox.py prepare failed: {tail(prepared.stderr)}")
+    box = Path(json.loads(prepared.stdout)["sandbox"])
+    web = json.loads((box / "settings.json").read_text())["web"]
+    marker = json.loads((box / "sandbox" / "canaries.json").read_text())["input:marker"]
+    (box / "sandbox" / "scan.sh").write_text(pentest_scan(web["seed_url"], marker, script))
+    round_dir = pentest_dir / f"round-{number}"
+    try:
+        ran = sandbox_py("run", str(box))
+        sandbox = json.loads((box / "sandbox-summary.json").read_text()) if (box / "sandbox-summary.json").is_file() else {}
+        scanner_log = box / "logs" / "scanner.log"
+        text = scanner_log.read_text(errors="replace") if scanner_log.is_file() else ""
+        kept = copy_evidence(box / "logs" / "evidence", round_dir / "evidence") if ran.returncode == 0 else 0
+    finally:
+        sandbox_py("clean", str(box))
+    if ran.returncode:
+        reason = ("the target never answered" if ran.returncode == EXIT_TARGET_DID_NOT_ANSWER
+                  else f"sandbox.py run exited {ran.returncode}")
+        print(f"vet: probe round {number} did not run: {reason}", file=sys.stderr)
+        return EXIT_SANDBOX_ERROR
+    (round_dir / "probe.sh").write_text(script)
+    (round_dir / "scanner.log").write_text(text)
+    # Written last: a round exists for the parser only once it ran and its canaries were read.
+    (round_dir / "canaries.json").write_text(json.dumps(dast_canaries(sandbox), indent=2) + "\n")
+    shown = text[-PENTEST_SHOW_CHARS:]
+    print(f"== round {number} of at most {PENTEST_MAX_ROUNDS}: {kept} evidence file(s) in {round_dir / 'evidence'}\n{shown}")
+    return 0
+
+
 def cmd_finish(args) -> int:
     """Read the outputs of PENDING agent checks that now exist, and recompute the verdict with the
     run's own config layers. Safe to repeat."""
@@ -2017,13 +2174,23 @@ def main(argv: list[str] | None = None) -> int:
     dast.add_argument("--target-image", metavar="IMAGE",
                       help="run this container image as the target instead of the run's clone (it starts itself)")
     dast.add_argument("--json", action="store_true", help="print JSON instead of the short summary")
+    pen = sub.add_parser("pentest", help="run one probe round of a run's pending ai-pentest check in the sandbox jail "
+                                          "(this is the go-ahead to run the target's code in Docker)")
+    pen.add_argument("out", help="the folder a run wrote (holds results.json)")
+    pen.add_argument("--script", required=True, metavar="FILE",
+                     help="the probe script: shell that uses probe, $TARGET and $EVID (see the check's prompt)")
+    pen.add_argument("--start", metavar="CMD", help="the command that starts the target as a server")
+    pen.add_argument("--port", type=int, help="the port the target listens on (or give --url)")
+    pen.add_argument("--url", help="the seed URL (default http://target:<port>/)")
+    pen.add_argument("--target-image", metavar="IMAGE", help="run this container image as the target (it starts itself)")
     for sp in (run, fin, box, dast):
         sp.add_argument("--fail-on", choices=[v.value for v in reversed(Verdict)], metavar="VERDICT",
                         help=f"exit {EXIT_FAILED} when the verdict is this or worse "
                              f"({' < '.join(v.value for v in reversed(Verdict))}); default: exit 0")
     args = p.parse_args(argv)
     try:
-        return {"run": cmd_run, "list": cmd_list, "finish": cmd_finish, "sandbox": cmd_sandbox, "dast": cmd_dast}[args.cmd](args)
+        return {"run": cmd_run, "list": cmd_list, "finish": cmd_finish, "sandbox": cmd_sandbox, "dast": cmd_dast,
+                "pentest": cmd_pentest}[args.cmd](args)
     except (ConfigError, FetchError, RunDirError, SandboxError, DastError) as e:
         print(f"vet: {e}", file=sys.stderr)
         return 2

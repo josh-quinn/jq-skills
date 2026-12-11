@@ -43,7 +43,11 @@ cmd, rest = sys.argv[1], sys.argv[2:]
 with here.with_suffix(".log").open("a") as f:
     f.write(json.dumps([cmd, *rest]) + "\\n")
 if cmd == "prepare":
-    box = pathlib.Path(rest[rest.index("--work") + 1]) / "sandbox-1"
+    work = pathlib.Path(rest[rest.index("--work") + 1])
+    n = 1
+    while (work / f"sandbox-{n}").exists():  # the real prepare counts up, one folder per run
+        n += 1
+    box = work / f"sandbox-{n}"
     (box / "sandbox").mkdir(parents=True)
     port = int(rest[rest.index("--port") + 1]) if "--port" in rest else 8000
     (box / "sandbox" / "canaries.json").write_text(json.dumps({"input:marker": "marker-fake"}))
@@ -67,6 +71,9 @@ elif cmd == "run":
         (box / "logs" / "zap-plus.json").write_text(here.with_suffix(".zap-plus.json").read_text())
     if here.with_suffix(".scanner.log").exists():
         (box / "logs" / "scanner.log").write_text(here.with_suffix(".scanner.log").read_text())
+    if here.with_name(here.stem + ".evidence").is_dir():  # what a probe script saved under /logs/evidence
+        import shutil
+        shutil.copytree(here.with_name(here.stem + ".evidence"), box / "logs" / "evidence")
     sys.exit(int(here.with_suffix(".exit").read_text()) if here.with_suffix(".exit").exists() else 0)
 """
 
