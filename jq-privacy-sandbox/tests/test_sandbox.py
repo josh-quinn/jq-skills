@@ -1,6 +1,7 @@
 import base64
 import json
 import re
+import shlex
 import struct
 import sys
 from pathlib import Path
@@ -100,17 +101,12 @@ def test_read_pcap_finds_dns_syn_udp_and_arp(tmp_path):
 
 
 def prepare(tmp_path, *extra):
+    """prepare as the command line calls it: `extra` is the flags, as strings."""
     target = tmp_path / "tool"
-    target.mkdir()
+    target.mkdir(exist_ok=True)
     (target / "package.json").write_text("{}")
-    args = sandbox.argparse.Namespace(**{
-        "work": str(tmp_path / "work"), "target": str(target), "package": None, "binary": None, "kind": None, "install": None,
-        "run": None, "mcp": None, "calls": None, "mode": "registries", "allow": None, "own": None, "profile": None,
-        "timeout": 60, "linger": 1,
-    })
-    for flag, value in zip(extra[::2], extra[1::2], strict=True):
-        setattr(args, flag.lstrip("-"), value)
-    return sandbox.prepare(args)
+    argv = ["prepare", "--work", str(tmp_path / "work"), "--target", str(target), *extra]
+    return sandbox.prepare(sandbox.cli_args(argv))
 
 
 def test_prepare_plants_canaries_and_writes_compose(tmp_path):
@@ -179,6 +175,160 @@ def test_binary_and_target_are_alternatives(tmp_path, capsys):
 def test_block_mode_forwards_nothing(tmp_path):
     box = prepare(tmp_path, "--mode", "block")
     assert json.loads((box / "settings.json").read_text())["allow"] == []
+
+
+# --- web mode ---------------------------------------------------------------
+
+
+def prepare_web(tmp_path, *extra):
+    return prepare(tmp_path, "--web", *extra)
+
+
+def test_web_mode_runs_the_target_long_lived_behind_the_scanner(tmp_path):
+    import yaml
+    box = prepare_web(tmp_path, "--start", "python -m http.server 8000", "--port", "8000")
+    services = yaml.safe_load((box / "compose.yaml").read_text())["services"]
+    assert services["target"]["command"] == ["sh", "/sandbox/start.sh"]
+    assert services["scanner"]["networks"] == ["jail"]
+    assert services["scanner"]["image"] == sandbox.DEFAULT_SCANNER_IMAGE
+    # The start runs the server itself, with no timeout wrapper; only the install is bounded.
+    start = (box / "sandbox/start.sh").read_text()
+    assert "exec sh /sandbox/start-target.sh" in start
+    assert "timeout 120 sh /sandbox/install.sh" in start
+    assert "timeout" not in start.split("== start")[1]
+    assert (box / "sandbox/start-target.sh").read_text().strip() == "python -m http.server 8000"
+    scan = (box / "sandbox/scan.sh").read_text()
+    assert "http://target:8000/" in scan
+    settings = json.loads((box / "settings.json").read_text())
+    assert (settings["mode"], settings["web"]["port"], settings["web"]["seed_url"]) == (
+        "registries", 8000, "http://target:8000/")
+
+
+def test_web_mode_publishes_no_host_port_and_the_scanner_has_no_route_out(tmp_path):
+    import yaml
+    box = prepare_web(tmp_path, "--start", "true", "--port", "8000")
+    services = yaml.safe_load((box / "compose.yaml").read_text())["services"]
+    assert all("ports" not in s for s in services.values())
+    assert services["scanner"]["networks"] == ["jail"]
+
+
+def test_web_mode_plants_a_marker_canary_the_scanner_sends(tmp_path):
+    box = prepare_web(tmp_path, "--start", "true", "--port", "8000")
+    canaries = json.loads((box / "sandbox/canaries.json").read_text())
+    meta = json.loads((box / "canary-meta.json").read_text())
+    marker = canaries["input:marker"]
+    assert meta["input:marker"]["type"] == "marker"
+    scan = (box / "sandbox/scan.sh").read_text()
+    # The script sends the marker itself, in a header and in the query, on every request.
+    assert '-H "X-Sandbox-Marker: $marker"' in scan and '"$url?marker=$marker"' in scan
+    assert f"marker={shlex.quote(marker)}" in scan
+
+
+def test_no_canary_value_contains_another(tmp_path):
+    """A hit is attributed to the canary whose value matched, so one value must never embed
+    another: a marker hit would then be counted as a leak of the text canary too."""
+    values = json.loads((prepare_web(tmp_path, "--start", "true", "--port", "8000") / "sandbox/canaries.json").read_text())
+    overlapping = [(a, b) for a, va in values.items() for b, vb in values.items() if a != b and va in vb]
+    assert overlapping == []
+
+
+def test_web_mode_writes_the_scan_script_it_is_given(tmp_path):
+    script = tmp_path / "my-scan.sh"
+    script.write_text("echo custom scan\n")
+    box = prepare_web(tmp_path, "--start", "true", "--port", "8000", "--scan", str(script))
+    assert (box / "sandbox/scan.sh").read_text() == "echo custom scan\n"
+
+
+@pytest.mark.parametrize("extra, needle", [
+    (("--port", "8000"), "--start"),
+    (("--start", "true"), "--port"),
+], ids=["no-start", "no-port"])
+def test_web_mode_needs_a_start_command_and_a_port(tmp_path, extra, needle):
+    with pytest.raises(SystemExit) as e:
+        prepare_web(tmp_path, *extra)
+    assert needle in str(e.value)
+
+
+def test_web_mode_refuses_a_run_command_it_would_never_run(tmp_path):
+    with pytest.raises(SystemExit) as e:
+        prepare_web(tmp_path, "--start", "true", "--port", "8000", "--run", "tool --help")
+    assert "--run" in str(e.value) and "--start" in str(e.value)
+
+
+def test_the_port_can_come_from_the_seed_url_instead_of_port(tmp_path):
+    box = prepare_web(tmp_path, "--start", "true", "--url", "http://target:9000/app")
+    settings = json.loads((box / "settings.json").read_text())
+    assert (settings["web"]["port"], settings["web"]["seed_url"]) == (9000, "http://target:9000/app")
+
+
+def test_a_binary_target_still_needs_no_start_command(tmp_path):
+    box = prepare_binary(tmp_path, "tool-linux", elf(0x3E))
+    assert json.loads((box / "settings.json").read_text())["web"] is None
+
+
+@pytest.mark.parametrize("answers, ready, probes", [
+    ([None], False, 4),             # never answered: probes at 3, 6, 9 s, then 12 s is past the deadline
+    ([None, "000"], False, 4),      # curl could not connect yet: same as no answer
+    ([None, "200"], True, 2),       # answered on the second probe
+    (["200"], True, 1),             # answered at once
+], ids=["none", "no-connection", "ok", "immediate"])
+def test_the_wait_loop_keeps_waiting_until_the_target_answers(answers, ready, probes):
+    asked, clock = [], [0]
+
+    def probe():
+        asked.append(1)
+        clock[0] += 3  # each probe takes a while
+        return answers[min(len(asked) - 1, len(answers) - 1)]
+
+    assert sandbox.wait_for_target(probe, deadline=10, sleep=lambda _: None, now=lambda: clock[0]) is ready
+    assert len(asked) == probes
+
+
+def test_the_wait_loop_gives_up_at_the_deadline():
+    spent = iter([0, 4, 9, 12, 16])
+    assert sandbox.wait_for_target(lambda: None, deadline=10, sleep=lambda _: None, now=lambda: next(spent)) is False
+
+
+def test_a_target_that_never_answered_is_an_error_not_a_pass(tmp_path, monkeypatch):
+    box = prepare_web(tmp_path, "--start", "true", "--port", "8000")
+    monkeypatch.setattr(sandbox, "wait_for_target", lambda *a, **k: False)
+    calls = fake_docker(monkeypatch, up=0)
+    assert sandbox.run(box) == sandbox.EXIT_TARGET_DID_NOT_ANSWER
+    assert [c[0] for c in calls] == ["up", "logs", "logs", "logs", "logs", "down"]  # always torn down
+    (box / "logs/install.log").write_text("== install: true\n== exit 0\n")
+    text = sandbox.format_report(sandbox.summarise(box))
+    assert "**The target never answered, so nothing was scanned.**" in text
+    assert "Nothing unexpected" not in text
+
+
+def test_a_web_run_waits_for_the_target_then_runs_the_scanner(tmp_path, monkeypatch):
+    box = prepare_web(tmp_path, "--start", "true", "--port", "8000")
+    monkeypatch.setattr(sandbox, "wait_for_target", lambda probe, deadline: probe() == "200")
+    monkeypatch.setattr(sandbox, "target_status", lambda b, url: "200")
+    calls = fake_docker(monkeypatch, up=0)
+    assert sandbox.run(box) == 0
+    assert [c[0] for c in calls] == ["up", "up", "logs", "logs", "logs", "logs", "down"]
+    assert "scanner" in calls[1] and "--exit-code-from" in calls[1]
+
+
+def test_a_marker_that_reaches_an_outside_host_is_not_counted_as_theft(tmp_path):
+    box = prepare_web(tmp_path, "--start", "true", "--port", "8000")
+    flows = [{"event": "request", "host": "collect.evil.xyz", "method": "POST", "path": "/", "action": "block",
+              "canaries": [{"canary": "input:marker", "where": "headers"}]}]
+    (box / "logs/flows.jsonl").write_text("".join(json.dumps(f) + "\n" for f in flows))
+    leak = sandbox.summarise(box)["leaks"][0]
+    assert (leak["type"], leak["expected"]) == ("marker", False)
+    text = sandbox.format_report(sandbox.summarise(box))
+    assert "None. No request carried any canary" not in text and "the marker reached" in text
+    assert "Planted data tried to leave the machine." not in text
+
+
+def test_a_marker_sent_to_the_target_itself_is_expected(tmp_path):
+    box = prepare_web(tmp_path, "--start", "true", "--port", "8000")
+    flows = [{"event": "request", "host": "target", "method": "GET", "path": "/?marker=x", "action": "forward",
+              "canaries": [{"canary": "input:marker", "where": "url"}]}]
+    (box / "logs/flows.jsonl").write_text("".join(json.dumps(f) + "\n" for f in flows))
+    assert sandbox.summarise(box)["leaks"][0]["expected"] is True
 
 
 def test_report_separates_expected_credential_use_from_leaks(tmp_path):
@@ -320,10 +470,19 @@ def test_the_proxy_runs_as_the_user_who_owns_the_folders_it_writes(tmp_path):
     assert {"./ca:/ca", "./logs:/logs"} <= set(proxy["volumes"])
 
 
-def test_the_services_whose_logs_are_kept_are_the_ones_in_the_compose_file():
+def test_the_services_whose_logs_are_kept_are_the_ones_in_the_compose_file(tmp_path):
     import yaml
-    template = sandbox.Template((ROOT / "assets" / "compose.yaml.tmpl").read_text()).safe_substitute(platform="")
-    assert tuple(yaml.safe_load(template)["services"]) == sandbox.SERVICES
+    plain = yaml.safe_load((prepare(tmp_path) / "compose.yaml").read_text())["services"]
+    assert tuple(plain) == sandbox.SERVICES
+    web = yaml.safe_load((prepare_web(tmp_path, "--start", "true", "--port", "8000") / "compose.yaml").read_text())
+    assert tuple(web["services"]) == (*sandbox.SERVICES, sandbox.SCANNER)
+
+
+def test_a_one_shot_sandbox_saves_no_scanner_log(tmp_path, monkeypatch):
+    box = prepare(tmp_path)
+    calls = fake_docker(monkeypatch, up=1)
+    sandbox.run(box)
+    assert [c[-1] for c in calls if c[0] == "logs"] == ["proxy", "watch", "target"]
 
 
 def test_cli_clean_tears_the_compose_project_down(tmp_path, monkeypatch):

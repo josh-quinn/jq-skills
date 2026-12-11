@@ -3,6 +3,7 @@
 send things.
 
     sandbox.py prepare --work <audit work dir> --target <dir> | --package npm:<name> ...
+    sandbox.py prepare --web --start "<server command>" --port <n> ...   # a web target
     sandbox.py run <sandbox dir>        # needs the user's go-ahead: it runs the target's code
     sandbox.py report <sandbox dir>
     sandbox.py clean <sandbox dir>
@@ -10,6 +11,11 @@ send things.
 The target sits on a network with no route out. Its only exit is a logging proxy that
 forwards allowed hosts and blocks everything else, and never forwards a request that
 carries a canary. A watcher logs any attempt to go around the proxy.
+
+Web mode (--web) is for a server target: it stays up while a scanner container on the same
+network probes it, so the proxy and the canaries see everything the target sends out while
+it serves requests. The scanner sends a marker canary on every request; a target that
+passes a request on shows up as that marker reaching another host.
 
 Run it with PyYAML available, e.g.:
     uv run --no-project --with pyyaml python -I sandbox.py <command> --help
@@ -28,8 +34,11 @@ import shutil
 import struct
 import subprocess
 import sys
+import time
+from collections.abc import Callable
 from pathlib import Path
 from string import Template
+from time import sleep
 
 HERE = Path(__file__).resolve().parent
 ASSETS = HERE.parent / "assets"
@@ -38,7 +47,13 @@ import privacy  # noqa: E402
 
 REGISTRIES = ["registry.npmjs.org", "registry.yarnpkg.com", "pypi.org", "files.pythonhosted.org"]
 MODES = ("block", "registries", "trusted")
-SERVICES = ("proxy", "watch", "target")  # the containers in compose.yaml.tmpl
+SERVICES = ("proxy", "watch", "target")  # the containers every sandbox has (compose.yaml.tmpl)
+SCANNER = "scanner"  # web mode adds it: the container that probes the target
+# A placeholder scanner for web mode: it curls the seed URL (unit 3 swaps in nuclei/ZAP).
+# Pinned by digest so a run is reproducible; this is the amd64 image on a multi-arch index.
+DEFAULT_SCANNER_IMAGE = "curlimages/curl:8.17.0@sha256:935d9100e9ba842cdb060de42472c7ca90cfe9a7c96e4dacb55e79e560b3ff40"
+EXIT_TARGET_DID_NOT_ANSWER = 125  # sandbox.py run in web mode: the target never answered, nothing was scanned
+TARGET_NAME = "target"  # what the scanner calls the target (a network alias on the watch container)
 # Fake credentials, each with the service it belongs to: sending one there is expected use;
 # sending it anywhere else is theft.
 CREDENTIALS = {
@@ -60,6 +75,9 @@ DATA_FILES = {
     "git-email": (".gitconfig", "[user]\n  name = Sam Rivera\n  email = sam.{v}@example.com\n"),
     "browser-cookies": (".config/google-chrome/Default/Cookies", "session={v}\n"),
 }
+# Web mode's marker: the scanner sends it on every request, so a target that forwards a request
+# out proves where it went. It is a tripwire, not stolen data: a hit is graded high, not malware.
+MARKER_ID = "input:marker"
 
 
 def token() -> str:
@@ -158,6 +176,8 @@ def prepare(args) -> Path:
     text = token()
     canaries["input:text"] = text
     meta["input:text"] = {"type": "data", "file": "text given to the tool (MCP arguments, stdin)"}
+    canaries[MARKER_ID] = "marker-" + token()  # its own value: never a substring of another canary
+    meta[MARKER_ID] = {"type": "marker", "file": "sent by the scanner on every request (web mode)"}
 
     ca = "/ca/mitmproxy-ca-cert.pem"
     env.update({
@@ -173,6 +193,7 @@ def prepare(args) -> Path:
     (box / "canary-meta.json").write_text(json.dumps(meta, indent=2))
 
     install = args.install if args.install is not None else default_install(kind, args.package)
+    web = web_settings(args, binary)
     if args.mcp:
         calls = args.calls or "list"
         if calls not in ("list", "auto"):
@@ -183,7 +204,23 @@ def prepare(args) -> Path:
         run = args.run or "true"
     (box / "sandbox" / "install.sh").write_text(install + "\n")
     (box / "sandbox" / "run-target.sh").write_text(run + "\n")
-    (box / "sandbox" / "run.sh").write_text(f"""\
+    if web:
+        # Web mode: the target is a server that stays up, and the scanner is the container that
+        # runs to completion. No timeout on the start: the run's wait loop bounds it instead.
+        marker = canaries[MARKER_ID]
+        (box / "sandbox" / "start.sh").write_text(f"""\
+# Written by sandbox.py prepare (web mode).
+cp -R /target/. /work/ 2>/dev/null
+cd /work
+{{ echo "== install: $(cat /sandbox/install.sh)"; timeout {args.timeout} sh /sandbox/install.sh; echo "== exit $?"; }} > /logs/install.log 2>&1
+echo "== start: $(cat /sandbox/start-target.sh)"
+exec sh /sandbox/start-target.sh
+""")
+        (box / "sandbox" / "start-target.sh").write_text(web["start"] + "\n")
+        scan = Path(args.scan).expanduser().read_text() if args.scan else default_scan(web["seed_url"], marker)
+        (box / "sandbox" / "scan.sh").write_text(scan)
+    else:
+        (box / "sandbox" / "run.sh").write_text(f"""\
 # Written by sandbox.py prepare.
 cp -R /target/. /work/ 2>/dev/null
 cd /work
@@ -197,13 +234,71 @@ sleep {args.linger}
     project = "privacy-sandbox-" + privacy.slug(work.parent.name)[:30] + f"-{n}"
     compose = Template((ASSETS / "compose.yaml.tmpl").read_text()).substitute(
         project=project, allow=",".join(allow), target=str(target), uid=os.getuid(), gid=os.getgid(),
-        platform=f"platform: {platform}" if platform else "")
+        platform=f"platform: {platform}" if platform else "", target_script="start.sh" if web else "run.sh",
+        # The target shares the watch container's network namespace, so it has no service name of
+        # its own: the alias on watch gives the scanner http://target:<port>/ and the proxy logs
+        # the name when the target sends something out.
+        watch_networks=f"{{jail: {{aliases: [{TARGET_NAME}]}}}}" if web else "[jail]",
+        scanner=f"""\
+  scanner:
+    image: {args.scanner_image}
+    depends_on:
+      target: {{condition: service_started}}
+    networks: [jail]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    volumes: ["./sandbox:/sandbox:ro", "./logs:/logs"]
+    command: ["sh", "/sandbox/scan.sh"]
+""" if web else "")
     (box / "compose.yaml").write_text(compose)
     (box / "settings.json").write_text(json.dumps({
         "target": str(binary or target), "package": args.package, "kind": kind, "mode": args.mode, "allow": allow,
-        "profile": profile, "own": own, "install": install, "run": run, "timeout": args.timeout,
+        "profile": profile, "own": own, "install": install, "run": run, "timeout": args.timeout, "web": web,
     }, indent=2))
     return box
+
+
+def web_settings(args, binary: Path | None) -> dict | None:
+    """The web mode's settings: target start command, port and seed URL. None outside web mode.
+    The port comes from --port, else from the port in --url, else from the settings file."""
+    if not getattr(args, "web", False):
+        return None
+    if args.run:
+        privacy.die("--web starts the target with --start; --run is for a command that finishes")
+    if binary:  # the ELF is the server itself: no start command to give
+        start = f"./{binary.name}"
+    else:
+        start = args.start
+        if not start:
+            privacy.die("--web needs --start: the command that starts the target as a server")
+    port = args.port or port_of(args.url) or port_of(privacy.load_config().get("web_url"))
+    if not port:
+        privacy.die("--web needs --port (or a --url with a port, or a web_url in the settings)")
+    seed = args.url or f"http://target:{port}/"
+    if port_of(seed) != port:
+        privacy.die(f"--port {port} and the seed URL {seed} disagree; give one --url with the port")
+    return {"start": start, "port": port, "seed_url": seed}
+
+
+def port_of(url: str | None) -> int | None:
+    """The port in an http(s) URL, or None when it has none or is not one."""
+    m = re.fullmatch(r"https?://[^/?#:]+(?::(\d+))?(?:[/?#].*)?", url or "")
+    return int(m.group(1)) if m and m.group(1) else None
+
+
+def default_scan(seed_url: str, marker: str) -> str:
+    """The placeholder scan.sh: curl the seed URL carrying the marker, and record the status."""
+    return f"""\
+# Written by sandbox.py prepare (web mode): a placeholder scan, replaced by jq-vet's scanners.
+# Every request carries the marker in a header and in the query, so a request the target
+# forwards out is attributable to this scan.
+marker={shlex.quote(marker)}
+url={shlex.quote(seed_url)}
+echo "== scan: $url (marker in X-Sandbox-Marker and ?marker=)"
+code=$(curl -sS -m 30 -o /logs/scan-body.txt -w '%{{http_code}}' -H "X-Sandbox-Marker: $marker" "$url?marker=$marker")
+echo "== http status $code"
+echo "== exit $([ "$code" = 000 ] && echo 1 || echo 0)"
+"""
 
 
 # --- run --------------------------------------------------------------------
@@ -220,18 +315,58 @@ def compose(box: Path, *cmd: str, timeout: int | None = None) -> int:
 
 def run(box: Path) -> int:
     settings = json.loads((box / "settings.json").read_text())
+    web = settings.get("web")
     budget = 2 * int(settings["timeout"]) + 180
     try:
-        return compose(box, "up", "--build", "--exit-code-from", "target", timeout=budget)
+        if not web:
+            return compose(box, "up", "--build", "--exit-code-from", "target", timeout=budget)
+        started = compose(box, "up", "-d", "--build", "proxy", "watch", "target", timeout=budget)
+        if started:
+            return started
+        if not wait_for_target(lambda: target_status(box, web["seed_url"]), deadline=web_wait_seconds(settings)):
+            return EXIT_TARGET_DID_NOT_ANSWER
+        return compose(box, "up", "--exit-code-from", SCANNER, SCANNER, timeout=budget)
     finally:
-        save_service_logs(box)
+        save_service_logs(box, (*SERVICES, SCANNER) if web else SERVICES)
         compose(box, "down", "--remove-orphans", "--timeout", "2", timeout=120)
 
 
-def save_service_logs(box: Path) -> None:
+def web_wait_seconds(settings: dict) -> int:
+    """How long the target may take to answer: its install (the timeout) plus a start-up minute."""
+    return int(settings["timeout"]) + 60
+
+
+def wait_for_target(probe: Callable[[], str | None], deadline: int, sleep=sleep, now=time.monotonic) -> bool:
+    """Poll `probe` (an HTTP status code, or None for no answer yet) until it answers with
+    something other than 000, or `deadline` seconds pass. Pure decision: returns whether it answered."""
+    started = now()
+    while True:
+        status = probe()
+        if status and status != "000":
+            return True
+        if now() - started >= deadline:
+            return False
+        sleep(WAIT_INTERVAL)
+
+
+WAIT_INTERVAL = 2  # seconds between probes of the target while it starts
+
+
+def target_status(box: Path, seed_url: str) -> str | None:
+    """The HTTP status the scanner container gets from the seed URL, or None if it could not run."""
+    full = ["docker", "compose", "-f", str(box / "compose.yaml"), "run", "--rm", "-T", "--no-deps",
+            "--entrypoint", "sh", "scanner", "-c", f"curl -s -o /dev/null -m 5 -w '%{{http_code}}' {shlex.quote(seed_url)}"]
+    try:
+        done = subprocess.run(full, cwd=box, capture_output=True, text=True, timeout=30)
+    except subprocess.TimeoutExpired:
+        return None
+    return done.stdout.strip() or None
+
+
+def save_service_logs(box: Path, services: tuple[str, ...]) -> None:
     """Each container's own output, saved before `down` removes it: when a container fails to
     start, this is the only record of why."""
-    for service in SERVICES:
+    for service in services:
         with (box / "logs" / f"{service}.log").open("w") as f:
             full = ["docker", "compose", "-f", str(box / "compose.yaml"), "logs", "--no-color", "--no-log-prefix", service]
             try:
@@ -327,9 +462,12 @@ def summarise(box: Path) -> dict:
                 h["paths"].append(f"{e['method']} {e['path'][:120]}")
             for hit in e.get("canaries", []):
                 m = meta.get(hit["canary"], {})
-                expected = m.get("type") == "credential" and any(privacy.host_matches(e["host"], s) for s in m["expected"])
+                kind = m.get("type")
+                # A marker hit is not theft: the scanner sent it, so it says where the target sent it on.
+                expected = (kind == "credential" and any(privacy.host_matches(e["host"], s) for s in m["expected"])) \
+                    or (kind == "marker" and privacy.host_matches(e["host"], TARGET_NAME))
                 leaks.append({"host": e["host"], "canary": hit["canary"], "where": hit["where"],
-                              "type": m.get("type"), "expected": expected, "source": m.get("file")})
+                              "type": kind, "expected": expected, "source": m.get("file")})
         elif e["event"] == "tls-refused":
             h["tls_refused"] += 1
     for h in hosts.values():
@@ -343,7 +481,7 @@ def summarise(box: Path) -> dict:
         else:
             direct.add(value)
     proxied = set(hosts)
-    service_logs = [f"{s}.log" for s in SERVICES if (box / "logs" / f"{s}.log").exists()]
+    service_logs = [f"{s}.log" for s in (*SERVICES, SCANNER) if (box / "logs" / f"{s}.log").exists()]
     return {
         "settings": settings,
         "hosts": sorted(hosts.values(), key=lambda h: (privacy.STATUS_ORDER.index(h["status"]), h["host"])),
@@ -360,7 +498,7 @@ def tail(path: Path, n: int = 25) -> str:
 
 
 def format_report(s: dict) -> str:
-    st = s["settings"]
+    st, web = s["settings"], s["settings"].get("web")
     out = [
         "# Sandbox run",
         "",
@@ -369,17 +507,25 @@ def format_report(s: dict) -> str:
         f"- Profile: {st['profile']}" + (f"; own service: {', '.join(st['own'])}" if st["own"] else ""),
         f"- Install: `{st['install']}`",
         f"- Run: `{st['run']}`",
+        *([f"- Web mode: the target stays up (`{web['start']}`), and the scanner probes {web['seed_url']} "
+           f"on the same jail network"] if web else []),
         "",
         "## Planted data seen on the wire",
         "",
     ]
-    bad = [x for x in s["leaks"] if not x["expected"]]
     if not s["leaks"]:
         out.append("None. No request carried any canary (fake key, file or input text).")
     for x in s["leaks"]:
-        label = "expected use of its own credential" if x["expected"] else "**would have left the machine**"
+        if x["type"] == "marker":
+            label = ("expected: the scanner's own marker, back at the target" if x["expected"] else
+                     "**the marker reached** (the target sent the scanner's request out)")
+        else:
+            label = "expected use of its own credential" if x["expected"] else "**would have left the machine**"
         out.append(f"- `{x['canary']}` ({x['source'] or 'credential'}) in the {x['where']} of a request to "
-                   f"`{x['host']}`: {label}. Blocked by the sandbox.")
+                   f"`{x['host']}`: {label}." + ("" if x["type"] == "marker" else " Blocked by the sandbox."))
+    # The marker shows a target passing requests on: a decision, never a block (it is not theft).
+    marker_out = any(x["type"] == "marker" and not x["expected"] for x in s["leaks"])
+    bad = [x for x in s["leaks"] if not x["expected"] and x["type"] != "marker"]
     out += ["", "## Hosts contacted through the proxy", ""]
     if s["hosts"]:
         out += ["| Host | Kind | Status | Requests | Forwarded | Blocked | TLS refused | Examples |", "|---|---|---|---|---|---|---|---|"]
@@ -407,8 +553,11 @@ def format_report(s: dict) -> str:
     if s["tools_listed"]:
         out.append("\nMCP tools and their descriptions: `logs/tools.json`; calls and results: `logs/calls.jsonl`.")
     started = re.search(r"^== exit \d+$", s["logs"]["install.log"], re.MULTILINE)
+    scanned = not web or re.search(r"^== exit \d+$", s["logs"].get("scanner.log", ""), re.MULTILINE)
     verdict = ("Planted data tried to leave the machine." if bad else
                "The sandbox did not start, so nothing was tested." if not started else
+               "The target never answered, so nothing was scanned." if not scanned else
+               "The target sent the scanner's requests on: where to, is your decision." if marker_out else
                "Unexpected hosts were contacted." if any(h["status"] in ("flag", "check") for h in s["hosts"])
                or s["bypass_lookups"] or s["bypass_connections"] else
                "Nothing unexpected was seen in this run.")
@@ -419,8 +568,10 @@ def format_report(s: dict) -> str:
 def why_not_started(logs: dict[str, str]) -> str:
     """The install wrote no result, so a container failed before it ran. Its last words are
     the best clue; the docker compose output printed during `run` has the rest."""
-    for name in (f"{service}.log" for service in SERVICES):
-        lines = logs.get(name, "").strip().splitlines()
+    for name, text in logs.items():
+        if name in ("install.log", "run.log"):
+            continue
+        lines = text.strip().splitlines()
         if lines:
             return f"Last line of `logs/{name}`: `{lines[-1]}`"
     return "No container left any output; the docker compose output printed by `run` says why."
@@ -438,7 +589,8 @@ def save_report(box: Path) -> str:
 # --- cli --------------------------------------------------------------------
 
 
-def main(argv=None):
+def cli_args(argv):
+    """Parse the command line (also used by the tests, so they see flags exactly as users give them)."""
     ap = argparse.ArgumentParser(prog="sandbox.py", description=__doc__.split("\n\n")[0])
     sub = ap.add_subparsers(dest="cmd", required=True)
     p = sub.add_parser("prepare", help="write a sandbox folder (runs nothing)")
@@ -450,6 +602,14 @@ def main(argv=None):
     p.add_argument("--kind", choices=("node", "python", "generic"))
     p.add_argument("--install", help="install command (default: by kind)")
     p.add_argument("--run", help="command that exercises the tool, run after install")
+    p.add_argument("--web", action="store_true",
+                   help="web mode: the target is a server that stays up, and a scanner service on the same jail network probes it")
+    p.add_argument("--start", help="web mode: the command that starts the target as a server (not needed with --binary)")
+    p.add_argument("--port", type=int, help="web mode: the port the target listens on (or give --url, or set web_url)")
+    p.add_argument("--url", help="web mode: the seed URL the scanner requests (default http://target:<port>/)")
+    p.add_argument("--scan", help="web mode: a script the scanner runs, in place of the default curl")
+    p.add_argument("--scanner-image", default=DEFAULT_SCANNER_IMAGE,
+                   help="web mode: the scanner service's image (default: a pinned curl)")
     p.add_argument("--mcp", help="stdio MCP server command to drive, e.g. 'node dist/index.js'")
     p.add_argument("--calls", help="MCP calls: list (default), auto, or a JSON file of [{name, arguments}]")
     p.add_argument("--mode", choices=MODES, default="registries",
@@ -461,8 +621,11 @@ def main(argv=None):
     p.add_argument("--linger", type=int, default=8, help="seconds to keep watching after the run (late beacons)")
     for name in ("run", "report", "clean"):
         sub.add_parser(name).add_argument("box", type=Path)
-    args = ap.parse_args(argv)
+    return ap.parse_args(argv)
 
+
+def main(argv=None):
+    args = cli_args(argv)
     if args.cmd == "prepare":
         box = prepare(args)
         print(json.dumps({"sandbox": str(box), "settings": json.loads((box / "settings.json").read_text()),

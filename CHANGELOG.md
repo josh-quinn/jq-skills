@@ -22,6 +22,11 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Versions follow [SemVer
   schema), and `deep` adds a `sandbox` check (jq-privacy-sandbox in Docker, asked for every
   time) ([ADR 0007](docs/adr/0007-run-the-privacy-audit-and-sandbox-as-jq-vet-agent-checks.md)).
 - `jq-privacy-sandbox` writes `sandbox-summary.json` beside `sandbox-report.md`.
+- `jq-privacy-sandbox` web mode: `prepare --web --start "<server command>" --port <n>` keeps the
+  target up while a scanner container on the same jail network probes it, so the proxy and the
+  canaries watch a server target while it serves requests. Nothing is published to the host, the
+  scanner sends a marker canary on every request, and `run` waits for the target to answer
+  (bounded), then always tears down. A target that never answers is an error, not a pass.
 - `jq-vet` on GitHub: `ci/vet.yml` is a hardened `workflow_dispatch` workflow that vets a repository
   URL on a throwaway runner and returns the report as an artifact. `ci/setup-vet-repo.sh` pushes it
   to a private repository, and a test checks the template's hardening rules

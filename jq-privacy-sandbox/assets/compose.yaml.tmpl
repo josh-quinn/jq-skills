@@ -37,7 +37,7 @@ services:
       tcpdump -i any -n -U -s 512 -w /logs/capture.pcap 'not port 8080' 2>/logs/tcpdump.err"
     cap_add: [NET_RAW, NET_ADMIN]
     volumes: ["./logs:/logs"]
-    networks: [jail]
+    networks: ${watch_networks}
   target:
     build: {context: ., dockerfile: Dockerfile}
     image: privacy-sandbox-target:1
@@ -59,4 +59,5 @@ services:
       - "./sandbox:/sandbox:ro"
       - "./home:/root"
       - "./logs:/logs"
-    command: ["sh", "/sandbox/run.sh"]
+    command: ["sh", "/sandbox/${target_script}"]
+${scanner}

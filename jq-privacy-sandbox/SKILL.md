@@ -43,6 +43,8 @@ SB="uv run --no-project --with pyyaml python -I <this skill's directory>/scripts
    ```sh
    $SB prepare --work <work_dir> --target <source dir>    # or --package npm:<name>@<ver> / pypi:<name>==<ver>
                [--run "<command>"]                        # after install, e.g. "node dist/cli.js import ~/Documents/meeting-notes"
+               [--web --start "<server command>" --port <n> [--url http://target:<n>/] [--scan <script>]
+                      [--scanner-image <image>]]         # a web target and what probes it
                [--mcp "<server command>" --calls list|auto|calls.json]
                [--mode registries|block|trusted] [--own slack.com] [--allow host,...]
                [--timeout 120] [--linger 8]
@@ -53,6 +55,15 @@ SB="uv run --no-project --with pyyaml python -I <this skill's directory>/scripts
      `--run "./<file name> --help"`. The container runs on the platform the ELF header
      names (linux/amd64 or linux/arm64), emulated when the host's CPU differs. A macOS or
      Windows binary is refused: the sandbox is a Linux container.
+   - `--web` is for a target that is a server, such as a web app being scanned: `--start`
+     runs after the install and the target stays up, while a `scanner` container on the
+     same jail network (no route out) probes `http://target:<port>/` and writes
+     `logs/scanner.log`. Nothing is published to the host. The scanner runs `scan.sh`: the
+     `--scan` script if given, else a curl of the seed URL that sends a marker canary in a
+     header and in the query. A marker arriving at any other host means the target passed
+     the request on (high, your decision, never a block). The port comes from `--port`,
+     `--url` or the `web_url` setting. `run` waits for the target to answer before
+     scanning, gives up after `--timeout` plus a minute, and always tears down.
    - `--mode registries` (default) lets the install reach npm and PyPI only. `block`
      forwards nothing (use it when the code is already installed or copied in).
      `trusted` also forwards the profile's trusted domains and `--own`; useful to see
