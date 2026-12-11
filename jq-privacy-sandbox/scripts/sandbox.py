@@ -175,34 +175,41 @@ def exposed_port(folder: Path) -> int | None:
     return None
 
 
-def build_script(tag: str, mem: str, timeout: int) -> str:
+def build_script(tag: str, mem: str, timeout: int, network: str) -> str:
     """build.sh: the target's Dockerfile built by the sandbox's docker daemon, under the
     limits and with nothing of the host given to it.
 
-    `--network none` is the build's network. With the default BuildKit driver that is the
-    only jailed mode (a RUN step otherwise gets the daemon's own network, not the caller's
-    jail: .audit/buildkit-proto.md), so a RUN step can reach neither the host nor the proxy
-    in the jail. The proxy build args still serve the daemon-side base-image pull and any
-    Dockerfile that goes through the proxy by name where a builder allows it. No --secret,
-    no --ssh, no extra build context and an empty DOCKER_CONFIG: a Dockerfile cannot read
-    the host's registry login or any forwarded agent. The context is the copy mounted at
-    /target, never a path from the Dockerfile.
+    The build uses the legacy builder (`DOCKER_BUILDKIT=0`) because it is the one that puts a
+    RUN step on a named network: here the jail, which has no route out. The way out is the
+    build-phase proxy (`buildproxy`), which relays an allowed registry's TLS untouched (a RUN
+    step has no copy of the proxy's CA) and blocks every other host. A RUN step that ignores
+    the proxy variables finds no route and no DNS. The legacy builder cannot run BuildKit-only
+    syntax (`RUN --mount`, heredocs): such a build fails and is reported, never retried on a
+    wider network (ADR 0013, which supersedes the `--network none` of ADR 0011). No --secret,
+    no --ssh, no extra build context and an empty DOCKER_CONFIG: a Dockerfile cannot read the
+    host's registry login or any forwarded agent. The context is the copy mounted at /target,
+    never a path from the Dockerfile.
     """
+    proxy = "http://buildproxy:8080"
     return f"""\
 #!/bin/sh
 # Written by sandbox.py prepare (a Dockerfile target).
 cd /build
 context=$(readlink -f /target)
 {{
-  echo "== build: docker build --resource memory={mem} (timeout {timeout}) of $context"
-  DOCKER_CONFIG=/build/empty timeout {timeout} docker build --progress plain \\
-    --resource memory={mem} --network none \\
-    --build-arg HTTP_PROXY=http://proxy:8080 --build-arg HTTPS_PROXY=http://proxy:8080 \\
-    --build-arg http_proxy=http://proxy:8080 --build-arg https_proxy=http://proxy:8080 \\
+  echo "== build: legacy builder on {network} via buildproxy, --memory {mem} (timeout {timeout}) of $context"
+  DOCKER_BUILDKIT=0 DOCKER_CONFIG=/build/empty timeout {timeout} docker build \\
+    --memory {mem} --network {network} \\
+    --build-arg HTTP_PROXY={proxy} --build-arg HTTPS_PROXY={proxy} \\
+    --build-arg http_proxy={proxy} --build-arg https_proxy={proxy} \\
     --build-arg NO_PROXY= --build-arg no_proxy= --no-cache \\
     -t {tag} -f "$(ls /target/Dockerfile /target/Containerfile 2>/dev/null | head -1)" "$context"
   code=$?
   echo "== build exit $code"
+  if [ "$code" != 0 ]; then
+    echo "== note: the build runs on the legacy builder, which cannot run BuildKit-only syntax (RUN --mount, heredocs)."
+    echo "== A Dockerfile that needs it is a coverage gap, not a pass."
+  fi
   exit $code
 }} > /logs/build.log 2>&1
 """
@@ -293,7 +300,7 @@ def prepare(args) -> Path:
     runs_image = bool(image or dockerfile)  # the target service starts an image, nothing is mounted at /target
     if dockerfile:
         (box / "build" / "empty").mkdir(parents=True)
-        (box / "sandbox" / "build.sh").write_text(build_script(tag, args.build_mem, args.timeout))
+        (box / "sandbox" / "build.sh").write_text(build_script(tag, args.build_mem, args.timeout, f"{project}_jail"))
     if args.mcp:
         calls = args.calls or "list"
         if calls not in ("list", "auto"):
@@ -352,11 +359,31 @@ sleep {args.linger}
         # of the jail so the daemon call is made from inside it, and it gets the socket, the copy
         # of the target and its own script; nothing of the host beyond that.
         build=f"""\
+  # The build's own proxy: it relays an allowed registry's TLS untouched (a RUN step has no copy
+  # of the target proxy's CA) and intercepts, so blocks, every other host. ADR 0013.
+  buildproxy:
+    image: mitmproxy/mitmproxy:12.2.1
+    user: "{os.getuid()}:{os.getgid()}"
+    entrypoint: [mitmdump]
+    command: >-
+      --listen-port 8080 --set confdir=/tmp/mitm --set connection_strategy=lazy
+      --set block_global=false --set termlog_verbosity=warn -s /sandbox/addon.py
+    environment:
+      SANDBOX_ALLOW: "{",".join(allow)}"
+      SANDBOX_TLS_RELAY: "1"
+      SANDBOX_CANARIES_FILE: /sandbox/canaries.json
+      SANDBOX_LOG: /logs/build-flows.jsonl
+    volumes: ["./sandbox:/sandbox:ro", "./logs:/logs"]
+    networks: {{jail: {{aliases: [buildproxy]}}, out: {{}}}}
+    healthcheck:
+      test: ["CMD", "test", "-f", "/tmp/mitm/mitmproxy-ca-cert.pem"]
+      interval: 1s
+      retries: 30
   build:
     image: {DOCKER_CLI_IMAGE}
     entrypoint: ["sh"]
     depends_on:
-      proxy: {{condition: service_healthy}}
+      buildproxy: {{condition: service_healthy}}
     networks: [jail]
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
@@ -510,6 +537,8 @@ def run(box: Path) -> int:
                        timeout=int(settings.get("scan_timeout") or budget))
     finally:
         logs = (*SERVICES, SCANNER) if web else SERVICES
+        if settings.get("built_image"):
+            logs = (*logs, "buildproxy")  # not "build": its own log is build.log, written by build.sh
         if target:
             logs = (SCANNER, "proxy", "watch")  # the target's own services are logged from its project
         save_service_logs(box, logs)

@@ -60,9 +60,11 @@ SB="uv run --no-project --with pyyaml python -I <this skill's directory>/scripts
      nothing mounted or installed: for a target that ships as an image. In web mode it needs
      no `--start` (the image starts itself).
    - `--dockerfile <dir>` builds the folder's Dockerfile (or Containerfile) in the sandbox and
-     runs the image it built as the target. The build runs with `--network none` (the only
-     network mode the default BuildKit driver jails: a RUN step otherwise gets the docker
-     daemon's own network, not the sandbox's), a memory cap (`--build-mem`, default 2g), the
+     runs the image it built as the target. The build runs on the legacy builder, on the sandbox's jail network, so a RUN step has no
+     route out and no DNS; its only way out is a build-phase proxy (`buildproxy`) that relays
+     an allowed registry's TLS untouched (so `RUN npm install` works) and blocks every other
+     host (`logs/build-flows.jsonl`). BuildKit-only syntax (`RUN --mount`, heredocs) does not
+     build and is reported as a gap. It has a memory cap (`--build-mem`, default 2g), the
      `--timeout`, no host secrets, no ssh forward and an empty docker config. Its output is
      `logs/build.log`; a build that fails stops the run with exit 126. In web mode it needs
      no `--start`; the port comes from `--port`, `--url` or the Dockerfile's `EXPOSE`.

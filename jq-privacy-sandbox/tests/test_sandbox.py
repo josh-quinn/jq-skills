@@ -54,6 +54,20 @@ def test_host_allowed_covers_subdomains_only():
     assert not addon.host_allowed("evilpythonhosted.org", ["pythonhosted.org"])
 
 
+def test_a_relayed_host_is_one_the_allow_list_names_and_nothing_else():
+    allow = ["registry.npmjs.org", "pypi.org"]
+    assert addon.relay_host("registry.npmjs.org", allow) and addon.relay_host("PyPI.org.", allow)
+    assert not addon.relay_host("example.com", allow) and not addon.relay_host("", allow)
+    assert not addon.relay_host("evilpypi.org", allow)
+
+
+def test_the_relay_is_off_unless_the_build_proxy_asks_for_it(monkeypatch):
+    monkeypatch.delenv("SANDBOX_TLS_RELAY", raising=False)
+    assert addon.Sandbox().relay is False
+    monkeypatch.setenv("SANDBOX_TLS_RELAY", "1")
+    assert addon.Sandbox().relay is True
+
+
 # --- pcap -------------------------------------------------------------------
 
 
@@ -252,7 +266,7 @@ def test_a_dockerfile_target_builds_in_the_jail_and_runs_the_image_it_built(tmp_
     build = services["build"]
     # The build is a container of its own, on the jail, before the target.
     assert build["networks"] == ["jail"]
-    assert build["depends_on"] == {"proxy": {"condition": "service_healthy"}}
+    assert build["depends_on"] == {"buildproxy": {"condition": "service_healthy"}}
     settings = json.loads((box / "settings.json").read_text())
     assert services["target"]["image"] == settings["built_image"]
     assert settings["built_image"].startswith("privacy-sandbox-") and settings["built_image"].endswith("-built:1")
@@ -260,11 +274,45 @@ def test_a_dockerfile_target_builds_in_the_jail_and_runs_the_image_it_built(tmp_
     assert "build" not in services["target"]["depends_on"]  # the build runs as its own phase, before the target starts
     assert "build" not in services["target"]
     script = (box / "sandbox/build.sh").read_text()
-    assert "docker build" in script and "--network none" in script
-    assert "--build-arg HTTP_PROXY=http://proxy:8080" in script
-    assert f"--resource memory={sandbox.BUILD_MEMORY}" in script and "timeout 120" in script
+    # The legacy builder, on the jail network (the only builder that puts a RUN step on a
+    # named network), with the build-phase proxy as its only way out. ADR 0013.
+    assert "DOCKER_BUILDKIT=0" in script and "docker build" in script
+    project = json.loads((box / "settings.json").read_text())["built_image"].removesuffix("-built:1")
+    assert f"--network {project}_jail" in script  # the compose network the target will also be on
+    assert "--network none" not in script and "--network default" not in script
+    assert "--build-arg HTTP_PROXY=http://buildproxy:8080" in script
+    assert "--build-arg https_proxy=http://buildproxy:8080" in script
+    assert "http://proxy:8080" not in script
+    assert f"--memory {sandbox.BUILD_MEMORY}" in script and "--resource" not in script and "timeout 120" in script
     assert settings["kind"] == "dockerfile" and settings["image"] is True
     assert settings["web"]["start"] == "the image's own entrypoint"
+
+
+def test_the_build_has_its_own_proxy_that_relays_allowed_hosts_and_blocks_the_rest(tmp_path):
+    import yaml
+    box = prepare_dockerfile(tmp_path)
+    services = yaml.safe_load((box / "compose.yaml").read_text())["services"]
+    bp = services["buildproxy"]
+    # Its own proxy, on the jail (the build's only neighbour) and out; the target's proxy is not it.
+    assert bp["networks"]["jail"]["aliases"] == ["buildproxy"] and "out" in bp["networks"]
+    assert bp["environment"]["SANDBOX_TLS_RELAY"] == "1"
+    assert bp["environment"]["SANDBOX_LOG"] == "/logs/build-flows.jsonl"
+    assert bp["environment"]["SANDBOX_ALLOW"] == services["proxy"]["environment"]["SANDBOX_ALLOW"]
+    assert "ignore-hosts" not in " ".join(bp["command"].split())  # that would hide a tunnel from the allow list
+    assert "SANDBOX_TLS_RELAY" not in services["proxy"]["environment"]  # the target's proxy keeps intercepting
+
+
+def test_a_target_that_is_not_a_dockerfile_has_no_build_proxy(tmp_path):
+    import yaml
+    target = tmp_path / "app"
+    target.mkdir()
+    box = sandbox.prepare(sandbox.cli_args(["prepare", "--work", str(tmp_path / "work"), "--target-image", IMAGE]))
+    assert "buildproxy" not in yaml.safe_load((box / "compose.yaml").read_text())["services"]
+
+
+def test_the_build_script_says_what_a_legacy_builder_cannot_run(tmp_path):
+    script = (prepare_dockerfile(tmp_path) / "sandbox/build.sh").read_text()
+    assert "BuildKit" in script and "RUN --mount" in script  # the build log names the coverage gap
 
 
 def test_the_build_gets_no_host_secrets_and_no_host_paths(tmp_path):
@@ -280,7 +328,7 @@ def test_the_build_gets_no_host_secrets_and_no_host_paths(tmp_path):
 def test_the_build_can_raise_its_memory_and_timeout(tmp_path):
     box = prepare_dockerfile(tmp_path, "--build-mem", "4g", "--timeout", "300")
     script = (box / "sandbox/build.sh").read_text()
-    assert "--resource memory=4g" in script and "timeout 300" in script
+    assert "--memory 4g" in script and "timeout 300" in script
     assert json.loads((box / "settings.json").read_text())["build_mem"] == "4g"
 
 
