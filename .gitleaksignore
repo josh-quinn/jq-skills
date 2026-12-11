@@ -1,2 +1,5 @@
 # Planted fake token in a test that checks secrets are masked in the inventory.
 0ae25542d4cd221d8075ca49fcc3bc0307c5d897:privacy-common/tests/test_privacy.py:generic-api-key:420
+# False positive: a hex token inside a real Juice Shop SQLite error message, captured as a
+# DAST fixture (zap-plus.json), not a secret.
+4a47637a3b371551494b07ba0067101cc3d26e72:jq-vet/tests/fixtures/zap-plus.json:generic-api-key:217
