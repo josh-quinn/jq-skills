@@ -40,7 +40,12 @@ def gh(tmp_path):
     (bindir / "gh").write_text(STUB)
     (bindir / "gh").chmod(0o755)
     remote = tmp_path / "remote.git"
-    subprocess.run(["git", "init", "-q", "--bare", str(remote)], check=True)
+    # --initial-branch=main: setup-vet-repo.sh and the production vet.yml both assume a repo whose
+    # default branch is "main". Pin it explicitly here instead of relying on this host's
+    # init.defaultBranch config, which is unset (so "master") on a stock CI runner and may be
+    # "main" on a developer machine with that global git config set -- the difference between
+    # the two made this fixture pass locally and fail in CI.
+    subprocess.run(["git", "init", "-q", "--bare", "--initial-branch=main", str(remote)], check=True)
     origin = subprocess.run(["git", "-C", str(SCRIPT.parent), "remote", "get-url", "origin"], capture_output=True,
                             text=True).stdout.strip()
     url = "https://github.com/o/runs.git" if origin.startswith("https://") else "git@github.com:o/runs.git"
