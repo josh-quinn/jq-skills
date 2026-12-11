@@ -1,6 +1,6 @@
 # Lint for the Python in this repo: `make lint`, part of `make check`.
 target-version = "py311"
-extend-exclude = ["docs/openssf-handoff", "**/evals/*/files"]  # a historical scratch script; planted fixtures
+extend-exclude = ["docs/openssf-handoff", "**/evals/*/files", "jq-vet/tests/fixtures/static"]  # a historical scratch script; planted fixtures (the LLM-sink one is bad on purpose)
 
 [lint]
 select = ["E", "F", "W", "B", "S", "UP"]

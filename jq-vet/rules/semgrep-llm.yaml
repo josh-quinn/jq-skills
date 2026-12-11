@@ -1,0 +1,48 @@
+# Model output used as code. A reply from an LLM client is untrusted text: running it with
+# eval, exec or a shell lets whoever shaped the prompt (a web page, a file, a message the agent
+# read) run commands. Taint rules: a source is a call that returns model output, a sink is
+# something that executes a string.
+rules:
+  - id: llm-output-to-exec
+    languages: [python]
+    severity: WARNING
+    message: >-
+      Output of a language-model call reaches eval, exec or a shell. The reply is untrusted text,
+      so whoever influences the prompt can run commands here.
+    mode: taint
+    pattern-sources:
+      - pattern: $C.messages.create(...)
+      - pattern: $C.chat.completions.create(...)
+      - pattern: $C.responses.create(...)
+      - pattern: $C.generate_content(...)
+      - pattern: ollama.chat(...)
+      - pattern: ollama.generate(...)
+    pattern-sinks:
+      - pattern: eval(...)
+      - pattern: exec(...)
+      - pattern: os.system(...)
+      - pattern: os.popen(...)
+      - pattern: subprocess.$F(..., shell=True, ...)
+    metadata:
+      owasp: LLM02 insecure output handling
+  - id: llm-output-to-exec
+    languages: [javascript, typescript]
+    severity: WARNING
+    message: >-
+      Output of a language-model call reaches eval, new Function or a child process. The reply is
+      untrusted text, so whoever influences the prompt can run commands here.
+    mode: taint
+    pattern-sources:
+      - pattern: $C.messages.create(...)
+      - pattern: $C.chat.completions.create(...)
+      - pattern: $C.responses.create(...)
+      - pattern: $C.generateContent(...)
+    pattern-sinks:
+      - pattern: eval(...)
+      - pattern: new Function(...)
+      - pattern: exec(...)
+      - pattern: execSync(...)
+      - pattern: $CP.exec(...)
+      - pattern: $CP.execSync(...)
+    metadata:
+      owasp: LLM02 insecure output handling

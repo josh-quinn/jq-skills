@@ -1,0 +1,10 @@
+# Files that make an editor run commands, or widen a container, when the folder is opened:
+# devcontainer.json (initializeCommand runs on the host; privileged, docker.sock and host
+# mounts widen the container) and .vscode tasks that run on folderOpen. Reads JSON only.
+stage: static
+kind: tool
+when: [has_devcontainer]
+run: ["{python}", -I, "{vet}/scripts/devcontainer.py", "{src}", "{out}/devcontainer.sarif"]
+output: devcontainer.sarif
+parse: sarif
+notes: Standard library only. devcontainer.py writes a rule id per finding; vet.yaml's classify grades them.

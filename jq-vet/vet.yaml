@@ -98,6 +98,11 @@ facts:
     - "**/Dockerfile"
     - "**/*.Dockerfile"
     - "Containerfile"
+  # Files that make an editor run commands or start a container when the folder is opened.
+  has_devcontainer:
+    - "**/devcontainer.json"
+    - "**/.devcontainer.json"
+    - "**/.vscode/tasks.json"
   # An OpenAPI document, for the API scan from the spec.
   has_openapi:
     - "**/openapi*.y*ml"
@@ -155,6 +160,20 @@ policy:
 # another commit, is not what the project built from the tag, so it is malware. No checksum
 # file or no attestation is common and only weakens the evidence.
 classify:
+  # devcontainer.py reports rules; these grade them. An initializeCommand or a folderOpen task
+  # runs on the host the moment the folder is opened, and a privileged container or the docker
+  # socket hands the container the host: each needs the owner's decision. A host bind mount or the
+  # host network is weaker, and lifecycle commands only run inside the container.
+  - check: devcontainer
+    severity: high
+    rules: [devcontainer-initialize-command, devcontainer-folder-open-task, devcontainer-privileged,
+            devcontainer-docker-socket]
+  - check: devcontainer
+    severity: medium
+    rules: [devcontainer-host-mount, devcontainer-host-network]
+  - check: devcontainer
+    severity: low
+    rules: [devcontainer-lifecycle-command, devcontainer-unreadable]
   - check: "release-*"
     severity: critical
     tags: [malware]

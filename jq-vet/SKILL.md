@@ -8,7 +8,9 @@ description: Run a configurable security-vetting pipeline against a third-party 
 The user wants to know whether a repository is safe enough to install or run. There are six
 stages: **reputation** (how the project is run, from OpenSSF Scorecard), **static** (known
 vulnerabilities, malicious-package advisories, malware heuristics on the dependencies and on the
-target's own code, code patterns, workflow security), **privacy** (where the user's personal
+target's own code, code patterns, workflow security, dev container and editor auto-run files,
+LLM output reaching eval or a shell, and a CycloneDX bill of materials in `raw/sbom.cdx.json`),
+**privacy** (where the user's personal
 data goes, read from the code), **sandbox** (the target installed and run in Docker with fake
 data behind a recording proxy), **dast** (the target's web app started in that sandbox jail and
 scanned, dynamic application security testing) and **ai-audit** (a full AI security review).

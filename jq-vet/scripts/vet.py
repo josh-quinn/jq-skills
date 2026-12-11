@@ -1486,9 +1486,21 @@ def dast_report(summary: dict, target: Target, templates: Path, active: bool) ->
     return "\n".join(lines)
 
 
+def parse_cyclonedx(path: Path, check_id: str, src: Path) -> Parsed:
+    """An SBOM artifact makes no finding. It must be a CycloneDX document, so a tool that wrote
+    something else (or nothing) is an error and not a quiet pass."""
+    doc = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(doc, dict) or doc.get("bomFormat") != "CycloneDX" or not doc.get("specVersion"):
+        raise ValueError(f"{path.name} is not a CycloneDX document (needs bomFormat CycloneDX and a specVersion)")
+    if not isinstance(doc.get("components", []), list):
+        raise ValueError(f"{path.name} is not a valid CycloneDX document: components must be a list")
+    return Parsed([])
+
+
 PARSERS: dict[str, Callable[[Path, str, Path], Parsed]] = {
     "sarif": parse_sarif, "scorecard": parse_scorecard, "guarddog": parse_guarddog,
-    "privacy-audit": parse_privacy_audit, "sandbox": parse_sandbox, "dast": parse_dast}
+    "privacy-audit": parse_privacy_audit, "sandbox": parse_sandbox, "dast": parse_dast,
+    "cyclonedx": parse_cyclonedx}
 
 
 # --- verdict and report -----------------------------------------------------------------

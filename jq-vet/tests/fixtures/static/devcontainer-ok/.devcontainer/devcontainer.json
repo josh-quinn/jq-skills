@@ -1,0 +1,6 @@
+{
+  "name": "plain",
+  "image": "mcr.microsoft.com/devcontainers/base:ubuntu",
+  "customizations": {"vscode": {"extensions": ["ms-python.python"]}},
+  "mounts": ["source=cache,target=/cache,type=volume"]
+}

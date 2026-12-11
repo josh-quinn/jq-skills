@@ -110,6 +110,14 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Versions follow [SemVer
   `jq-vet/tests/fixtures/dockerfile-curl` (a RUN that must fail) and `dockerfile-app`
   (installs at start, through the proxy)
   ([ADR 0011](docs/adr/0011-build-a-dockerfile-target-under-the-sandboxs-limits.md)).
+- `jq-vet` DAST, unit 9: three static additions. `devcontainer` (when the repo has a
+  `devcontainer.json` or `.vscode/tasks.json`) reads them as JSON with comments and reports an
+  `initializeCommand` (runs on the host), a `folderOpen` task, a privileged container, the docker
+  socket and host bind mounts, with severities set in `vet.yaml`'s `classify`. `sbom` writes a
+  CycloneDX bill of materials with trivy (`raw/sbom.cdx.json`); it makes no finding, and a file
+  that is not CycloneDX is an error. `semgrep-llm` is a small taint ruleset
+  (`jq-vet/rules/semgrep-llm.yaml`) for a model's reply reaching eval, exec or a shell in Python and
+  JavaScript, graded medium (it is a vulnerability, not hostility).
 - `jq-vet` DAST, unit 7 reworked ([ADR 0013](docs/adr/0013-build-a-dockerfile-target-on-the-jail-through-a-relaying-proxy.md),
   supersedes 0011): the Dockerfile build runs on the legacy builder (`DOCKER_BUILDKIT=0`) on
   the jail network instead of `--network none`, through its own `buildproxy` that relays an
