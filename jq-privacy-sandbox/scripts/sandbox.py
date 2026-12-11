@@ -237,7 +237,7 @@ sleep {args.linger}
     project = "privacy-sandbox-" + privacy.slug(work.parent.name)[:30] + f"-{n}"
     compose = Template((ASSETS / "compose.yaml.tmpl").read_text()).substitute(
         project=project, allow=",".join(allow), target=str(target), uid=os.getuid(), gid=os.getgid(),
-        platform=f"platform: {platform}" if platform else "",
+        platform=f"platform: {platform}" if platform else "", mem_limit=args.mem_limit,
         # An image target runs the image's own entrypoint: nothing is mounted at /target and no
         # start script replaces its command.
         target_image=(f"image: {image}" if image else
@@ -264,7 +264,7 @@ sleep {args.linger}
     (box / "settings.json").write_text(json.dumps({
         "target": image or str(binary or target), "package": args.package, "kind": kind, "mode": args.mode, "allow": allow,
         "profile": profile, "own": own, "install": install, "run": run, "timeout": args.timeout, "web": web,
-        "image": bool(image),
+        "image": bool(image), "mem_limit": args.mem_limit,
     }, indent=2))
     return box
 
@@ -645,6 +645,8 @@ def cli_args(argv):
     p.add_argument("--own", help="the tool's own service domains (used with --mode trusted and in the report)")
     p.add_argument("--profile", choices=("work", "personal"))
     p.add_argument("--timeout", type=int, default=120, help="seconds for install, and again for run")
+    p.add_argument("--mem-limit", default="2g",
+                   help="memory limit for the target container (default 2g; a scanned server needs more)")
     p.add_argument("--linger", type=int, default=8, help="seconds to keep watching after the run (late beacons)")
     for name in ("run", "report", "clean"):
         sub.add_parser(name).add_argument("box", type=Path)

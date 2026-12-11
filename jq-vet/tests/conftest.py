@@ -44,12 +44,23 @@ with here.with_suffix(".log").open("a") as f:
     f.write(json.dumps([cmd, *rest]) + "\\n")
 if cmd == "prepare":
     box = pathlib.Path(rest[rest.index("--work") + 1]) / "sandbox-1"
-    box.mkdir(parents=True)
+    (box / "sandbox").mkdir(parents=True)
+    port = int(rest[rest.index("--port") + 1]) if "--port" in rest else 8000
+    (box / "sandbox" / "canaries.json").write_text(json.dumps({"input:marker": "marker-fake"}))
+    (box / "sandbox" / "scan.sh").write_text("placeholder\\n")
+    (box / "settings.json").write_text(json.dumps({"web": {
+        "start": rest[rest.index("--start") + 1] if "--start" in rest else "",
+        "port": port, "seed_url": f"http://target:{port}/"}}))
     print(json.dumps({"sandbox": str(box)}))
 elif cmd == "run":
     box = pathlib.Path(rest[0])
-    (box / "sandbox-summary.json").write_text(here.with_suffix(".json").read_text())
-    (box / "sandbox-report.md").write_text("# Sandbox run")
+    (box / "logs").mkdir(exist_ok=True)
+    if here.with_suffix(".json").exists():
+        (box / "sandbox-summary.json").write_text(here.with_suffix(".json").read_text())
+        (box / "sandbox-report.md").write_text("# Sandbox run")
+    if here.with_suffix(".nuclei.jsonl").exists():
+        (box / "logs" / "nuclei.jsonl").write_text(here.with_suffix(".nuclei.jsonl").read_text())
+    sys.exit(int(here.with_suffix(".exit").read_text()) if here.with_suffix(".exit").exists() else 0)
 """
 
 
@@ -61,9 +72,13 @@ def fake_sandbox(tmp_path, monkeypatch):
     script.write_text(FAKE_SANDBOX)
     monkeypatch.setattr(vet, "SANDBOX_SCRIPT", script)
 
-    def calls(summary: dict | None = None) -> list[list[str]]:
+    def calls(summary: dict | None = None, nuclei: str | None = None, run_exit: int | None = None) -> list[list[str]]:
         if summary is not None:
             (tmp_path / "fake" / "sandbox.json").write_text(json.dumps(summary))
+        if nuclei is not None:
+            (tmp_path / "fake" / "sandbox.nuclei.jsonl").write_text(nuclei)
+        if run_exit is not None:
+            (tmp_path / "fake" / "sandbox.exit").write_text(str(run_exit))
         log = script.with_suffix(".log")
         return [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
     return calls

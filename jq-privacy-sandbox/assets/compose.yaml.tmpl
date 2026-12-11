@@ -50,7 +50,7 @@ services:
     cap_add: [CHOWN, DAC_OVERRIDE, FOWNER, SETUID, SETGID]
     security_opt: ["no-new-privileges:true"]
     pids_limit: 512
-    mem_limit: 2g
+    mem_limit: ${mem_limit}
     env_file: [./sandbox/target.env]
     volumes:
       ${target_volume}

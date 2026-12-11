@@ -14,15 +14,21 @@ from __future__ import annotations
 
 import argparse
 import fnmatch
+import hashlib
+import io
 import json
 import os
 import re
+import shlex
 import shutil
 import string
 import subprocess
 import sys
+import tarfile
 import tempfile
 import time
+import urllib.error
+import urllib.request
 from collections.abc import Callable, Mapping
 from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, date, datetime
@@ -40,6 +46,24 @@ BUILTIN_CONFIG = SKILL_DIR / "vet.yaml"
 BUILTIN_CHECKS = SKILL_DIR / "checks"
 SANDBOX_SCRIPT = SKILL_DIR.parent / "jq-privacy-sandbox" / "scripts" / "sandbox.py"
 SANDBOX_CHECK = "sandbox"
+DAST_CHECK = "dast"
+# sandbox.py run in web mode: the target never answered, so nothing was scanned.
+EXIT_TARGET_DID_NOT_ANSWER = 125
+# The DAST scanner and its templates. The image digest pins the scanner; the templates archive is
+# pinned by version and sha256 and seeded on the host, so the jail needs no route out to scan.
+NUCLEI_IMAGE = "projectdiscovery/nuclei@sha256:582d5546902e67052097cb2d07296c642d50a1afc5e44623cb038845df9a32eb"
+NUCLEI_TEMPLATES_VERSION = "10.5.4"
+NUCLEI_TEMPLATES_URL = f"https://github.com/projectdiscovery/nuclei-templates/archive/refs/tags/v{NUCLEI_TEMPLATES_VERSION}.tar.gz"
+NUCLEI_TEMPLATES_SHA256 = "403b5f3f23386ff59f044f374206125f75d8f777af844c53af12e498a8dc88e2"
+# What the DAST scan may run. Safe templates only report what a site looks like and what it exposes
+# (tech-detect, headers, exposure, misconfig); --active adds vulnerability checks. Fuzzing, DoS,
+# brute force, OAST callbacks and anything tagged intrusive never run, at any level.
+NUCLEI_SAFE_TAGS = ("tech", "detect", "exposure", "misconfig")
+NUCLEI_ACTIVE_TAGS = ("vuln", "xss", "sqli", "ssti", "redirect", "lfi")
+NUCLEI_EXCLUDED_TAGS = ("fuzz", "dos", "intrusive", "brute-force", "oast")
+# A target under a full template scan holds far more than a one-shot run: Juice Shop's node
+# process hits its heap limit at the sandbox's 2g default. Still a bound, just a scan-sized one.
+DAST_MEM_LIMIT = "4g"
 TOOL = "vet"
 # vet: this skill's folder; release: the downloaded assets; binary: the release's Linux x86-64
 # executable, or "none"; python: the interpreter running vet.py, for scripts in {vet}/scripts.
@@ -71,6 +95,10 @@ class RunDirError(Exception):
 
 class SandboxError(Exception):
     """`sandbox` could not prepare the sandbox or got no summary back from it."""
+
+
+class DastError(Exception):
+    """`dast` could not seed its templates or prepare the scan."""
 
 
 class Kind(Enum):
@@ -983,10 +1011,12 @@ def parse_dast(path: Path, check_id: str, src: Path) -> Parsed:
     """The dast agent check's dast-summary.json, checked against schemas/dast-summary.schema.json.
     The summary holds one normalized finding per problem, whichever scanner found it, so the
     scanners' own formats stay the DAST run's business. A finding's `tool` names who found it
-    (nuclei, zap-baseline, ...) and is kept as its tag. When the scanner outputs get parsed
-    (units 3-4), that happens here: one reader per tool, dispatched on the finding's tool."""
+    (nuclei, zap-baseline, ...) and is kept as its tag. A run that could not scan at all (a target
+    that never answered, a scanner that never started) writes `error` and is an ERROR, never a pass."""
     doc = json.loads(path.read_text(encoding="utf-8"))
     conform(doc, json.loads((SKILL_DIR / "schemas" / "dast-summary.schema.json").read_text(encoding="utf-8")), path.name)
+    if doc.get("error"):
+        raise ValueError(f"the DAST run failed: {doc['error']}")
     start = doc["start"]
     findings = [Finding(check_id, f["id"], DAST_SEVERITY[f["severity"]], f["message"], f["url"], (f["tool"],))
                 for f in doc["findings"]]
@@ -999,6 +1029,166 @@ def parse_dast(path: Path, check_id: str, src: Path) -> Parsed:
     if not doc["urls_crawled"]:
         gaps.append("the crawler reached no URL")
     return Parsed(findings, tuple(gaps))
+
+
+# --- dast: nuclei, its templates and the scan script --------------------------------------
+
+
+def nuclei_tags(active: bool) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """(tags to run, tags to exclude). --active adds the vulnerability templates; the intrusive
+    ones stay excluded at every level (NUCLEI_EXCLUDED_TAGS is the data a user would widen)."""
+    return (NUCLEI_SAFE_TAGS + (NUCLEI_ACTIVE_TAGS if active else ()), NUCLEI_EXCLUDED_TAGS)
+
+
+def nuclei_scan(seed_url: str, marker: str, active: bool) -> str:
+    """scan.sh for the DAST scanner container: nuclei against the jail, templates from the
+    read-only mount, no update check (the jail has no route out), and the marker canary on every
+    request so a request the target forwards out is attributable to this scan."""
+    tags, excluded = nuclei_tags(active)
+    return f"""\
+# Written by jq-vet dast: nuclei against the jailed target, safe tags only.
+marker={shlex.quote(marker)}
+echo "== scan: {seed_url} (nuclei; tags {','.join(tags)}; excluded {','.join(excluded)})"
+nuclei -target {shlex.quote(seed_url)} -t /templates -tags {','.join(tags)} -etags {','.join(excluded)} \\
+  -duc -no-color -H "X-Sandbox-Marker: $marker" -jle /logs/nuclei.jsonl -se /logs/nuclei.sarif
+echo "== exit $?"
+"""
+
+
+def read_nuclei(path: Path) -> tuple[list[dict], int]:
+    """nuclei's JSONL export as the summary's normalized findings, one per template, matcher and
+    URL, plus how many lines could not be read (a scan stopped mid-write leaves a truncated last
+    line). The SARIF export is kept too, but it drops the matched URL, the matcher and the
+    severity, so the JSONL is what gets parsed."""
+    findings: list[dict] = []
+    seen: set[tuple[str, str]] = set()
+    unreadable = 0
+    for line in path.read_text(encoding="utf-8").splitlines():
+        if not line.strip():
+            continue
+        try:
+            hit = json.loads(line)
+        except json.JSONDecodeError:
+            unreadable += 1
+            continue
+        info = hit.get("info") or {}
+        template = str(hit.get("template-id") or "unknown")
+        matcher = hit.get("matcher-name")
+        rule = f"{template}:{matcher}" if matcher else template
+        url = str(hit.get("matched-at") or hit.get("url") or hit.get("host") or "")
+        if (rule, url) in seen:
+            continue
+        seen.add((rule, url))
+        try:
+            severity = Severity(str(info.get("severity") or "info").lower()).value
+        except ValueError:
+            severity = Severity.INFO.value
+        title = str(info.get("name") or template)
+        findings.append({"tool": "nuclei", "id": rule, "severity": severity, "url": url,
+                         "message": title + (f" ({matcher})" if matcher and matcher not in title else "")})
+    return findings, unreadable
+
+
+def http_get(url: str) -> bytes:
+    """Fetch a URL on the host. Only ever called with NUCLEI_TEMPLATES_URL."""
+    try:
+        with urllib.request.urlopen(url, timeout=120) as response:  # noqa: S310 - a constant https URL
+            return response.read()
+    except OSError as e:  # URLError is an OSError
+        raise DastError(f"could not download {url}: {e}") from e
+
+
+def extract_templates(data: bytes, dest: Path) -> None:
+    """Unpack the templates archive into dest: exactly one top-level folder, no absolute paths,
+    no `..`, no links. Raises DastError before writing anything outside dest."""
+    with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as tar:
+        members = tar.getmembers()
+        roots = {m.name.split("/", 1)[0] for m in members}
+        if len(roots) != 1:
+            raise DastError(f"the nuclei templates archive has {len(roots)} top-level entries, expected 1")
+        for m in members:
+            if m.name.startswith("/") or ".." in Path(m.name).parts:
+                raise DastError(f"the nuclei templates archive escapes its folder: {m.name}")
+            if m.issym() or m.islnk():
+                raise DastError(f"the nuclei templates archive holds a link: {m.name}")
+        tar.extractall(dest, members=members)  # noqa: S202 - every member is checked above
+
+
+def seed_templates(cache: Path, fetch: Callable[[str], bytes] = http_get) -> Path:
+    """The nuclei templates at the pinned version, downloaded once into `cache` and verified
+    against NUCLEI_TEMPLATES_SHA256. The scan then mounts them read-only and never updates them."""
+    if (cache / "http").is_dir():
+        return cache
+    data = fetch(NUCLEI_TEMPLATES_URL)
+    digest = hashlib.sha256(data).hexdigest()
+    if digest != NUCLEI_TEMPLATES_SHA256:
+        raise DastError(f"nuclei templates v{NUCLEI_TEMPLATES_VERSION}: sha256 {digest} does not match "
+                        f"the pin {NUCLEI_TEMPLATES_SHA256}")
+    cache.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=cache.parent, prefix="templates-") as tmp:
+        extract_templates(data, Path(tmp))
+        root = next(Path(tmp).iterdir())
+        if cache.exists():
+            shutil.rmtree(cache)
+        os.replace(root, cache)
+    return cache
+
+
+def dast_outcome(run_code: int, scanner_log: str, nuclei_output: bool) -> tuple[str, list[str], bool]:
+    """(error, coverage gaps, whether nuclei ran) from the sandbox run's exit code and the
+    scanner's log. A target that never answered is an error, never a pass; a scan stopped at the
+    time budget is a gap, and the findings it did write are still read."""
+    if run_code == EXIT_TARGET_DID_NOT_ANSWER:
+        return "the target never answered, so nothing was scanned", [], False
+    gaps = ["the run was stopped at the sandbox time budget"] if run_code == 124 else []
+    code = log_exit(scanner_log)
+    if code is None:
+        return "", [*gaps, "the scanner wrote no result (scanner.log)"], False
+    if code in NOT_STARTED:
+        return f"nuclei did not start (exit {code})", gaps, False
+    if code == 124:
+        gaps.append("nuclei was stopped at the sandbox time budget")
+    elif code:
+        gaps.append(f"nuclei exited {code}")
+    if not nuclei_output:
+        gaps.append("nuclei wrote no output")
+    return "", gaps, True
+
+
+def dast_report(summary: dict, target: Target, sandbox: dict, templates: Path, active: bool) -> str:
+    """The dast check's report for people: what started, what scanned, what was found, what the
+    target sent out while it was scanned, and what the scan could not cover."""
+    start = summary["start"]
+    tags, excluded = nuclei_tags(active)
+    lines = ["# DAST run", "",
+             f"- Target: `{target.spec}`" + (f" at `{target.sha[:12]}`" if target.sha else "")
+             + f", started in the sandbox jail ({start['mode']}) on port {start['port']}",
+             f"- Seed URL: {start['seed_url']}",
+             f"- Scanner: nuclei, tags {', '.join(tags)}; excluded {', '.join(excluded)}"
+             + ("; active scan" if active else ""),
+             f"- Templates: v{NUCLEI_TEMPLATES_VERSION} at `{templates}`", ""]
+    if summary.get("error"):
+        lines += [f"**{summary['error']}.**", ""]
+    lines += ["## Findings", ""]
+    if summary["findings"]:
+        for f in sorted(summary["findings"], key=lambda f: -RANK[Severity(f["severity"])]):
+            lines.append(f"- [{f['severity']}] nuclei `{f['id']}` ({f['url']}): {f['message']}")
+    else:
+        lines.append("None.")
+    lines += ["", "## What the target sent out", ""]
+    leaks = [x for x in sandbox.get("leaks") or [] if not x.get("expected")]
+    if leaks:
+        for x in leaks:
+            what = "the scanner's marker" if x.get("type") == "marker" else f"the planted {x['canary']}"
+            lines.append(f"- {what} reached `{x['host']}` from the {x['where']} of a request. "
+                         + ("The target passed the scan's request on." if x.get("type") == "marker"
+                            else "**Planted data would have left the machine.**"))
+    else:
+        lines.append("None. No request carried a canary or the marker out of the jail.")
+    lines += ["", "## Coverage gaps", ""]
+    lines += [f"- {gap}" for gap in summary["coverage_gaps"]] or ["None: the scan covered what it ran."]
+    lines.append("")
+    return "\n".join(lines)
 
 
 PARSERS: dict[str, Callable[[Path, str, Path], Parsed]] = {
@@ -1310,6 +1500,71 @@ def cmd_sandbox(args) -> int:
     return EXIT_SANDBOX_ERROR if status == Status.ERROR.value else code
 
 
+def cmd_dast(args) -> int:
+    """Run a run's pending dast check in the sandbox jail with nuclei and no agent, then finish
+    the run. Calling this is the go-ahead to run the target's code in Docker, as for `sandbox`
+    (ADR 0008, 0010)."""
+    out = Path(args.out).expanduser().resolve()
+    doc = read_run(out)
+    result = next((r for r in doc["results"] if r["check"] == DAST_CHECK), None)
+    if not result or result["status"] != Status.PENDING.value:
+        state = f"{result['status']}, {result['reason']}" if result else "not in this run"
+        raise RunDirError(f"{out}: the {DAST_CHECK} check is {state}; only a pending one can run "
+                          "(run with a profile that has the dast stage)")
+    if not SANDBOX_SCRIPT.is_file():
+        raise SandboxError(f"{SANDBOX_SCRIPT} not found: jq-privacy-sandbox must sit next to jq-vet")
+    cfg = load_config([Path(c) for c in doc["config_files"]])
+    check = cfg.checks[DAST_CHECK]
+    templates = seed_templates(cfg.data_dir / "vet" / "nuclei-templates" / NUCLEI_TEMPLATES_VERSION)
+    binary = (doc.get("release") or {}).get("linux_binary")
+    if args.target_image:
+        what = ["--target-image", args.target_image]
+    else:
+        what = ["--binary", binary] if binary else ["--target", doc["source"]]
+    prepared = sandbox_py("prepare", "--work", str(out / "sandbox"), *what, "--web",
+                          *(["--start", args.start] if args.start else []),
+                          *(["--port", str(args.port)] if args.port else []),
+                          *(["--url", args.url] if args.url else []),
+                          "--mode", "registries", "--scanner-image", NUCLEI_IMAGE,
+                          "--scanner-mount", f"{templates}:/templates:ro", "--mem-limit", DAST_MEM_LIMIT)
+    if prepared.returncode:
+        raise SandboxError(f"sandbox.py prepare failed: {tail(prepared.stderr)}")
+    box = Path(json.loads(prepared.stdout)["sandbox"])
+    web = json.loads((box / "settings.json").read_text())["web"]
+    marker = json.loads((box / "sandbox" / "canaries.json").read_text())["input:marker"]
+    # prepare writes a placeholder scan; jq-vet's nuclei scan replaces it (the marker is the
+    # sandbox's, so it is only known after prepare).
+    (box / "sandbox" / "scan.sh").write_text(nuclei_scan(web["seed_url"], marker, args.active))
+    try:
+        ran = sandbox_py("run", str(box))
+        print(tail(ran.stdout + ran.stderr), file=sys.stderr)
+        sandbox = json.loads((box / "sandbox-summary.json").read_text()) if (box / "sandbox-summary.json").is_file() else {}
+        for name in ("nuclei.jsonl", "nuclei.sarif"):
+            if (box / "logs" / name).is_file():
+                shutil.copy(box / "logs" / name, out / "raw" / name)
+    finally:
+        sandbox_py("clean", str(box))
+    nuclei_output = box / "logs" / "nuclei.jsonl"
+    findings, unreadable = read_nuclei(nuclei_output) if nuclei_output.is_file() else ([], 0)
+    error, gaps, scanned = dast_outcome(ran.returncode, (sandbox.get("logs") or {}).get("scanner.log", ""), nuclei_output.is_file())
+    if unreadable:
+        gaps.append(f"{unreadable} nuclei output line(s) could not be read (truncated?)")
+    summary = {"start": {"mode": "release-binary" if binary else "image" if args.target_image else "source",
+                         "port": web["port"], "seed_url": web["seed_url"]},
+               "scanners": ["nuclei"] if scanned else [],
+               "urls_crawled": len({web["seed_url"], *(f["url"] for f in findings if f["url"])}) if scanned else 0,
+               "findings": findings, "coverage_gaps": gaps}
+    if error:
+        summary["error"] = error
+    target = Target(spec=doc["target"], src=Path(doc["source"]), sha=doc["sha"], repo=doc["repo"],
+                    tag=(doc.get("release") or {}).get("tag"))
+    (out / "raw" / check.output).write_text(json.dumps(summary, indent=2) + "\n")
+    (out / "raw" / check.report).write_text(dast_report(summary, target, sandbox, templates, args.active))
+    code = cmd_finish(args)
+    status = next(r["status"] for r in read_run(out)["results"] if r["check"] == DAST_CHECK)
+    return EXIT_SANDBOX_ERROR if status == Status.ERROR.value else code
+
+
 def cmd_finish(args) -> int:
     """Read the outputs of PENDING agent checks that now exist, and recompute the verdict with the
     run's own config layers. Safe to repeat."""
@@ -1373,14 +1628,25 @@ def main(argv: list[str] | None = None) -> int:
                      help="a command to run in the sandbox after the install (repeatable; default: install only)")
     box.add_argument("--profile", choices=("work", "personal"), help="privacy profile for grading the hosts")
     box.add_argument("--json", action="store_true", help="print JSON instead of the short summary")
-    for sp in (run, fin, box):
+    dast = sub.add_parser("dast", help="run a run's pending dast check in the sandbox jail without an agent (this is "
+                                      "the go-ahead to run the target's code in Docker), then finish the run")
+    dast.add_argument("out", help="the folder a run wrote (holds results.json)")
+    dast.add_argument("--start", metavar="CMD", help="the command that starts the target as a server")
+    dast.add_argument("--port", type=int, help="the port the target listens on (or give --url)")
+    dast.add_argument("--url", help="the seed URL the scanner starts from (default http://target:<port>/)")
+    dast.add_argument("--active", action="store_true",
+                      help="add vulnerability templates (never fuzz, dos or intrusive ones)")
+    dast.add_argument("--target-image", metavar="IMAGE",
+                      help="run this container image as the target instead of the run's clone (it starts itself)")
+    dast.add_argument("--json", action="store_true", help="print JSON instead of the short summary")
+    for sp in (run, fin, box, dast):
         sp.add_argument("--fail-on", choices=[v.value for v in reversed(Verdict)], metavar="VERDICT",
                         help=f"exit {EXIT_FAILED} when the verdict is this or worse "
                              f"({' < '.join(v.value for v in reversed(Verdict))}); default: exit 0")
     args = p.parse_args(argv)
     try:
-        return {"run": cmd_run, "list": cmd_list, "finish": cmd_finish, "sandbox": cmd_sandbox}[args.cmd](args)
-    except (ConfigError, FetchError, RunDirError, SandboxError) as e:
+        return {"run": cmd_run, "list": cmd_list, "finish": cmd_finish, "sandbox": cmd_sandbox, "dast": cmd_dast}[args.cmd](args)
+    except (ConfigError, FetchError, RunDirError, SandboxError, DastError) as e:
         print(f"vet: {e}", file=sys.stderr)
         return 2
 

@@ -214,6 +214,14 @@ def test_an_image_target_that_ran_says_it_started_even_with_no_install_log(tmp_p
     assert "The sandbox did not start" not in text
 
 
+def test_the_target_memory_limit_can_be_raised_for_a_scanned_server(tmp_path):
+    import yaml
+    box = prepare_web(tmp_path, "--start", "true", "--port", "8000", "--mem-limit", "4g")
+    assert yaml.safe_load((box / "compose.yaml").read_text())["services"]["target"]["mem_limit"] == "4g"
+    default = yaml.safe_load((prepare(tmp_path) / "compose.yaml").read_text())["services"]["target"]
+    assert default["mem_limit"] == "2g"
+
+
 def test_binary_and_target_are_alternatives(tmp_path, capsys):
     with pytest.raises(SystemExit):
         sandbox.main(["prepare", "--work", str(tmp_path), "--target", str(tmp_path), "--binary", str(tmp_path / "x")])

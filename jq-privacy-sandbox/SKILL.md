@@ -47,7 +47,7 @@ SB="uv run --no-project --with pyyaml python -I <this skill's directory>/scripts
                       [--scanner-image <image>] [--scanner-mount <host>:<container>[:ro]]
                [--mcp "<server command>" --calls list|auto|calls.json]
                [--mode registries|block|trusted] [--own slack.com] [--allow host,...]
-               [--timeout 120] [--linger 8]
+               [--timeout 120] [--linger 8] [--mem-limit 2g]
    ```
 
    - `--binary <file>` takes one Linux executable (ELF), such as a release download,

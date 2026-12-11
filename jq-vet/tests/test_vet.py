@@ -1,6 +1,9 @@
+import hashlib
+import io
 import json
 import subprocess
 import sys
+import tarfile
 from pathlib import Path
 
 import pytest
@@ -845,6 +848,201 @@ def test_dast_ships_on_as_a_consent_check_in_the_deep_profile(tmp_path, src, iso
         True, True, "dast", ("is_web_app",), ("docker",))
     assert check.output == "dast-summary.json" and check.parse == "dast" and check.report == "dast-report.md"
     assert "vet.py dast {out}" in check.prompt
+
+
+# --- dast: the nuclei scan -----------------------------------------------------
+
+
+NUCLEI_FIXTURE = FIXTURES / "nuclei.jsonl"
+
+
+def test_the_nuclei_reader_normalizes_its_jsonl_into_the_summarys_findings():
+    findings, unreadable = vet.read_nuclei(NUCLEI_FIXTURE)
+    assert unreadable == 0
+    got = {(f["id"], f["url"]): f for f in findings}
+    tech = got[("tech-detect:google-font-api", "http://target:3000/")]
+    assert (tech["tool"], tech["severity"], tech["message"]) == (
+        "nuclei", "info", "Wappalyzer Technology Detection (google-font-api)")
+    assert got[("prometheus-metrics", "http://target:3000/metrics")]["severity"] == "medium"
+    assert ("http-missing-security-headers:content-security-policy", "http://target:3000/") in got
+    assert len(findings) == len(got)  # one entry per problem
+
+
+def test_the_nuclei_reader_skips_a_truncated_last_line(tmp_path):
+    path = write(tmp_path, "nuclei.jsonl", '{"template-id": "a", "info": {"severity": "low"}, "matched-at": "http://t/a"}\n'
+                                        '{"template-id": "b", "info": {"sev')
+    findings, unreadable = vet.read_nuclei(path)
+    assert [f["id"] for f in findings] == ["a"] and unreadable == 1
+
+
+def test_nuclei_tags_are_safe_by_default_and_active_widens_without_the_intrusive_ones():
+    tags, excluded = vet.nuclei_tags(active=False)
+    assert {"tech", "detect", "exposure", "misconfig"} <= set(tags)
+    assert not {"vuln", "xss", "sqli", "ssti", "redirect", "lfi"} & set(tags)
+    assert set(excluded) == {"fuzz", "dos", "intrusive", "brute-force", "oast"}
+    active, excluded_active = vet.nuclei_tags(active=True)
+    assert {"vuln", "xss", "sqli", "ssti", "redirect", "lfi"} <= set(active)
+    assert excluded_active == excluded and not set(excluded) & set(active)
+
+
+def test_the_nuclei_scan_script_uses_the_mounted_templates_offline_with_the_marker():
+    script = vet.nuclei_scan("http://target:3000/", "marker-abc", active=False)
+    assert "-t /templates" in script and "-duc" in script
+    assert "-tags tech,detect,exposure,misconfig" in script
+    assert "-etags fuzz,dos,intrusive,brute-force,oast" in script
+    assert 'X-Sandbox-Marker: $marker' in script and "marker-abc" in script
+    assert "-u " not in script  # never updates templates: the jail has no route out
+
+
+def templates_archive(root: str = f"nuclei-templates-{vet.NUCLEI_TEMPLATES_VERSION}") -> bytes:
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:gz") as tar:
+        for rel, body in ((f"{root}/http/a.yaml", b"id: a\n"), (f"{root}/LICENSE.md", b"MIT\n")):
+            info = tarfile.TarInfo(rel)
+            info.size = len(body)
+            tar.addfile(info, io.BytesIO(body))
+    return buf.getvalue()
+
+
+def pin_templates(monkeypatch, data: bytes) -> None:
+    monkeypatch.setattr(vet, "NUCLEI_TEMPLATES_SHA256", hashlib.sha256(data).hexdigest())
+
+
+def test_templates_are_seeded_once_from_the_pinned_archive(tmp_path, monkeypatch):
+    data = templates_archive()
+    pin_templates(monkeypatch, data)
+    cache = tmp_path / "cache" / vet.NUCLEI_TEMPLATES_VERSION
+    asked = []
+    assert vet.seed_templates(cache, fetch=lambda url: asked.append(url) or data) == cache
+    assert (cache / "http/a.yaml").read_text() == "id: a\n"
+    assert asked == [vet.NUCLEI_TEMPLATES_URL]
+    vet.seed_templates(cache, fetch=lambda url: pytest.fail("no download when cached"))
+    assert [p.name for p in cache.parent.iterdir()] == [vet.NUCLEI_TEMPLATES_VERSION]  # no temp folder left
+
+
+def test_a_templates_archive_that_does_not_match_its_pin_is_refused(tmp_path, monkeypatch):
+    monkeypatch.setattr(vet, "NUCLEI_TEMPLATES_SHA256", "0" * 64)
+    with pytest.raises(vet.DastError, match="sha256"):
+        vet.seed_templates(tmp_path / "cache", fetch=lambda url: templates_archive())
+    assert not (tmp_path / "cache").exists()
+
+
+def test_a_templates_archive_cannot_write_outside_the_cache(tmp_path, monkeypatch):
+    data = templates_archive("../evil")
+    pin_templates(monkeypatch, data)
+    with pytest.raises(vet.DastError, match="escapes"):
+        vet.seed_templates(tmp_path / "cache", fetch=lambda url: data)
+    assert not (tmp_path / "evil").exists()
+
+
+WEB_SUMMARY = {
+    "settings": {"web": {"start": "python -m http.server 8000", "port": 8000, "seed_url": "http://target:8000/"},
+                 "image": False},
+    "hosts": [], "leaks": [], "bypass_lookups": [], "bypass_connections": [],
+    "logs": {"install.log": "== install: true\n== exit 0", "run.log": "(no log)", "scanner.log": "== scan: x\n== exit 0"},
+    "tools_listed": False,
+}
+
+
+def web_summary(scanner_exit: int | None = 0) -> dict:
+    log = "(no log)" if scanner_exit is None else f"== scan: x\n== exit {scanner_exit}"
+    return {**WEB_SUMMARY, "logs": {**WEB_SUMMARY["logs"], "scanner.log": log}}
+
+
+@pytest.fixture
+def fake_templates(tmp_path, monkeypatch):
+    path = tmp_path / "nuclei-templates"
+    path.mkdir()
+    monkeypatch.setattr(vet, "seed_templates", lambda cache, fetch=vet.http_get: path)
+    return path
+
+
+def pending_dast_run(tmp_path, src, isolated, profile: str = "deep") -> Path:
+    stub(isolated, "docker", "exit 0")
+    write(src, "index.html", "<html></html>")
+    snapshot(src)
+    out = tmp_path / "out"
+    assert vet.main(["run", str(src), "--out", str(out), "--only", "dast", "--profile", profile]) == 0
+    return out
+
+
+def test_vet_dast_starts_the_web_sandbox_scans_with_nuclei_and_finishes(tmp_path, src, isolated, fake_sandbox, fake_templates):
+    out = pending_dast_run(tmp_path, src, isolated)
+    fake_sandbox(web_summary(), nuclei=NUCLEI_FIXTURE.read_text())
+    assert vet.main(["dast", str(out), "--start", "python -m http.server 8000", "--port", "8000"]) == 0
+    prepare = fake_sandbox()[0]
+    assert "--web" in prepare
+    assert prepare[prepare.index("--start") + 1] == "python -m http.server 8000"
+    assert prepare[prepare.index("--port") + 1] == "8000"
+    assert prepare[prepare.index("--target") + 1] == str(out / "source")
+    assert prepare[prepare.index("--scanner-image") + 1] == vet.NUCLEI_IMAGE
+    assert prepare[prepare.index("--scanner-mount") + 1] == f"{fake_templates}:/templates:ro"
+    scan = (out / "sandbox/sandbox-1/sandbox/scan.sh").read_text()
+    assert "-tags tech,detect,exposure,misconfig" in scan and "marker-fake" in scan
+    summary = json.loads((out / "raw/dast-summary.json").read_text())
+    assert summary["start"] == {"mode": "source", "port": 8000, "seed_url": "http://target:8000/"}
+    assert summary["scanners"] == ["nuclei"] and summary["coverage_gaps"] == []
+    assert summary["urls_crawled"] == 4  # the seed plus the 3 distinct finding URLs
+    assert "tech-detect:google-font-api" in {f["id"] for f in summary["findings"]}
+    report = (out / "raw/dast-report.md").read_text()
+    assert report.startswith("# DAST run") and "[medium] nuclei `prometheus-metrics`" in report
+    results = json.loads((out / "results.json").read_text())
+    assert by_check(results)["dast"]["status"] == "FINDINGS"
+    assert [c[0] for c in fake_sandbox()] == ["prepare", "run", "clean"]
+
+
+def test_vet_dast_a_target_that_never_answered_is_an_error_not_a_pass(tmp_path, src, isolated, fake_sandbox, fake_templates):
+    out = pending_dast_run(tmp_path, src, isolated)
+    fake_sandbox(web_summary(scanner_exit=None), run_exit=vet.EXIT_TARGET_DID_NOT_ANSWER)
+    assert vet.main(["dast", str(out), "--start", "true", "--port", "8000"]) == vet.EXIT_SANDBOX_ERROR
+    results = json.loads((out / "results.json").read_text())
+    assert (by_check(results)["dast"]["status"], results["verdict"]) == ("ERROR", "CANT_TELL")
+    assert "never answered" in (out / "raw/dast-summary.json").read_text()
+    assert [c[0] for c in fake_sandbox()] == ["prepare", "run", "clean"]
+
+
+def test_vet_dast_a_scan_stopped_at_the_time_budget_is_a_gap(tmp_path, src, isolated, fake_sandbox, fake_templates):
+    out = pending_dast_run(tmp_path, src, isolated)
+    fake_sandbox(web_summary(scanner_exit=124), nuclei=NUCLEI_FIXTURE.read_text())
+    assert vet.main(["dast", str(out), "--start", "true", "--port", "8000"]) == 0
+    r = by_check(json.loads((out / "results.json").read_text()))["dast"]
+    assert (r["status"], r["gap"]) == ("FINDINGS", True)
+    assert "time budget" in r["reason"]
+
+
+def test_vet_dast_refuses_a_run_whose_dast_check_is_not_pending(tmp_path, src, isolated, capsys):
+    out = pending_dast_run(tmp_path, src, isolated, profile="quick")
+    assert vet.main(["dast", str(out), "--start", "true", "--port", "8000"]) == 2
+    assert "not in profile quick" in capsys.readouterr().err
+
+
+def test_vet_dast_cleans_up_when_the_sandbox_writes_no_summary(tmp_path, src, isolated, fake_sandbox, fake_templates):
+    out = pending_dast_run(tmp_path, src, isolated)
+    assert vet.main(["dast", str(out), "--start", "true", "--port", "8000"]) == 0
+    r = by_check(json.loads((out / "results.json").read_text()))["dast"]
+    assert (r["status"], r["gap"]) == ("PASS", True)
+    assert [c[0] for c in fake_sandbox()] == ["prepare", "run", "clean"]
+
+
+def test_vet_dast_scans_a_target_that_ships_as_an_image(tmp_path, src, isolated, fake_sandbox, fake_templates):
+    out = pending_dast_run(tmp_path, src, isolated)
+    fake_sandbox(web_summary(), nuclei=NUCLEI_FIXTURE.read_text())
+    assert vet.main(["dast", str(out), "--target-image", "shop@sha256:" + "1" * 64, "--port", "3000"]) == 0
+    prepare = fake_sandbox()[0]
+    assert prepare[prepare.index("--target-image") + 1] == "shop@sha256:" + "1" * 64
+    assert "--start" not in prepare and "--target" not in prepare
+    assert json.loads((out / "raw/dast-summary.json").read_text())["start"]["mode"] == "image"
+
+
+def test_the_dast_prompt_says_how_to_start_the_target_and_where_the_scan_writes(tmp_path, src, isolated):
+    stub(isolated, "docker", "exit 0")
+    write(src, "manage.py", "")
+    snapshot(src)
+    out = tmp_path / "out"
+    assert vet.main(["run", str(src), "--out", str(out), "--only", "dast", "--profile", "deep"]) == 0
+    report = (out / "report.md").read_text()
+    assert f"vet.py dast {out}/raw" in report
+    assert "--start" in report and "--port" in report
 
 
 # --- privacy audit and sandbox --------------------------------------------------------

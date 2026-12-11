@@ -47,6 +47,16 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Versions follow [SemVer
   policy: a vulnerability is a decision, never a block, and a coverage gap is `CANT_TELL`. Nothing
   of the target runs yet; the scan command and its jail come in the next units. An agent check no
   longer has to name a `skill`: the prompt alone can drive it.
+- `jq-vet` DAST, unit 3: `vet.py dast <out dir> [--start CMD] [--port N] [--active] [--url URL]
+  [--target-image IMAGE]` runs a pending `dast` check without an agent. It starts the run's
+  clone (or the release's Linux binary, or an image) in the sandbox jail, runs nuclei with safe
+  tags (`tech`, `detect`, `exposure`, `misconfig`; never `fuzz`, `dos`, `intrusive`,
+  `brute-force` or `oast`; `--active` adds vulnerability templates), parses its JSONL into
+  `dast-summary.json` and writes `dast-report.md`
+  ([ADR 0010](docs/adr/0010-run-dast-in-the-sandbox-jail.md)). Templates are pinned by version
+  and sha256 and seeded on the host, so the jail needs no route out. A target that never
+  answered is an `ERROR`; a timeout is a coverage gap.
+- `jq-privacy-sandbox`: `--mem-limit` sets the target container's memory limit (default `2g`).
 
 ### Fixed
 

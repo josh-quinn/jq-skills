@@ -10,10 +10,14 @@
       "description": "How the target was started inside the sandbox jail.",
       "required": ["mode", "port", "seed_url"],
       "properties": {
-        "mode": {"type": "string", "enum": ["release-binary", "dockerfile", "compose", "source"]},
+        "mode": {"type": "string", "enum": ["release-binary", "dockerfile", "compose", "source", "image"]},
         "port": {"type": "integer", "description": "The port the target answered on."},
         "seed_url": {"type": "string", "description": "The URL the scanners started from, inside the jail."}
       }
+    },
+    "error": {
+      "type": "string",
+      "description": "Set when nothing could be scanned at all (the target never answered, a scanner never started). The check is then an ERROR, never a pass."
     },
     "scanners": {
       "type": "array",

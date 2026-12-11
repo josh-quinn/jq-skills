@@ -14,3 +14,4 @@ becomes "Superseded by NNNN".
 | [0006](0006-run-jq-vet-agent-checks-through-the-driving-agent.md) | Run jq-vet agent checks through the driving agent and a finish step | Accepted |
 | [0007](0007-run-the-privacy-audit-and-sandbox-as-jq-vet-agent-checks.md) | Run the privacy audit and the sandbox as jq-vet agent checks with structured output | Accepted |
 | [0008](0008-run-jq-vet-on-a-throwaway-runner-from-a-private-repository.md) | Run jq-vet on a throwaway GitHub runner from a private repository | Accepted |
+| [0010](0010-run-dast-in-the-sandbox-jail.md) | Run DAST in the sandbox jail and treat its findings as decisions | Accepted |

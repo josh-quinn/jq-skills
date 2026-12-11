@@ -22,6 +22,7 @@ V="uv run --no-project --with pyyaml python -I <this skill's directory>/scripts/
 $V list                                  # checks, on or off, and whether each tool is installed
 $V run <path-or-git-url> --dry-run       # the plan: what will run, and why the rest won't
 $V run <path-or-git-url> --profile full  # see the profiles below
+$V dast <out dir> --start "<server command>" --port <n>  # scan a run's pending dast check (asks first)
 $V finish <out dir>                      # after you run the pending agent checks of a run
 ```
 
@@ -48,7 +49,9 @@ Other options: `--only ids`, `--skip ids`, `--enable ids` (comma-separated), `--
 3 when the verdict is that bad or worse (NO_ISSUES_FOUND < CANT_TELL < NEEDS_DECISION <
 DO_NOT_USE). Without it they exit 0 whatever the verdict. Bad config or a failed fetch exits 2.
 `sandbox` takes `--fail-on` too, and exits 4 when the sandbox it was asked to run ends `ERROR`
-(it did not start, or never got the tool running), after writing the results. Exit 4 wins over 3.
+(it did not start, or never got the tool running), after writing the results. `dast` takes it
+too and exits 4 the same way when nothing could be scanned (the target never answered, nuclei
+never started). Exit 4 wins over 3.
 
 ## Read the result
 
@@ -84,7 +87,7 @@ skill to load and the rendered prompt. The shipped ones:
 |---|---|---|
 | `privacy-audit` | full, deep | `jq-privacy-audit` on the clone. It writes its report and `privacy-audit.json`, which must match `schemas/privacy-audit.schema.json`. |
 | `sandbox` | deep | `jq-privacy-sandbox`: installs the target and runs a few of its commands in Docker. Needs `docker` and a target the sandbox can install. Its reason says **needs your go-ahead**. |
-| `dast` | deep | A web app (`is_web_app`) started in the sandbox jail and scanned: `vet.py dast` runs nuclei with safe tags and a ZAP baseline against the local copy, never a live site. Needs `docker`. Its reason says **needs your go-ahead**. It writes `dast-summary.json`, which must match `schemas/dast-summary.schema.json`. |
+| `dast` | deep | A web app (`is_web_app`) started in the sandbox jail and scanned: `vet.py dast` runs nuclei with safe tags against the local copy, never a live site. Needs `docker`. Its reason says **needs your go-ahead**. It writes `dast-summary.json`, which must match `schemas/dast-summary.schema.json`, and `dast-report.md`. |
 | `security-audit` | deep, off | Cloudflare's skill. It can cost money and hours, and its notes give the cost. Turn it on with `--enable security-audit` only when the user asks for it. |
 
 For each pending check:
@@ -101,6 +104,24 @@ For each pending check:
    rewrites `results.json` and `report.md`. A check with no output yet stays `PENDING`, and an
    output it cannot parse, or a sandbox that never got the tool running, is an `ERROR`. Running
    it again changes nothing.
+
+### The DAST scan
+
+`$V dast <out dir> --start "<server command>" --port <n>` runs a pending `dast` check without
+an agent, like `sandbox`: it is the go-ahead to run the target's code in Docker, so ask first
+(ADR 0008, [ADR 0010](../docs/adr/0010-run-dast-in-the-sandbox-jail.md)). It starts the run's
+clone in the jail (web mode: the proxy and canaries watch it) with `--start` and `--port`, or
+the release's Linux binary when the run downloaded one. `--url` sets the seed URL. A target
+that ships as an image runs with `--target-image <image>` instead (it starts itself). Then
+nuclei scans the seed URL with safe tags (`tech`, `detect`, `exposure`, `misconfig`) and never
+runs `fuzz`, `dos`, `intrusive`, `brute-force` or `oast` templates. `--active` adds
+vulnerability templates (`vuln`, `xss`, `sqli`, `ssti`, `redirect`, `lfi`) and still excludes
+those. Templates are pinned (version and sha256 in `scripts/vet.py`), downloaded once on the
+host into `<data_dir>/vet/nuclei-templates/`, and mounted read-only: the jail needs no route
+out and nuclei never updates them. The scanner's JSONL and SARIF exports go to `raw/` and are
+parsed into `dast-summary.json`; `dast-report.md` lists the findings, what the target sent out
+and the coverage gaps. A target that never answered is an `ERROR`, never a pass; a scan
+stopped at the time budget is a coverage gap, and its findings are still read.
 
 ## Run it on GitHub
 
