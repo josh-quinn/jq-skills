@@ -31,7 +31,8 @@ def test_only_a_person_can_start_it():
     inputs = WORKFLOW[True]["workflow_dispatch"]["inputs"]
     assert {k: (v["type"], v.get("default")) for k, v in inputs.items()} == {
         "target": ("string", None), "profile": ("choice", "ci"), "sandbox": ("boolean", False),
-        "sandbox_run": ("string", ""), "fail_on": ("choice", "DO_NOT_USE")}
+        "sandbox_run": ("string", ""), "dast": ("boolean", False), "dast_active": ("boolean", False),
+        "dast_start": ("string", ""), "dast_port": ("string", ""), "fail_on": ("choice", "DO_NOT_USE")}
     assert inputs["target"]["required"] is True
     assert inputs["profile"]["options"] == ["ci", "quick"]
     assert inputs["fail_on"]["options"] == [v.value for v in vet.Verdict]
@@ -135,19 +136,54 @@ def test_the_sandbox_runs_only_when_the_person_starting_the_job_turns_it_on():
     assert "ci/sandbox.yaml" in step_running('"$VET_PY" run')["run"]
 
 
-@pytest.mark.parametrize("profile", ["ci", "quick"])
-def test_the_sandbox_layer_leaves_only_the_sandbox_for_vet_py_sandbox(tmp_path, monkeypatch, capsys, profile):
+def test_the_dast_scan_runs_only_when_the_person_starting_the_job_turns_it_on():
+    assert step_running('"$VET_PY" dast')["if"] == "inputs.dast"
+    assert "ci/dast.yaml" in step_running('"$VET_PY" run')["run"]
+
+
+def test_sandbox_and_dast_together_are_refused_before_anything_runs():
+    # Each adds its own stage by replacing the ci/quick profile's stage list (vet.py's config
+    # layers are not additive for a list value), so stacking both --config files would silently
+    # drop one. Refuse the combination instead of running it wrong.
+    guard = next(s for s in STEPS if "SANDBOX" in s.get("env", {}) and "DAST" in s.get("env", {})
+                and "exit 1" in s.get("run", ""))
+    assert STEPS.index(guard) < STEPS.index(step_running('"$VET_PY" run'))
+    proc = subprocess.run(["bash", "-c", guard["run"]], env={"SANDBOX": "true", "DAST": "true", "PATH": "/usr/bin:/bin"},
+                          capture_output=True, text=True)
+    assert proc.returncode != 0 and proc.stdout.startswith("::error::") and "sandbox" in proc.stdout and "dast" in proc.stdout
+    for sandbox, dast in (("true", "false"), ("false", "true"), ("false", "false")):
+        ok = subprocess.run(["bash", "-c", guard["run"]], env={"SANDBOX": sandbox, "DAST": dast, "PATH": "/usr/bin:/bin"},
+                            capture_output=True, text=True)
+        assert ok.returncode == 0
+
+
+def write_committed_target(tmp_path, monkeypatch, *files: tuple[str, str]) -> Path:
     monkeypatch.setenv("TOOLS_CONFIG", str(tmp_path / "jq-tools"))
     monkeypatch.setenv("PATH", f"{tmp_path}:/usr/bin:/bin")
     (tmp_path / "docker").write_text("#!/bin/sh\n")
     (tmp_path / "docker").chmod(0o755)
     src = tmp_path / "target"
     src.mkdir()
-    (src / "package.json").write_text("{}")
+    for name, text in files:
+        (src / name).write_text(text)
     git = ["git", "-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false", "-C", str(src)]
     subprocess.run([*git, "init", "-q"], check=True)
     subprocess.run([*git, "add", "-A"], check=True)
     subprocess.run([*git, "commit", "-qm", "x"], check=True)
+    return src
+
+
+@pytest.mark.parametrize("profile", ["ci", "quick"])
+def test_the_sandbox_layer_leaves_only_the_sandbox_for_vet_py_sandbox(tmp_path, monkeypatch, capsys, profile):
+    src = write_committed_target(tmp_path, monkeypatch, ("package.json", "{}"))
     assert vet.main(["run", str(src), "--dry-run", "--json", "--profile", profile, "--config", str(CI / "sandbox.yaml")]) == 0
     plan = json.loads(capsys.readouterr().out)["plan"]
     assert [p["check"] for p in plan if p["status"] == "PENDING"] == ["sandbox"]
+
+
+@pytest.mark.parametrize("profile", ["ci", "quick"])
+def test_the_dast_layer_leaves_only_dast_for_vet_py_dast(tmp_path, monkeypatch, capsys, profile):
+    src = write_committed_target(tmp_path, monkeypatch, ("index.html", "<html></html>"))
+    assert vet.main(["run", str(src), "--dry-run", "--json", "--profile", profile, "--config", str(CI / "dast.yaml")]) == 0
+    plan = json.loads(capsys.readouterr().out)["plan"]
+    assert [p["check"] for p in plan if p["status"] == "PENDING"] == ["dast"]
