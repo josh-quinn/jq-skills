@@ -95,6 +95,27 @@ def test_facts_come_from_globs_and_skip_node_modules_and_git_unless_named(tmp_pa
     assert facts["github_repo"] is False
 
 
+@pytest.mark.parametrize("files, fact", [
+    (["app.py", "manage.py"], "is_web_app"),
+    (["frontend/next.config.mjs"], "is_web_app"),
+    (["web/index.html"], "is_web_app"),
+    (["rails/config.ru"], "is_web_app"),
+    (["api/openapi.yaml"], "has_openapi"),
+    (["docs/swagger.json"], "has_openapi"),
+    (["compose.yaml"], "has_compose"),
+    (["docker/docker-compose.override.yml"], "has_compose"),
+    (["Dockerfile"], "has_dockerfile"),
+    (["deploy/app.Dockerfile"], "has_dockerfile"),
+    (["README.md"], None),
+])
+def test_web_and_container_facts_come_from_the_designs_file_globs(tmp_path, src, capsys, files, fact):
+    for f in files:
+        write(src, f, "x")
+    facts = dry_plan(tmp_path, src, capsys)["facts"]
+    for name in ("is_web_app", "has_openapi", "has_compose", "has_dockerfile"):
+        assert facts[name] is (name == fact), name
+
+
 def test_github_repo_fact_and_repo_placeholder_come_from_a_clones_origin(tmp_path, src, isolated):
     subprocess.run(["git", "-C", str(src), "remote", "add", "origin", "git@github.com:example/tool.git"], check=True)
     stub(isolated, "echo-repo", 'printf \'%s\' "$2" > "$1.repo"; printf \'%s\' \'' + CLEAN_SARIF + '\' > "$1"')
@@ -923,7 +944,7 @@ def test_privacy_runs_in_full_and_deep_and_the_sandbox_only_in_deep(tmp_path, sr
     write(src, "package.json", "{}")
     assert dict(vet.load_config([]).profiles) == {
         "quick": ("static",), "ci": ("reputation", "static", "release"), "full": ("reputation", "static", "release", "privacy"),
-        "deep": ("reputation", "static", "release", "privacy", "binary", "sandbox", "ai-audit")}
+        "deep": ("reputation", "static", "release", "privacy", "binary", "sandbox", "dast", "ai-audit")}
 
     def plan(*args):
         return {p["check"]: p for p in dry_plan(tmp_path, src, capsys, *args)["plan"]}

@@ -11,9 +11,9 @@ data_dir: ~/.local/share/jq-tools
 timeout: 900
 
 # A profile is the list of stages it runs. A check's stage must be one of these.
-# The privacy, sandbox and ai-audit stages hold agent checks: the coding agent runs them with
-# a skill. The sandbox runs the target's code and an ai-audit can cost money and hours, so
-# only `deep` includes them. `ci` is everything that needs no agent, for a CI runner.
+# The privacy, sandbox, dast and ai-audit stages hold agent checks: the coding agent runs them
+# with a skill. The sandbox and dast run the target's code and an ai-audit can cost money and
+# hours, so only `deep` includes them. `ci` is everything that needs no agent, for a CI runner.
 # The release stage checks the assets `--release` downloads; its checks need has_release, so
 # without --release they are NA. The binary stage reads a release binary with an agent.
 default_profile: quick
@@ -21,7 +21,7 @@ profiles:
   quick: [static]
   ci: [reputation, static, release]
   full: [reputation, static, release, privacy]
-  deep: [reputation, static, release, privacy, binary, sandbox, ai-audit]
+  deep: [reputation, static, release, privacy, binary, sandbox, dast, ai-audit]
 
 # Facts a check can require in `when`; `a|b` in `when` holds when either fact does.
 # Each fact is true when any of its globs matches a file
@@ -70,6 +70,40 @@ facts:
     - ".github/workflows/*.yaml"
     - "**/action.yml"
     - "**/action.yaml"
+  # A web application, by the files its framework or server leaves in the code (matched by file
+  # name only: the file's content is never read here). DAST runs against one. Globs are the
+  # step 6 design's: a name the user can extend, since it is data in vet.yaml.
+  is_web_app:
+    - "**/manage.py"
+    - "**/wsgi.py"
+    - "**/asgi.py"
+    - "**/app.py"
+    - "**/next.config.*"
+    - "**/nuxt.config.*"
+    - "**/vite.config.*"
+    - "**/svelte.config.*"
+    - "**/angular.json"
+    - "**/config.ru"
+    - "**/index.html"
+    - "**/*.html"
+  # How the target is started as a container: a compose file, or a Dockerfile.
+  has_compose:
+    - "compose.yaml"
+    - "compose.yml"
+    - "docker-compose.yaml"
+    - "docker-compose.yml"
+    - "**/docker-compose*.y*ml"
+  has_dockerfile:
+    - "Dockerfile"
+    - "**/Dockerfile"
+    - "**/*.Dockerfile"
+    - "Containerfile"
+  # An OpenAPI document, for the API scan from the spec.
+  has_openapi:
+    - "**/openapi*.y*ml"
+    - "**/openapi*.json"
+    - "**/swagger*.json"
+    - "**/swagger*.y*ml"
 
 # How findings become a verdict. A matcher matches a finding when every key it names matches:
 #   severity: this level or worse (critical > high > medium > low > info)
