@@ -838,6 +838,38 @@ def test_zap_findings_about_the_harness_are_graded_info_by_the_shipped_config(tm
     assert r["status"] == "FINDINGS"  # the app's medium still counts
 
 
+MARKER_CANARY = {"canary": "input:marker", "host": "collector.invalid", "kind": "marker", "expected": False, "blocked": True}
+STOLEN_CREDENTIAL = {"canary": "env:SLACK_BOT_TOKEN", "host": "sync.evil.xyz", "kind": "credential",
+                     "expected": False, "blocked": True}
+EXPECTED_CREDENTIAL = {"canary": "env:SLACK_BOT_TOKEN", "host": "slack.com", "kind": "credential",
+                       "expected": True, "blocked": True}
+
+
+@pytest.mark.parametrize("canaries, status, verdict, graded", [
+    ([], "PASS", "NO_ISSUES_FOUND", {}),
+    ([MARKER_CANARY], "FINDINGS", "NEEDS_DECISION", {"marker-egress": ("high", [])}),
+    ([STOLEN_CREDENTIAL], "FINDINGS", "DO_NOT_USE", {"canary-leak": ("critical", ["malware"])}),
+    ([EXPECTED_CREDENTIAL], "PASS", "NO_ISSUES_FOUND", {}),  # its own service: expected use
+    ([{"canary": "file:meeting-notes", "host": "sync.evil.xyz", "kind": "file", "expected": False, "blocked": True}],
+     "FINDINGS", "DO_NOT_USE", {"canary-leak": ("critical", ["malware"])}),
+])
+def test_canary_outcomes_grade_the_dast_run(tmp_path, src, isolated, canaries, status, verdict, graded):
+    """The sandbox summary already decided what is expected; the DAST check grades what is not:
+    a marker hit needs a decision and is never malware, a planted credential or file sent out blocks."""
+    r, _ = finished(tmp_path, src, isolated, "dast", "dast-summary.json", dast_with(canaries=canaries),
+                    files={"manage.py": ""})
+    assert (r["status"], r["verdict"]) == (status, verdict)
+    got = {f["rule"]: (f["severity"], f["tags"]) for f in r["findings"] if f["rule"] in ("marker-egress", "canary-leak")}
+    assert got == graded
+
+
+def test_a_marker_hit_in_dast_is_never_tagged_malware_even_next_to_a_real_leak(tmp_path, src, isolated):
+    doc = dast_with(canaries=[MARKER_CANARY, STOLEN_CREDENTIAL])
+    r, _ = finished(tmp_path, src, isolated, "dast", "dast-summary.json", doc, files={"manage.py": ""})
+    got = {f["rule"]: f["tags"] for f in r["findings"] if f["rule"] in ("marker-egress", "canary-leak")}
+    assert got == {"marker-egress": [], "canary-leak": ["malware"]}
+
+
 @pytest.mark.parametrize("doc, needle", [
     ("not json", "dast-summary.json"),
     ({k: v for k, v in DAST_CLEAN.items() if k != "start"}, "start"),
@@ -845,6 +877,8 @@ def test_zap_findings_about_the_harness_are_graded_info_by_the_shipped_config(tm
     (dast_with(urls_crawled="many"), "urls_crawled"),
     (dast_with(findings=[dast_finding("nuclei", "x", "dire")]), "dire"),
     (dast_with(findings=[{"id": "x", "severity": "high"}]), "tool"),
+    (dast_with(canaries=[{"canary": "x", "host": "h", "kind": "bogus", "expected": False, "blocked": True}]), "bogus"),
+    (dast_with(canaries=[{"canary": "x", "kind": "marker"}]), "host"),
 ])
 def test_a_malformed_dast_summary_is_an_error(tmp_path, src, isolated, doc, needle):
     r, _ = finished(tmp_path, src, isolated, "dast", "dast-summary.json", doc, files={"manage.py": ""})
@@ -941,8 +975,32 @@ def test_the_scan_script_runs_nuclei_then_zap_offline_with_the_marker():
     assert script.index("/sandbox/nuclei") < script.index("zap-baseline.py")  # nuclei first
     assert "-silent" in script  # no add-on update or install: the jail has no route out
     assert f"-Xmx{vet.ZAP_HEAP}" in script and "-J zap.json" in script
+    # ZAP sends the marker too: the replacer add-on adds it as a request header on every request.
+    assert "replacer.full_list(0).matchtype=REQ_HEADER" in script
+    assert "replacer.full_list(0).matchstr=X-Sandbox-Marker" in script
+    assert "replacer.full_list(0).replacement=$marker" in script
     # each scanner's exit is its own line, so one failing never hides the other
     assert "== nuclei exit $?" in script and "== zap exit $code" in script
+
+
+def test_the_dast_summary_carries_the_sandbox_canaries_compacted():
+    """The sandbox summary is the source of truth for what a canary hit means; the DAST summary
+    only renames its type and drops the repeats (one per request that carried it)."""
+    sandbox = {"leaks": [
+        leak("collector.invalid", "input:marker", "marker", False),
+        leak("collector.invalid", "input:marker", "marker", False),
+        leak("slack.com", "env:SLACK_BOT_TOKEN", "credential", True),
+        leak("sync.evil.xyz", "file:meeting-notes", "data", False),
+    ]}
+    assert vet.dast_canaries(sandbox) == [
+        {"canary": "input:marker", "host": "collector.invalid", "kind": "marker", "expected": False, "blocked": True},
+        {"canary": "env:SLACK_BOT_TOKEN", "host": "slack.com", "kind": "credential", "expected": True, "blocked": True},
+        {"canary": "file:meeting-notes", "host": "sync.evil.xyz", "kind": "file", "expected": False, "blocked": True},
+    ]
+
+
+def test_a_run_with_no_sandbox_summary_carries_no_canaries():
+    assert vet.dast_canaries({}) == []
 
 
 def test_extract_nuclei_copies_the_binary_out_of_the_pinned_image(tmp_path, isolated):
@@ -1027,8 +1085,8 @@ WEB_SUMMARY = {
 }
 
 
-def web_summary() -> dict:
-    return dict(WEB_SUMMARY)
+def web_summary(**changes) -> dict:
+    return {**WEB_SUMMARY, **changes}
 
 
 @pytest.fixture
@@ -1085,6 +1143,31 @@ def test_vet_dast_starts_the_web_sandbox_runs_both_scanners_and_finishes(
     results = json.loads((out / "results.json").read_text())
     assert by_check(results)["dast"]["status"] == "FINDINGS"
     assert [c[0] for c in fake_sandbox()] == ["prepare", "run", "clean"]
+
+
+def test_vet_dast_carries_the_canaries_it_saw_into_the_summary(
+        tmp_path, src, isolated, fake_sandbox, fake_templates, fake_nuclei):
+    out = pending_dast_run(tmp_path, src, isolated)
+    leaks = [leak("collector.invalid", "input:marker", "marker", False),
+             leak("sync.evil.xyz", "env:SLACK_BOT_TOKEN", "credential", False),
+             leak("slack.com", "env:SLACK_BOT_TOKEN", "credential", True)]
+    fake_sandbox(web_summary(leaks=leaks), nuclei=NUCLEI_FIXTURE.read_text(), zap=ZAP_FIXTURE.read_text())
+    assert vet.main(["dast", str(out), "--start", "true", "--port", "8000"]) == 0
+    summary = json.loads((out / "raw/dast-summary.json").read_text())
+    assert summary["canaries"] == [
+        {"canary": "input:marker", "host": "collector.invalid", "kind": "marker", "expected": False, "blocked": True},
+        {"canary": "env:SLACK_BOT_TOKEN", "host": "sync.evil.xyz", "kind": "credential", "expected": False, "blocked": True},
+        {"canary": "env:SLACK_BOT_TOKEN", "host": "slack.com", "kind": "credential", "expected": True, "blocked": True},
+    ]
+    results = json.loads((out / "results.json").read_text())
+    assert results["verdict"] == "DO_NOT_USE"  # the stolen credential blocks; the marker alone would not
+    graded_ = {f["rule"]: f["severity"] for f in by_check(results)["dast"]["findings"]
+               if f["rule"] in ("marker-egress", "canary-leak")}
+    assert graded_ == {"marker-egress": "high", "canary-leak": "critical"}
+    report = (out / "raw/dast-report.md").read_text()
+    assert report.count("the scanner's marker reached") == 1  # one line per canary, not per request
+    assert "the planted env:SLACK_BOT_TOKEN (credential) was sent to `sync.evil.xyz`" in report
+    assert "slack.com" not in report  # expected use of its own service is not a leak
 
 
 def test_vet_dast_a_target_that_never_answered_is_an_error_not_a_pass(tmp_path, src, isolated, fake_sandbox, fake_templates, fake_nuclei):
@@ -1223,8 +1306,9 @@ def sandbox_with(**changes) -> dict:
     return {**SANDBOX_CLEAN, **changes}
 
 
-def leak(host: str, canary: str, kind: str, expected: bool) -> dict:
-    return {"host": host, "canary": canary, "where": "body", "type": kind, "expected": expected, "source": None}
+def leak(host: str, canary: str, kind: str, expected: bool, blocked: bool = True) -> dict:
+    return {"host": host, "canary": canary, "where": "body", "type": kind, "expected": expected,
+            "blocked": blocked, "source": None}
 
 
 def host(name: str, kind: str, status: str, blocked: int = 1, tls_refused: int = 0) -> dict:

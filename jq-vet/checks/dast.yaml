@@ -35,7 +35,11 @@ notes: >-
   vulnerability templates but never fuzz, dos or intrusive ones. Then the ZAP baseline runs
   in the same container: a spider and the passive scan only, never an attack, with its add-on
   updates off (the jail has no route out) and a bounded JVM heap. Templates are pinned and
-  seeded on the host, so the jail needs no route out. A vulnerability it finds is a decision
-  for the user, not a block; only a planted canary sent out, or a connection around the
-  proxy, blocks. A target that never answered is an ERROR, and a timeout or a scanner that
-  never ran is a coverage gap, never a pass.
+  seeded on the host, so the jail needs no route out. Both scanners send the sandbox's marker
+  on every request, and the summary carries the proxy's canary sightings: a marker that
+  reaches another host is a high finding that needs a decision and is never malware, while a
+  planted credential or file sent anywhere but its own service is critical, tagged malware,
+  and blocks. A vulnerability it finds is a decision for the user, not a block; only a
+  planted canary sent out, or a connection around the proxy, blocks. A target that never
+  answered is an ERROR, and a timeout or a scanner that never ran is a coverage gap, never a
+  pass.

@@ -69,6 +69,18 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Versions follow [SemVer
   app.
 - `jq-privacy-sandbox`: each canary sighting in `sandbox-summary.json` says whether the proxy
   blocked the request that carried it (`blocked`).
+- `jq-vet` DAST, unit 5: both scanners send the marker on every request, and the DAST
+  summary grades what the sandbox proxy saw. ZAP carries it through its replacer add-on,
+  configured on ZAP's command line (`replacer.full_list(0)`, a request header), since the
+  jail has no add-on marketplace; nuclei already sends the same header with `-H`.
+  `dast-summary.json` now carries `canaries` (canary, host, kind `marker`/`credential`/`file`,
+  `expected`, `blocked`), taken from `sandbox-summary.json` without reclassifying it: the
+  sandbox already decides what is expected (its own service, or the marker back at the
+  target). A marker that reaches another host is a high finding that needs a decision and is
+  never tagged malware; a planted credential or file sent anywhere else is critical, tagged
+  malware, and blocks. The DAST report lists one line per canary, not per request that
+  carried it. Two fixture apps for the smokes (a header forwarder, a token sender) are in
+  `jq-vet/tests/fixtures/dast/`.
 - `jq-privacy-sandbox`: the target probe prints its HTTP status whichever of curl or wget it
   used (a silent probe read as no answer, so a target that answered was reported as never
   having answered), and `sandbox.py run` exits with the run's code (125: the target never

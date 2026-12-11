@@ -127,6 +127,13 @@ target that never answered is an `ERROR`, never a pass. One scanner failing or h
 time budget is a coverage gap that keeps the other's findings, and the summary names it; only
 when neither ran is the check an `ERROR`.
 
+Both scanners send the sandbox's marker on every request (nuclei as a header, ZAP through
+its replacer add-on), so a request the target forwards out is attributable to the scan.
+`dast-summary.json` also carries the proxy's canary sightings as `canaries`, exactly as
+`sandbox-summary.json` classified them: a marker that reaches another host is a high finding
+that needs a decision and is never malware, while a planted credential or file sent anywhere
+but its own service is critical, tagged malware, and blocks the verdict.
+
 ## Run it on GitHub
 
 `ci/vet.yml` is a GitHub Actions workflow that runs `vet.py` on a throwaway runner, so the

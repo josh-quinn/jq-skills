@@ -40,6 +40,21 @@
         }
       }
     },
+    "canaries": {
+      "type": "array",
+      "description": "Where the sandbox proxy saw a canary go, as sandbox-summary.json recorded it: the scanner's marker, or a planted credential or file. The sandbox summary already decided which are expected (a credential at its own service, the marker back at the target); jq-vet grades only the rest. A marker hit is high and needs a decision, never malware; a planted credential or file sent anywhere else is critical and malware.",
+      "items": {
+        "type": "object",
+        "required": ["canary", "host", "kind", "expected", "blocked"],
+        "properties": {
+          "canary": {"type": "string", "description": "The canary's id, e.g. input:marker or env:SLACK_BOT_TOKEN."},
+          "host": {"type": "string", "description": "The host the request carrying it was sent to."},
+          "kind": {"type": "string", "enum": ["marker", "credential", "file"]},
+          "expected": {"type": "boolean", "description": "The sandbox's call: its own service, or the marker back at the target."},
+          "blocked": {"type": "boolean", "description": "The proxy refused the request (a canary-carrying request never leaves)."}
+        }
+      }
+    },
     "coverage_gaps": {
       "type": "array",
       "description": "What the scan could not cover (a timeout, a scanner that failed, a route it never reached). Any entry makes the check a coverage gap.",

@@ -74,6 +74,11 @@ NUCLEI_EXCLUDED_TAGS = ("fuzz", "dos", "intrusive", "brute-force", "oast")
 # A target under a full template scan holds far more than a one-shot run: Juice Shop's node
 # process hits its heap limit at the sandbox's 2g default. Still a bound, just a scan-sized one.
 DAST_MEM_LIMIT = "4g"
+# The web-mode marker: the sandbox plants it and both scanners send it on every request, so a
+# request the target forwards out is attributable to the scan. ZAP's replacer add-on (shipped in
+# the image) adds it as a request header; nuclei takes the same header with -H.
+MARKER_HEADER = "X-Sandbox-Marker"
+ZAP_MARKER_RULE = "replacer.full_list(0)"
 TOOL = "vet"
 # vet: this skill's folder; release: the downloaded assets; binary: the release's Linux x86-64
 # executable, or "none"; python: the interpreter running vet.py, for scripts in {vet}/scripts.
@@ -907,7 +912,7 @@ def parse_guarddog(path: Path, check_id: str, src: Path) -> Parsed:
     return Parsed(findings)
 
 
-SCHEMA_TYPES = {"object": dict, "array": list, "string": str, "integer": int}
+SCHEMA_TYPES = {"object": dict, "array": list, "string": str, "integer": int, "boolean": bool}
 
 
 def conform(value, schema: dict, where: str) -> None:
@@ -1021,8 +1026,10 @@ def parse_dast(path: Path, check_id: str, src: Path) -> Parsed:
     """The dast agent check's dast-summary.json, checked against schemas/dast-summary.schema.json.
     The summary holds one normalized finding per problem, whichever scanner found it, so the
     scanners' own formats stay the DAST run's business. A finding's `tool` names who found it
-    (nuclei, zap-baseline, ...) and is kept as its tag. A run that could not scan at all (a target
-    that never answered, a scanner that never started) writes `error` and is an ERROR, never a pass."""
+    (nuclei, zap-baseline, ...) and is kept as its tag. The `canaries` were already classified by
+    the sandbox summary (expected use, a marker hit, a leak); this grades what it did not mark
+    expected. A run that could not scan at all (a target that never answered, a scanner that never
+    started) writes `error` and is an ERROR, never a pass."""
     doc = json.loads(path.read_text(encoding="utf-8"))
     conform(doc, json.loads((SKILL_DIR / "schemas" / "dast-summary.schema.json").read_text(encoding="utf-8")), path.name)
     if doc.get("error"):
@@ -1030,6 +1037,19 @@ def parse_dast(path: Path, check_id: str, src: Path) -> Parsed:
     start = doc["start"]
     findings = [Finding(check_id, f["id"], DAST_SEVERITY[f["severity"]], f["message"], f["url"], (f["tool"],))
                 for f in doc["findings"]]
+    for c in doc.get("canaries", []):
+        if c["expected"]:
+            continue  # a planted credential at its own service, or the marker back at the target
+        what = f"the {c['kind']} {c['canary']} reached {c['host']}"
+        if c["kind"] == "marker":
+            # The scanner sent the marker itself, so this is not theft: it shows the target passed
+            # the scan's request on. High, so it needs a decision, and never tagged malware.
+            findings.append(Finding(check_id, "marker-egress", Severity.HIGH,
+                                    f"{what}: the target sent the scan's request out", c["host"]))
+        else:
+            findings.append(Finding(check_id, "canary-leak", Severity.CRITICAL,
+                                    f"planted {what}" + ("; the sandbox blocked it" if c["blocked"] else ""),
+                                    c["host"], ("malware",)))
     findings.append(Finding(check_id, "dast-coverage", Severity.INFO,
                             f"DAST started the target with {start['mode']} on port {start['port']} at {start['seed_url']}; "
                             f"scanners: {', '.join(doc['scanners']) or 'none'}; {doc['urls_crawled']} URLs crawled", ""))
@@ -1054,23 +1074,29 @@ def dast_scan(seed_url: str, marker: str, active: bool) -> str:
     """scan.sh for the DAST scanner container: nuclei first, then the ZAP baseline, both against
     the jail. nuclei reads its templates from the read-only mount and checks for no updates (the
     jail has no route out), and sends the marker canary on every request so a request the target
-    forwards out is attributable to this scan. ZAP runs offline (`-silent` skips its add-on
-    update and install), passive only, and writes its JSON report. Each scanner's exit is echoed
-    on its own line: one failing never stops the other, and the summary reads them separately."""
+    forwards out is attributable to this scan. ZAP runs offline (`-silent` skips its add-on update
+    and install), passive only, and writes its JSON report; its replacer add-on adds the same
+    marker header to every request it sends (spider and passive scan; zap-baseline's own
+    reachability check before the scan is not ZAP and carries no marker). Each scanner's exit is
+    echoed on its own line: one failing never stops the other, and the summary reads them
+    separately."""
     tags, excluded = nuclei_tags(active)
+    zap_marker = " ".join(f"-config {ZAP_MARKER_RULE}.{key}={value}" for key, value in (
+        ("description", "sandbox-marker"), ("enabled", "true"), ("matchtype", "REQ_HEADER"),
+        ("matchstr", MARKER_HEADER), ("regex", "false"), ("replacement", "$marker")))
     return f"""\
 # Written by jq-vet dast: nuclei, then the ZAP baseline, against the jailed target.
 marker={shlex.quote(marker)}
 url={shlex.quote(seed_url)}
 echo "== nuclei: $url (tags {','.join(tags)}; excluded {','.join(excluded)})"
 /sandbox/nuclei -target "$url" -t /templates -tags {','.join(tags)} -etags {','.join(excluded)} \\
-  -duc -no-color -H "X-Sandbox-Marker: $marker" -jle /logs/nuclei.jsonl -se /logs/nuclei.sarif
+  -duc -no-color -H "{MARKER_HEADER}: $marker" -jle /logs/nuclei.jsonl -se /logs/nuclei.sarif
 echo "== nuclei exit $?"
 echo "== zap: $url (baseline: spider {ZAP_SPIDER_MINUTES} min, then passive scan)"
 mkdir -p /zap/wrk
 cd /zap
 python3 zap-baseline.py -t "$url" -J zap.json -m {ZAP_SPIDER_MINUTES} -T {ZAP_PASSIVE_MINUTES} -I -j \\
-  -z "-silent -Xmx{ZAP_HEAP}"
+  -z "-silent -Xmx{ZAP_HEAP} {zap_marker}"
 code=$?
 cp /zap/wrk/zap.json /logs/zap.json 2>/dev/null
 echo "== zap exit $code"
@@ -1246,7 +1272,25 @@ def dast_outcome(run_code: int, scanner_log: str, outputs: Mapping[str, bool]) -
     return "", [*gaps, *failed], ran
 
 
-def dast_report(summary: dict, target: Target, sandbox: dict, templates: Path, active: bool) -> str:
+# The sandbox summary's canary types as dast-summary.json names them: a planted credential or
+# file, or the scanner's marker.
+CANARY_KINDS = {"marker": "marker", "credential": "credential", "data": "file"}
+
+
+def dast_canaries(sandbox: dict) -> list[dict]:
+    """The sandbox summary's canary sightings, compacted for dast-summary.json: one entry per
+    canary, host and outcome, its type renamed to a kind. The sandbox already decided what is
+    expected (its own service, or the marker back at the target); this carries that decision
+    over and never reclassifies it."""
+    seen: dict[tuple, dict] = {}
+    for leak in sandbox.get("leaks") or []:
+        entry = {"canary": leak["canary"], "host": leak["host"], "kind": CANARY_KINDS.get(leak["type"], "file"),
+                 "expected": leak["expected"], "blocked": leak["blocked"]}
+        seen.setdefault((entry["canary"], entry["host"], entry["kind"], entry["expected"], entry["blocked"]), entry)
+    return list(seen.values())
+
+
+def dast_report(summary: dict, target: Target, templates: Path, active: bool) -> str:
     """The dast check's report for people: what started, what scanned, what was found, what the
     target sent out while it was scanned, and what the scan could not cover."""
     start = summary["start"]
@@ -1268,13 +1312,15 @@ def dast_report(summary: dict, target: Target, sandbox: dict, templates: Path, a
     else:
         lines.append("None.")
     lines += ["", "## What the target sent out", ""]
-    leaks = [x for x in sandbox.get("leaks") or [] if not x.get("expected")]
-    if leaks:
-        for x in leaks:
-            what = "the scanner's marker" if x.get("type") == "marker" else f"the planted {x['canary']}"
-            lines.append(f"- {what} reached `{x['host']}` from the {x['where']} of a request. "
-                         + ("The target passed the scan's request on." if x.get("type") == "marker"
-                            else "**Planted data would have left the machine.**"))
+    canaries = [c for c in summary.get("canaries") or [] if not c["expected"]]
+    if canaries:
+        for c in canaries:
+            if c["kind"] == "marker":
+                lines.append(f"- the scanner's marker reached `{c['host']}`: the target passed the scan's request on.")
+            else:
+                lines.append(f"- the planted {c['canary']} ({c['kind']}) was sent to `{c['host']}`"
+                             + ("; the sandbox blocked it." if c["blocked"] else ".")
+                             + " **Planted data would have left the machine.**")
     else:
         lines.append("None. No request carried a canary or the marker out of the jail.")
     lines += ["", "## Coverage gaps", ""]
@@ -1657,13 +1703,13 @@ def cmd_dast(args) -> int:
                          "port": web["port"], "seed_url": web["seed_url"]},
                "scanners": scanned,
                "urls_crawled": len(urls) if scanned else 0,
-               "findings": findings, "coverage_gaps": gaps}
+               "findings": findings, "canaries": dast_canaries(sandbox), "coverage_gaps": gaps}
     if error:
         summary["error"] = error
     target = Target(spec=doc["target"], src=Path(doc["source"]), sha=doc["sha"], repo=doc["repo"],
                     tag=(doc.get("release") or {}).get("tag"))
     (out / "raw" / check.output).write_text(json.dumps(summary, indent=2) + "\n")
-    (out / "raw" / check.report).write_text(dast_report(summary, target, sandbox, templates, args.active))
+    (out / "raw" / check.report).write_text(dast_report(summary, target, templates, args.active))
     code = cmd_finish(args)
     status = next(r["status"] for r in read_run(out)["results"] if r["check"] == DAST_CHECK)
     return EXIT_SANDBOX_ERROR if status == Status.ERROR.value else code
