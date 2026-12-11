@@ -828,6 +828,16 @@ def test_dast_findings_keep_their_severity_url_and_tool(tmp_path, src, isolated)
     assert got["sqli"] == ("high", "http://target:3000/login", ["zap-baseline"])  # a bug in the app, not malware
 
 
+def test_zap_findings_about_the_harness_are_graded_info_by_the_shipped_config(tmp_path, src, isolated):
+    """A private address in a response is the jail's network, not the app (classify, not code)."""
+    doc = dast_with(findings=[dast_finding("zap-baseline", "2", "low"),
+                              dast_finding("zap-baseline", "10038-1", "medium")])
+    r, _ = finished(tmp_path, src, isolated, "dast", "dast-summary.json", doc, files={"manage.py": ""})
+    got = {f["rule"]: f["severity"] for f in r["findings"] if f["rule"] != "dast-coverage"}
+    assert got == {"2": "info", "10038-1": "medium"}
+    assert r["status"] == "FINDINGS"  # the app's medium still counts
+
+
 @pytest.mark.parametrize("doc, needle", [
     ("not json", "dast-summary.json"),
     ({k: v for k, v in DAST_CLEAN.items() if k != "start"}, "start"),
@@ -854,6 +864,7 @@ def test_dast_ships_on_as_a_consent_check_in_the_deep_profile(tmp_path, src, iso
 
 
 NUCLEI_FIXTURE = FIXTURES / "nuclei.jsonl"
+ZAP_FIXTURE = FIXTURES / "zap.json"
 
 
 def test_the_nuclei_reader_normalizes_its_jsonl_into_the_summarys_findings():
@@ -875,6 +886,40 @@ def test_the_nuclei_reader_skips_a_truncated_last_line(tmp_path):
     assert [f["id"] for f in findings] == ["a"] and unreadable == 1
 
 
+# --- dast: the ZAP baseline ------------------------------------------------------
+
+
+def test_the_zap_reader_normalizes_its_json_report_into_the_summarys_findings():
+    findings = vet.read_zap(ZAP_FIXTURE)
+    got = {(f["id"], f["url"]): f for f in findings}
+    csp = got[("10038-1", "http://target:3000/")]
+    assert (csp["tool"], csp["severity"], csp["message"]) == (
+        "zap-baseline", "medium", "Content Security Policy (CSP) Header Not Set")
+    assert got[("10028", "http://target:3000/redirect?to=https://github.com/juice-shop/juice-shop")]["severity"] == "high"
+    assert got[("2", "http://target:3000/rest/admin/application-configuration")]["severity"] == "low"
+    assert got[("10109", "http://target:3000/")]["severity"] == "info"
+    assert len(findings) == len(got)  # one entry per alert, variant and URL
+
+
+@pytest.mark.parametrize("risk, severity", [
+    ("3", "high"), ("2", "medium"), ("1", "low"), ("0", "info"), ("9", "info"), (None, "info"),
+])
+def test_zap_risk_codes_map_to_severities(tmp_path, risk, severity):
+    alert = {"alertRef": "1-2", "name": "x", "instances": [{"uri": "http://t/"}]}
+    if risk is not None:
+        alert["riskcode"] = risk
+    findings = vet.read_zap(write(tmp_path, "zap.json", json.dumps({"site": [{"alerts": [alert]}]})))
+    assert [(f["id"], f["severity"]) for f in findings] == [("1-2", severity)]
+
+
+def test_the_zap_reader_keeps_a_repeated_instance_once_and_falls_back_to_the_site_name(tmp_path):
+    doc = {"site": [{"@name": "http://t:3000", "alerts": [
+        {"pluginid": "7", "riskcode": "2", "name": "n",
+         "instances": [{"uri": "http://t/a"}, {"uri": "http://t/a"}, {"uri": ""}]}]}]}
+    findings = vet.read_zap(write(tmp_path, "zap.json", json.dumps(doc)))
+    assert [(f["id"], f["url"]) for f in findings] == [("7", "http://t/a"), ("7", "http://t:3000")]
+
+
 def test_nuclei_tags_are_safe_by_default_and_active_widens_without_the_intrusive_ones():
     tags, excluded = vet.nuclei_tags(active=False)
     assert {"tech", "detect", "exposure", "misconfig"} <= set(tags)
@@ -885,13 +930,50 @@ def test_nuclei_tags_are_safe_by_default_and_active_widens_without_the_intrusive
     assert excluded_active == excluded and not set(excluded) & set(active)
 
 
-def test_the_nuclei_scan_script_uses_the_mounted_templates_offline_with_the_marker():
-    script = vet.nuclei_scan("http://target:3000/", "marker-abc", active=False)
+def test_the_scan_script_runs_nuclei_then_zap_offline_with_the_marker():
+    script = vet.dast_scan("http://target:3000/", "marker-abc", active=False)
     assert "-t /templates" in script and "-duc" in script
     assert "-tags tech,detect,exposure,misconfig" in script
     assert "-etags fuzz,dos,intrusive,brute-force,oast" in script
     assert 'X-Sandbox-Marker: $marker' in script and "marker-abc" in script
     assert "-u " not in script  # never updates templates: the jail has no route out
+    assert "/sandbox/nuclei" in script and "zap-baseline.py" in script
+    assert script.index("/sandbox/nuclei") < script.index("zap-baseline.py")  # nuclei first
+    assert "-silent" in script  # no add-on update or install: the jail has no route out
+    assert f"-Xmx{vet.ZAP_HEAP}" in script and "-J zap.json" in script
+    # each scanner's exit is its own line, so one failing never hides the other
+    assert "== nuclei exit $?" in script and "== zap exit $code" in script
+
+
+def test_extract_nuclei_copies_the_binary_out_of_the_pinned_image(tmp_path, isolated):
+    dest = tmp_path / "out" / "nuclei"
+    dest.parent.mkdir()
+    stub(isolated, "docker", f"""\
+if [ "$1" = create ]; then shift; exit 0; fi
+if [ "$1" = cp ]; then printf 'fake-nuclei' > "{dest}"; exit 0; fi
+if [ "$1" = rm ]; then exit 0; fi
+exit 1""")
+    assert vet.extract_nuclei(vet.NUCLEI_IMAGE, dest) == dest
+    assert dest.read_text() == "fake-nuclei" and dest.stat().st_mode & 0o111
+
+
+def test_a_scan_script_that_runs_out_of_time_is_a_gap_never_a_pass():
+    error, gaps, ran = vet.dast_outcome(0, "== nuclei exit 0\n== zap exit 124\n", {"nuclei": True, "zap": False})
+    assert (error, ran) == ("", ["nuclei"])  # zap never wrote a report
+    assert any("zap" in g and "time budget" in g for g in gaps)
+    assert any("zap wrote no output" in g for g in gaps)
+
+
+def test_one_scanner_failing_keeps_the_others_results_and_is_a_gap():
+    error, gaps, ran = vet.dast_outcome(0, "== nuclei exit 0\n== zap exit 3\n", {"nuclei": True, "zap": True})
+    assert (error, ran) == ("", ["nuclei", "zap"])
+    assert gaps == ["zap exited 3"]
+
+
+def test_no_scanner_running_at_all_is_an_error():
+    error, gaps, ran = vet.dast_outcome(0, "== nuclei exit 127\n== zap exit 126\n", {"nuclei": False, "zap": False})
+    assert ran == [] and "nuclei did not start (exit 127)" in error and "zap did not start (exit 126)" in error
+    assert gaps == []
 
 
 def templates_archive(root: str = f"nuclei-templates-{vet.NUCLEI_TEMPLATES_VERSION}") -> bytes:
@@ -939,14 +1021,14 @@ WEB_SUMMARY = {
     "settings": {"web": {"start": "python -m http.server 8000", "port": 8000, "seed_url": "http://target:8000/"},
                  "image": False},
     "hosts": [], "leaks": [], "bypass_lookups": [], "bypass_connections": [],
-    "logs": {"install.log": "== install: true\n== exit 0", "run.log": "(no log)", "scanner.log": "== scan: x\n== exit 0"},
+    "logs": {"install.log": "== install: true\n== exit 0", "run.log": "(no log)",
+             "scanner.log": "== nuclei exit 0\n== zap exit 0"},
     "tools_listed": False,
 }
 
 
-def web_summary(scanner_exit: int | None = 0) -> dict:
-    log = "(no log)" if scanner_exit is None else f"== scan: x\n== exit {scanner_exit}"
-    return {**WEB_SUMMARY, "logs": {**WEB_SUMMARY["logs"], "scanner.log": log}}
+def web_summary() -> dict:
+    return dict(WEB_SUMMARY)
 
 
 @pytest.fixture
@@ -966,34 +1048,48 @@ def pending_dast_run(tmp_path, src, isolated, profile: str = "deep") -> Path:
     return out
 
 
-def test_vet_dast_starts_the_web_sandbox_scans_with_nuclei_and_finishes(tmp_path, src, isolated, fake_sandbox, fake_templates):
+@pytest.fixture
+def fake_nuclei(monkeypatch):
+    """extract_nuclei without Docker: writes the binary it would have copied."""
+    def extract(image, dest):
+        dest.write_text("fake-nuclei")
+        dest.chmod(0o755)
+        return dest
+    monkeypatch.setattr(vet, "extract_nuclei", extract)
+
+
+def test_vet_dast_starts_the_web_sandbox_runs_both_scanners_and_finishes(
+        tmp_path, src, isolated, fake_sandbox, fake_templates, fake_nuclei):
     out = pending_dast_run(tmp_path, src, isolated)
-    fake_sandbox(web_summary(), nuclei=NUCLEI_FIXTURE.read_text())
+    fake_sandbox(web_summary(), nuclei=NUCLEI_FIXTURE.read_text(), zap=ZAP_FIXTURE.read_text())
     assert vet.main(["dast", str(out), "--start", "python -m http.server 8000", "--port", "8000"]) == 0
     prepare = fake_sandbox()[0]
     assert "--web" in prepare
     assert prepare[prepare.index("--start") + 1] == "python -m http.server 8000"
     assert prepare[prepare.index("--port") + 1] == "8000"
     assert prepare[prepare.index("--target") + 1] == str(out / "source")
-    assert prepare[prepare.index("--scanner-image") + 1] == vet.NUCLEI_IMAGE
+    assert prepare[prepare.index("--scanner-image") + 1] == vet.ZAP_IMAGE
     assert prepare[prepare.index("--scanner-mount") + 1] == f"{fake_templates}:/templates:ro"
     scan = (out / "sandbox/sandbox-1/sandbox/scan.sh").read_text()
     assert "-tags tech,detect,exposure,misconfig" in scan and "marker-fake" in scan
+    assert (out / "sandbox/sandbox-1/sandbox/nuclei").is_file()
     summary = json.loads((out / "raw/dast-summary.json").read_text())
     assert summary["start"] == {"mode": "source", "port": 8000, "seed_url": "http://target:8000/"}
-    assert summary["scanners"] == ["nuclei"] and summary["coverage_gaps"] == []
-    assert summary["urls_crawled"] == 4  # the seed plus the 3 distinct finding URLs
-    assert "tech-detect:google-font-api" in {f["id"] for f in summary["findings"]}
+    assert summary["scanners"] == ["nuclei", "zap"] and summary["coverage_gaps"] == []
+    tools = {f["tool"] for f in summary["findings"]}
+    assert tools == {"nuclei", "zap-baseline"}
+    assert summary["urls_crawled"] == len({"http://target:8000/", *(f["url"] for f in summary["findings"])})
     report = (out / "raw/dast-report.md").read_text()
-    assert report.startswith("# DAST run") and "[medium] nuclei `prometheus-metrics`" in report
+    assert report.startswith("# DAST run")
+    assert "[medium] nuclei `prometheus-metrics`" in report and "[high] zap-baseline `10028`" in report
     results = json.loads((out / "results.json").read_text())
     assert by_check(results)["dast"]["status"] == "FINDINGS"
     assert [c[0] for c in fake_sandbox()] == ["prepare", "run", "clean"]
 
 
-def test_vet_dast_a_target_that_never_answered_is_an_error_not_a_pass(tmp_path, src, isolated, fake_sandbox, fake_templates):
+def test_vet_dast_a_target_that_never_answered_is_an_error_not_a_pass(tmp_path, src, isolated, fake_sandbox, fake_templates, fake_nuclei):
     out = pending_dast_run(tmp_path, src, isolated)
-    fake_sandbox(web_summary(scanner_exit=None), run_exit=vet.EXIT_TARGET_DID_NOT_ANSWER)
+    fake_sandbox(web_summary(), scanner_log="", run_exit=vet.EXIT_TARGET_DID_NOT_ANSWER)
     assert vet.main(["dast", str(out), "--start", "true", "--port", "8000"]) == vet.EXIT_SANDBOX_ERROR
     results = json.loads((out / "results.json").read_text())
     assert (by_check(results)["dast"]["status"], results["verdict"]) == ("ERROR", "CANT_TELL")
@@ -1001,13 +1097,29 @@ def test_vet_dast_a_target_that_never_answered_is_an_error_not_a_pass(tmp_path, 
     assert [c[0] for c in fake_sandbox()] == ["prepare", "run", "clean"]
 
 
-def test_vet_dast_a_scan_stopped_at_the_time_budget_is_a_gap(tmp_path, src, isolated, fake_sandbox, fake_templates):
+def test_vet_dast_a_zap_run_stopped_at_the_time_budget_is_a_gap_never_a_pass(
+        tmp_path, src, isolated, fake_sandbox, fake_templates, fake_nuclei):
     out = pending_dast_run(tmp_path, src, isolated)
-    fake_sandbox(web_summary(scanner_exit=124), nuclei=NUCLEI_FIXTURE.read_text())
+    fake_sandbox(web_summary(), nuclei=NUCLEI_FIXTURE.read_text(),
+                 scanner_log="== nuclei exit 0\n== zap exit 124\n")
     assert vet.main(["dast", str(out), "--start", "true", "--port", "8000"]) == 0
     r = by_check(json.loads((out / "results.json").read_text()))["dast"]
     assert (r["status"], r["gap"]) == ("FINDINGS", True)
     assert "time budget" in r["reason"]
+    summary = json.loads((out / "raw/dast-summary.json").read_text())
+    assert summary["scanners"] == ["nuclei"]  # zap never wrote a report
+    assert any("zap" in g and "time budget" in g for g in summary["coverage_gaps"])
+
+
+def test_vet_dast_keeps_the_nuclei_findings_when_zap_fails(tmp_path, src, isolated, fake_sandbox, fake_templates, fake_nuclei):
+    out = pending_dast_run(tmp_path, src, isolated)
+    fake_sandbox(web_summary(), nuclei=NUCLEI_FIXTURE.read_text(), scanner_log="== nuclei exit 0\n== zap exit 3\n")
+    assert vet.main(["dast", str(out), "--start", "true", "--port", "8000"]) == 0
+    summary = json.loads((out / "raw/dast-summary.json").read_text())
+    assert summary["scanners"] == ["nuclei"] and summary["coverage_gaps"] == ["zap exited 3", "zap wrote no output"]
+    assert {f["tool"] for f in summary["findings"]} == {"nuclei"}
+    r = by_check(json.loads((out / "results.json").read_text()))["dast"]
+    assert (r["status"], r["gap"]) == ("FINDINGS", True)
 
 
 def test_vet_dast_refuses_a_run_whose_dast_check_is_not_pending(tmp_path, src, isolated, capsys):
@@ -1016,17 +1128,18 @@ def test_vet_dast_refuses_a_run_whose_dast_check_is_not_pending(tmp_path, src, i
     assert "not in profile quick" in capsys.readouterr().err
 
 
-def test_vet_dast_cleans_up_when_the_sandbox_writes_no_summary(tmp_path, src, isolated, fake_sandbox, fake_templates):
+def test_vet_dast_cleans_up_when_the_sandbox_writes_no_summary(tmp_path, src, isolated, fake_sandbox, fake_templates, fake_nuclei):
     out = pending_dast_run(tmp_path, src, isolated)
-    assert vet.main(["dast", str(out), "--start", "true", "--port", "8000"]) == 0
+    fake_sandbox(scanner_log="")
+    assert vet.main(["dast", str(out), "--start", "true", "--port", "8000"]) == vet.EXIT_SANDBOX_ERROR
     r = by_check(json.loads((out / "results.json").read_text()))["dast"]
-    assert (r["status"], r["gap"]) == ("PASS", True)
+    assert (r["status"], r["gap"]) == ("ERROR", True)
     assert [c[0] for c in fake_sandbox()] == ["prepare", "run", "clean"]
 
 
-def test_vet_dast_scans_a_target_that_ships_as_an_image(tmp_path, src, isolated, fake_sandbox, fake_templates):
+def test_vet_dast_scans_a_target_that_ships_as_an_image(tmp_path, src, isolated, fake_sandbox, fake_templates, fake_nuclei):
     out = pending_dast_run(tmp_path, src, isolated)
-    fake_sandbox(web_summary(), nuclei=NUCLEI_FIXTURE.read_text())
+    fake_sandbox(web_summary(), nuclei=NUCLEI_FIXTURE.read_text(), zap=ZAP_FIXTURE.read_text())
     assert vet.main(["dast", str(out), "--target-image", "shop@sha256:" + "1" * 64, "--port", "3000"]) == 0
     prepare = fake_sandbox()[0]
     assert prepare[prepare.index("--target-image") + 1] == "shop@sha256:" + "1" * 64

@@ -49,12 +49,22 @@ SANDBOX_CHECK = "sandbox"
 DAST_CHECK = "dast"
 # sandbox.py run in web mode: the target never answered, so nothing was scanned.
 EXIT_TARGET_DID_NOT_ANSWER = 125
-# The DAST scanner and its templates. The image digest pins the scanner; the templates archive is
-# pinned by version and sha256 and seeded on the host, so the jail needs no route out to scan.
+# The DAST scanners and their templates. The image digests pin the scanners (the ZAP baseline
+# container runs both: nuclei is copied out of its own pinned image on the host, because the ZAP
+# image has none); the templates archive is pinned by version and sha256 and seeded on the host,
+# so the jail needs no route out to scan.
+ZAP_IMAGE = "ghcr.io/zaproxy/zaproxy@sha256:d0fa70b1d435b883ed66ab97f8b50a5406dc75e9fbaeef80a8884293c8f9437c"
 NUCLEI_IMAGE = "projectdiscovery/nuclei@sha256:582d5546902e67052097cb2d07296c642d50a1afc5e44623cb038845df9a32eb"
 NUCLEI_TEMPLATES_VERSION = "10.5.4"
 NUCLEI_TEMPLATES_URL = f"https://github.com/projectdiscovery/nuclei-templates/archive/refs/tags/v{NUCLEI_TEMPLATES_VERSION}.tar.gz"
 NUCLEI_TEMPLATES_SHA256 = "403b5f3f23386ff59f044f374206125f75d8f777af844c53af12e498a8dc88e2"
+# ZAP is a Java process. Left alone, the JVM sizes its heap at a quarter of the host's memory,
+# whatever the sandbox is allowed; bound it instead (640m ran the Juice Shop baseline).
+ZAP_HEAP = "1g"
+# The baseline: a one-minute spider, then the passive scan, with five minutes to start ZAP and
+# finish that scan. Passive only: it reads what the spider fetched and never attacks.
+ZAP_SPIDER_MINUTES = 1
+ZAP_PASSIVE_MINUTES = 5
 # What the DAST scan may run. Safe templates only report what a site looks like and what it exposes
 # (tech-detect, headers, exposure, misconfig); --active adds vulnerability checks. Fuzzing, DoS,
 # brute force, OAST callbacks and anything tagged intrusive never run, at any level.
@@ -1040,18 +1050,30 @@ def nuclei_tags(active: bool) -> tuple[tuple[str, ...], tuple[str, ...]]:
     return (NUCLEI_SAFE_TAGS + (NUCLEI_ACTIVE_TAGS if active else ()), NUCLEI_EXCLUDED_TAGS)
 
 
-def nuclei_scan(seed_url: str, marker: str, active: bool) -> str:
-    """scan.sh for the DAST scanner container: nuclei against the jail, templates from the
-    read-only mount, no update check (the jail has no route out), and the marker canary on every
-    request so a request the target forwards out is attributable to this scan."""
+def dast_scan(seed_url: str, marker: str, active: bool) -> str:
+    """scan.sh for the DAST scanner container: nuclei first, then the ZAP baseline, both against
+    the jail. nuclei reads its templates from the read-only mount and checks for no updates (the
+    jail has no route out), and sends the marker canary on every request so a request the target
+    forwards out is attributable to this scan. ZAP runs offline (`-silent` skips its add-on
+    update and install), passive only, and writes its JSON report. Each scanner's exit is echoed
+    on its own line: one failing never stops the other, and the summary reads them separately."""
     tags, excluded = nuclei_tags(active)
     return f"""\
-# Written by jq-vet dast: nuclei against the jailed target, safe tags only.
+# Written by jq-vet dast: nuclei, then the ZAP baseline, against the jailed target.
 marker={shlex.quote(marker)}
-echo "== scan: {seed_url} (nuclei; tags {','.join(tags)}; excluded {','.join(excluded)})"
-nuclei -target {shlex.quote(seed_url)} -t /templates -tags {','.join(tags)} -etags {','.join(excluded)} \\
+url={shlex.quote(seed_url)}
+echo "== nuclei: $url (tags {','.join(tags)}; excluded {','.join(excluded)})"
+/sandbox/nuclei -target "$url" -t /templates -tags {','.join(tags)} -etags {','.join(excluded)} \\
   -duc -no-color -H "X-Sandbox-Marker: $marker" -jle /logs/nuclei.jsonl -se /logs/nuclei.sarif
-echo "== exit $?"
+echo "== nuclei exit $?"
+echo "== zap: $url (baseline: spider {ZAP_SPIDER_MINUTES} min, then passive scan)"
+mkdir -p /zap/wrk
+cd /zap
+python3 zap-baseline.py -t "$url" -J zap.json -m {ZAP_SPIDER_MINUTES} -T {ZAP_PASSIVE_MINUTES} -I -j \\
+  -z "-silent -Xmx{ZAP_HEAP}"
+code=$?
+cp /zap/wrk/zap.json /logs/zap.json 2>/dev/null
+echo "== zap exit $code"
 """
 
 
@@ -1087,6 +1109,33 @@ def read_nuclei(path: Path) -> tuple[list[dict], int]:
         findings.append({"tool": "nuclei", "id": rule, "severity": severity, "url": url,
                          "message": title + (f" ({matcher})" if matcher and matcher not in title else "")})
     return findings, unreadable
+
+
+# ZAP's risk codes: 3 High, 2 Medium, 1 Low, 0 Informational. ZAP has no critical level.
+ZAP_RISK = {"3": Severity.HIGH.value, "2": Severity.MEDIUM.value, "1": Severity.LOW.value, "0": Severity.INFO.value}
+
+
+def read_zap(path: Path) -> list[dict]:
+    """ZAP's JSON report as the summary's normalized findings, one per alert, variant and URL.
+    The id is the alert's reference (the plugin id, with a suffix when one plugin reports
+    several variants), the severity comes from the risk code and the message is the alert name.
+    An instance with no URI falls back to the site's name, so nothing is dropped silently."""
+    doc = json.loads(path.read_text(encoding="utf-8"))
+    findings: list[dict] = []
+    seen: set[tuple[str, str]] = set()
+    for site in doc.get("site") or []:
+        for alert in site.get("alerts") or []:
+            rule = str(alert.get("alertRef") or alert.get("pluginid") or "unknown")
+            severity = ZAP_RISK.get(str(alert.get("riskcode")), Severity.INFO.value)
+            message = str(alert.get("name") or alert.get("alert") or rule)
+            for instance in alert.get("instances") or [{}]:
+                url = str(instance.get("uri") or site.get("@name") or "")
+                if (rule, url) in seen:
+                    continue
+                seen.add((rule, url))
+                findings.append({"tool": "zap-baseline", "id": rule, "severity": severity,
+                                 "url": url, "message": message})
+    return findings
 
 
 def http_get(url: str) -> bytes:
@@ -1134,25 +1183,67 @@ def seed_templates(cache: Path, fetch: Callable[[str], bytes] = http_get) -> Pat
     return cache
 
 
-def dast_outcome(run_code: int, scanner_log: str, nuclei_output: bool) -> tuple[str, list[str], bool]:
-    """(error, coverage gaps, whether nuclei ran) from the sandbox run's exit code and the
-    scanner's log. A target that never answered is an error, never a pass; a scan stopped at the
-    time budget is a gap, and the findings it did write are still read."""
+def extract_nuclei(image: str, dest: Path) -> Path:
+    """nuclei's executable, copied on the host out of its pinned image: the ZAP image that runs
+    the scan has no nuclei, and one scanner container runs both scanners against the jail.
+    Same digest, so the same binary the nuclei-only scan ran."""
+    name = f"vet-nuclei-{os.getpid()}"
+    made = subprocess.run(["docker", "create", "--name", name, image], capture_output=True, text=True)
+    if made.returncode:
+        raise DastError(f"could not copy nuclei from {image}: {tail(made.stderr)}")
+    try:
+        copied = subprocess.run(["docker", "cp", f"{name}:/usr/local/bin/nuclei", str(dest)],
+                                capture_output=True, text=True)
+        if copied.returncode:
+            raise DastError(f"could not copy nuclei from {image}: {tail(copied.stderr)}")
+    finally:
+        subprocess.run(["docker", "rm", "-f", name], capture_output=True)
+    dest.chmod(0o755)
+    return dest
+
+
+SCANNER_EXITS = re.compile(r"^== (nuclei|zap) exit (\d+)$", re.MULTILINE)
+DAST_SCANNERS = ("nuclei", "zap")
+
+
+def scanner_exits(log: str) -> dict[str, int]:
+    """Each scanner's exit code from scan.sh's own lines, so one scanner's failure never hides
+    or overwrites the other's."""
+    return {name: int(code) for name, code in SCANNER_EXITS.findall(log)}
+
+
+def dast_outcome(run_code: int, scanner_log: str, outputs: Mapping[str, bool]) -> tuple[str, list[str], list[str]]:
+    """(error, coverage gaps, scanners that ran) from the sandbox run's exit code, scan.sh's
+    per-scanner exit lines and which output each scanner wrote. A target that never answered is
+    an error, never a pass. A scanner stopped at the time budget, that failed, or that wrote no
+    output is a gap, and the findings it did write are still read. Only when no scanner ran at
+    all, and the run was not stopped at the budget, is the run an error."""
     if run_code == EXIT_TARGET_DID_NOT_ANSWER:
-        return "the target never answered, so nothing was scanned", [], False
-    gaps = ["the run was stopped at the sandbox time budget"] if run_code == 124 else []
-    code = log_exit(scanner_log)
-    if code is None:
-        return "", [*gaps, "the scanner wrote no result (scanner.log)"], False
-    if code in NOT_STARTED:
-        return f"nuclei did not start (exit {code})", gaps, False
-    if code == 124:
-        gaps.append("nuclei was stopped at the sandbox time budget")
-    elif code:
-        gaps.append(f"nuclei exited {code}")
-    if not nuclei_output:
-        gaps.append("nuclei wrote no output")
-    return "", gaps, True
+        return "the target never answered, so nothing was scanned", [], []
+    timed_out = run_code == 124
+    gaps = ["the run was stopped at the sandbox time budget"] if timed_out else []
+    exits = scanner_exits(scanner_log)
+    ran, failed = [], []
+    for name in DAST_SCANNERS:
+        code, wrote = exits.get(name), outputs.get(name, False)
+        if wrote:
+            ran.append(name)
+        if code is None:
+            gaps.append(f"{name} wrote no exit line (stopped mid-run?)" if wrote
+                        else f"{name} wrote no result (scanner.log)")
+            continue
+        if code in NOT_STARTED and not wrote:
+            failed.append(f"{name} did not start (exit {code})")
+            continue
+        if code == 124:
+            gaps.append(f"{name} was stopped at the sandbox time budget")
+        elif code:
+            gaps.append(f"{name} exited {code}")
+        if not wrote:
+            gaps.append(f"{name} wrote no output")
+    if not ran and not timed_out:
+        return "; ".join(failed) or "no scanner ran", gaps, []
+    return "", [*gaps, *failed], ran
 
 
 def dast_report(summary: dict, target: Target, sandbox: dict, templates: Path, active: bool) -> str:
@@ -1164,15 +1255,16 @@ def dast_report(summary: dict, target: Target, sandbox: dict, templates: Path, a
              f"- Target: `{target.spec}`" + (f" at `{target.sha[:12]}`" if target.sha else "")
              + f", started in the sandbox jail ({start['mode']}) on port {start['port']}",
              f"- Seed URL: {start['seed_url']}",
-             f"- Scanner: nuclei, tags {', '.join(tags)}; excluded {', '.join(excluded)}"
-             + ("; active scan" if active else ""),
+             f"- Scanners: nuclei (tags {', '.join(tags)}; excluded {', '.join(excluded)}), "
+             f"ZAP baseline (spider {ZAP_SPIDER_MINUTES} min, passive scan only)"
+             + ("; active nuclei templates" if active else ""),
              f"- Templates: v{NUCLEI_TEMPLATES_VERSION} at `{templates}`", ""]
     if summary.get("error"):
         lines += [f"**{summary['error']}.**", ""]
     lines += ["## Findings", ""]
     if summary["findings"]:
         for f in sorted(summary["findings"], key=lambda f: -RANK[Severity(f["severity"])]):
-            lines.append(f"- [{f['severity']}] nuclei `{f['id']}` ({f['url']}): {f['message']}")
+            lines.append(f"- [{f['severity']}] {f['tool']} `{f['id']}` ({f['url']}): {f['message']}")
     else:
         lines.append("None.")
     lines += ["", "## What the target sent out", ""]
@@ -1525,34 +1617,46 @@ def cmd_dast(args) -> int:
                           *(["--start", args.start] if args.start else []),
                           *(["--port", str(args.port)] if args.port else []),
                           *(["--url", args.url] if args.url else []),
-                          "--mode", "registries", "--scanner-image", NUCLEI_IMAGE,
+                          "--mode", "registries", "--scanner-image", ZAP_IMAGE,
                           "--scanner-mount", f"{templates}:/templates:ro", "--mem-limit", DAST_MEM_LIMIT)
     if prepared.returncode:
         raise SandboxError(f"sandbox.py prepare failed: {tail(prepared.stderr)}")
     box = Path(json.loads(prepared.stdout)["sandbox"])
     web = json.loads((box / "settings.json").read_text())["web"]
     marker = json.loads((box / "sandbox" / "canaries.json").read_text())["input:marker"]
-    # prepare writes a placeholder scan; jq-vet's nuclei scan replaces it (the marker is the
-    # sandbox's, so it is only known after prepare).
-    (box / "sandbox" / "scan.sh").write_text(nuclei_scan(web["seed_url"], marker, args.active))
+    # The ZAP image has no nuclei: copy it out of its own pinned image on the host, into the
+    # folder the scanner mounts read-only. prepare writes a placeholder scan; jq-vet's scan
+    # replaces it (the marker is the sandbox's, so it is only known after prepare).
+    extract_nuclei(NUCLEI_IMAGE, box / "sandbox" / "nuclei")
+    (box / "sandbox" / "scan.sh").write_text(dast_scan(web["seed_url"], marker, args.active))
     try:
         ran = sandbox_py("run", str(box))
         print(tail(ran.stdout + ran.stderr), file=sys.stderr)
         sandbox = json.loads((box / "sandbox-summary.json").read_text()) if (box / "sandbox-summary.json").is_file() else {}
-        for name in ("nuclei.jsonl", "nuclei.sarif"):
+        for name in ("nuclei.jsonl", "nuclei.sarif", "zap.json"):
             if (box / "logs" / name).is_file():
                 shutil.copy(box / "logs" / name, out / "raw" / name)
     finally:
         sandbox_py("clean", str(box))
-    nuclei_output = box / "logs" / "nuclei.jsonl"
+    nuclei_output, zap_output = box / "logs" / "nuclei.jsonl", box / "logs" / "zap.json"
     findings, unreadable = read_nuclei(nuclei_output) if nuclei_output.is_file() else ([], 0)
-    error, gaps, scanned = dast_outcome(ran.returncode, (sandbox.get("logs") or {}).get("scanner.log", ""), nuclei_output.is_file())
+    # The full scanner log, not the summary's tail: each scanner's exit line can be far from the
+    # end once the other scanner has printed its own output.
+    scanner_log = box / "logs" / "scanner.log"
+    error, gaps, scanned = dast_outcome(ran.returncode, scanner_log.read_text(errors="replace") if scanner_log.is_file() else "",
+                                       {"nuclei": nuclei_output.is_file(), "zap": zap_output.is_file()})
     if unreadable:
         gaps.append(f"{unreadable} nuclei output line(s) could not be read (truncated?)")
+    if zap_output.is_file():
+        try:
+            findings += read_zap(zap_output)
+        except (ValueError, KeyError, TypeError, AttributeError) as e:
+            gaps.append(f"zap.json could not be read: {type(e).__name__}")
+    urls = {web["seed_url"], *(f["url"] for f in findings if f["url"])}
     summary = {"start": {"mode": "release-binary" if binary else "image" if args.target_image else "source",
                          "port": web["port"], "seed_url": web["seed_url"]},
-               "scanners": ["nuclei"] if scanned else [],
-               "urls_crawled": len({web["seed_url"], *(f["url"] for f in findings if f["url"])}) if scanned else 0,
+               "scanners": scanned,
+               "urls_crawled": len(urls) if scanned else 0,
                "findings": findings, "coverage_gaps": gaps}
     if error:
         summary["error"] = error

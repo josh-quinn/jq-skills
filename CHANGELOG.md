@@ -57,6 +57,16 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Versions follow [SemVer
   and sha256 and seeded on the host, so the jail needs no route out. A target that never
   answered is an `ERROR`; a timeout is a coverage gap.
 - `jq-privacy-sandbox`: `--mem-limit` sets the target container's memory limit (default `2g`).
+- `jq-vet` DAST, unit 4: the ZAP baseline runs next to nuclei in the same scanner container
+  (the ZAP image, pinned by digest; nuclei's binary is copied out of its own pinned image on
+  the host), and its JSON report is parsed into `dast-summary.json` by its own reader (`tool:
+  zap-baseline`, the alert reference as the id, High/Medium/Low/Informational mapped to
+  high/medium/low/info). ZAP runs offline (its add-on updates are off: the jail has no route
+  out) with a bounded JVM heap, spider and passive scan only. Each scanner's exit is recorded
+  separately: one failing or timing out is a coverage gap that keeps the other's findings,
+  and only when neither ran is the check an `ERROR`. ZAP's Private IP Disclosure is graded
+  info by a `classify` entry: on the jail's private network it reports the harness, not the
+  app.
 - `jq-privacy-sandbox`: the target probe prints its HTTP status whichever of curl or wget it
   used (a silent probe read as no answer, so a target that answered was reported as never
   having answered), and `sandbox.py run` exits with the run's code (125: the target never

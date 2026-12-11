@@ -222,6 +222,13 @@ classify:
     severity: high
     rules: *noisy
 
+  # ZAP's baseline also reports on the harness it scanned, not only on the app. A private
+  # address in a response (Private IP Disclosure, rule 2) is the sandbox jail's own network,
+  # so it says nothing about the target and is graded info.
+  - check: "dast"
+    severity: info
+    rules: ["2"]
+
 # Findings to drop from the verdict; they still appear in the report with the reason.
 #   - {check: semgrep, rule: "python.lang.*", path: "tests/*", reason: "test code, never shipped"}
 # check and reason are required; rule and path are shell-style patterns (path matches the

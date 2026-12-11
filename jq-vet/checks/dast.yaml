@@ -22,8 +22,8 @@ prompt: |
      `vet.py dast {out} --start "<the command that starts it>" --port <port>`. If the target
      ships as a container image, `--target-image <image>` runs that image instead (it starts
      itself, so no --start). It starts the target in the jail, runs nuclei against
-     http://target:<port>/ with safe tags only, and writes {out}/dast-summary.json and
-     {out}/dast-report.md.
+     http://target:<port>/ with safe tags only and then the ZAP baseline (spider and passive
+     scan), and writes {out}/dast-summary.json and {out}/dast-report.md.
   3. Add `--active` only if the user asks for an active scan: it adds vulnerability templates
      and still never runs fuzz, dos, intrusive, brute-force or OAST ones. Do not widen it
      further.
@@ -32,7 +32,9 @@ notes: >-
   Deep profile only. Applies when the repo looks like a web app (is_web_app). It starts the
   target in the sandbox jail (web mode: the proxy and canaries watch it) and runs nuclei with
   safe tags (tech-detect, headers, exposure, misconfig) against it; --active adds
-  vulnerability templates but never fuzz, dos or intrusive ones. Templates are pinned and
+  vulnerability templates but never fuzz, dos or intrusive ones. Then the ZAP baseline runs
+  in the same container: a spider and the passive scan only, never an attack, with its add-on
+  updates off (the jail has no route out) and a bounded JVM heap. Templates are pinned and
   seeded on the host, so the jail needs no route out. A vulnerability it finds is a decision
   for the user, not a block; only a planted canary sent out, or a connection around the
   proxy, blocks. A target that never answered is an ERROR, and a timeout or a scanner that

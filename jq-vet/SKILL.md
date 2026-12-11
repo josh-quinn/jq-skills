@@ -112,16 +112,20 @@ an agent, like `sandbox`: it is the go-ahead to run the target's code in Docker,
 (ADR 0008, [ADR 0010](../docs/adr/0010-run-dast-in-the-sandbox-jail.md)). It starts the run's
 clone in the jail (web mode: the proxy and canaries watch it) with `--start` and `--port`, or
 the release's Linux binary when the run downloaded one. `--url` sets the seed URL. A target
-that ships as an image runs with `--target-image <image>` instead (it starts itself). Then
-nuclei scans the seed URL with safe tags (`tech`, `detect`, `exposure`, `misconfig`) and never
-runs `fuzz`, `dos`, `intrusive`, `brute-force` or `oast` templates. `--active` adds
-vulnerability templates (`vuln`, `xss`, `sqli`, `ssti`, `redirect`, `lfi`) and still excludes
-those. Templates are pinned (version and sha256 in `scripts/vet.py`), downloaded once on the
-host into `<data_dir>/vet/nuclei-templates/`, and mounted read-only: the jail needs no route
-out and nuclei never updates them. The scanner's JSONL and SARIF exports go to `raw/` and are
-parsed into `dast-summary.json`; `dast-report.md` lists the findings, what the target sent out
-and the coverage gaps. A target that never answered is an `ERROR`, never a pass; a scan
-stopped at the time budget is a coverage gap, and its findings are still read.
+that ships as an image runs with `--target-image <image>` instead (it starts itself). Then two
+scanners run against the seed URL in one container: nuclei with safe tags (`tech`, `detect`,
+`exposure`, `misconfig`), which never runs `fuzz`, `dos`, `intrusive`, `brute-force` or `oast`
+templates (`--active` adds `vuln`, `xss`, `sqli`, `ssti`, `redirect` and `lfi`), and the ZAP
+baseline (a spider, then the passive scan, never an attack). Both are pinned by image digest,
+and nuclei's templates by version and sha256: they are downloaded once on the host into
+`<data_dir>/vet/nuclei-templates/` and mounted read-only, so the jail needs no route out and
+nothing updates inside it. ZAP runs with its add-on updates off for the same reason, and with
+a bounded JVM heap so it cannot size itself from the host's memory. The scanners' own output
+goes to `raw/` (nuclei's JSONL and SARIF, ZAP's JSON) and is parsed into `dast-summary.json`;
+`dast-report.md` lists the findings by tool, what the target sent out and the coverage gaps. A
+target that never answered is an `ERROR`, never a pass. One scanner failing or hitting the
+time budget is a coverage gap that keeps the other's findings, and the summary names it; only
+when neither ran is the check an `ERROR`.
 
 ## Run it on GitHub
 
