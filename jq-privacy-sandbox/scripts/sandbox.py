@@ -20,6 +20,8 @@ from __future__ import annotations
 import argparse
 import ipaddress
 import json
+import os
+import re
 import secrets
 import shlex
 import shutil
@@ -36,6 +38,7 @@ import privacy  # noqa: E402
 
 REGISTRIES = ["registry.npmjs.org", "registry.yarnpkg.com", "pypi.org", "files.pythonhosted.org"]
 MODES = ("block", "registries", "trusted")
+SERVICES = ("proxy", "watch", "target")  # the containers in compose.yaml.tmpl
 # Fake credentials, each with the service it belongs to: sending one there is expected use;
 # sending it anywhere else is theft.
 CREDENTIALS = {
@@ -168,7 +171,7 @@ sleep {args.linger}
     shutil.copy(ASSETS / "Dockerfile", box / "Dockerfile")
     project = "privacy-sandbox-" + privacy.slug(work.parent.name)[:30] + f"-{n}"
     compose = Template((ASSETS / "compose.yaml.tmpl").read_text()).substitute(
-        project=project, allow=",".join(allow), target=str(target))
+        project=project, allow=",".join(allow), target=str(target), uid=os.getuid(), gid=os.getgid())
     (box / "compose.yaml").write_text(compose)
     (box / "settings.json").write_text(json.dumps({
         "target": str(target), "package": args.package, "kind": kind, "mode": args.mode, "allow": allow,
@@ -195,7 +198,20 @@ def run(box: Path) -> int:
     try:
         return compose(box, "up", "--build", "--exit-code-from", "target", timeout=budget)
     finally:
+        save_service_logs(box)
         compose(box, "down", "--remove-orphans", "--timeout", "2", timeout=120)
+
+
+def save_service_logs(box: Path) -> None:
+    """Each container's own output, saved before `down` removes it: when a container fails to
+    start, this is the only record of why."""
+    for service in SERVICES:
+        with (box / "logs" / f"{service}.log").open("w") as f:
+            full = ["docker", "compose", "-f", str(box / "compose.yaml"), "logs", "--no-color", "--no-log-prefix", service]
+            try:
+                subprocess.run(full, cwd=box, timeout=60, stdout=f, stderr=subprocess.STDOUT)
+            except subprocess.TimeoutExpired:
+                f.write(f"(docker compose logs {service} gave up after 60s)\n")
 
 
 # --- report -----------------------------------------------------------------
@@ -301,13 +317,14 @@ def summarise(box: Path) -> dict:
         else:
             direct.add(value)
     proxied = set(hosts)
+    service_logs = [f"{s}.log" for s in SERVICES if (box / "logs" / f"{s}.log").exists()]
     return {
         "settings": settings,
         "hosts": sorted(hosts.values(), key=lambda h: (privacy.STATUS_ORDER.index(h["status"]), h["host"])),
         "leaks": leaks,
         "bypass_lookups": sorted(lookups - proxied),
         "bypass_connections": sorted(direct),
-        "logs": {name: tail(box / "logs" / name) for name in ("install.log", "run.log")},
+        "logs": {name: tail(box / "logs" / name) for name in ("install.log", "run.log", *service_logs)},
         "tools_listed": (box / "logs" / "tools.json").exists(),
     }
 
@@ -358,16 +375,38 @@ def format_report(s: dict) -> str:
             "- Code paths this run didn't reach: other commands, tools, flags, schedules, or a later update.",
             "- Hosts refused TLS (pinned certificates): the host is known, the content isn't.",
             "- Behaviour that waits for real credentials or real accounts."]
-    out += ["", "## Logs", "", "install.log (tail):", "```", s["logs"]["install.log"], "```",
-            "run.log (tail):", "```", s["logs"]["run.log"], "```"]
+    out += ["", "## Logs", ""]
+    for name, text in s["logs"].items():
+        out += [f"`logs/{name}` (tail):", "```", text, "```"]
     if s["tools_listed"]:
         out.append("\nMCP tools and their descriptions: `logs/tools.json`; calls and results: `logs/calls.jsonl`.")
+    started = re.search(r"^== exit \d+$", s["logs"]["install.log"], re.MULTILINE)
     verdict = ("Planted data tried to leave the machine." if bad else
+               "The sandbox did not start, so nothing was tested." if not started else
                "Unexpected hosts were contacted." if any(h["status"] in ("flag", "check") for h in s["hosts"])
                or s["bypass_lookups"] or s["bypass_connections"] else
                "Nothing unexpected was seen in this run.")
-    out[1:1] = ["", f"**{verdict}**"]
+    out[1:1] = ["", f"**{verdict}**", *([] if started else ["", why_not_started(s["logs"])])]
     return "\n".join(out) + "\n"
+
+
+def why_not_started(logs: dict[str, str]) -> str:
+    """The install wrote no result, so a container failed before it ran. Its last words are
+    the best clue; the docker compose output printed during `run` has the rest."""
+    for name in (f"{service}.log" for service in SERVICES):
+        lines = logs.get(name, "").strip().splitlines()
+        if lines:
+            return f"Last line of `logs/{name}`: `{lines[-1]}`"
+    return "No container left any output; the docker compose output printed by `run` says why."
+
+
+def save_report(box: Path) -> str:
+    """Write sandbox-report.md for people and sandbox-summary.json for tools (jq-vet reads it)."""
+    s = summarise(box)
+    report = format_report(s)
+    (box / "sandbox-report.md").write_text(report)
+    (box / "sandbox-summary.json").write_text(json.dumps(s, indent=2) + "\n")
+    return report
 
 
 # --- cli --------------------------------------------------------------------
@@ -403,14 +442,10 @@ def main(argv=None):
                           "next": f"sandbox.py run {box}   (runs the target's code: ask first)"}, indent=2))
     elif args.cmd == "run":
         code = run(args.box.resolve())
-        report = format_report(summarise(args.box.resolve()))
-        (args.box / "sandbox-report.md").write_text(report)
-        print(report)
+        print(save_report(args.box.resolve()))
         print(f"target exit code {code}; report saved to {args.box / 'sandbox-report.md'}")
     elif args.cmd == "report":
-        report = format_report(summarise(args.box.resolve()))
-        (args.box / "sandbox-report.md").write_text(report)
-        print(report)
+        print(save_report(args.box.resolve()))
     elif args.cmd == "clean":
         compose(args.box.resolve(), "down", "--remove-orphans", "--rmi", "local", "--timeout", "2", timeout=120)
 

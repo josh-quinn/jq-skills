@@ -1,0 +1,11 @@
+# Malicious-package heuristics on the PyPI dependencies in the root requirements.txt.
+stage: static
+kind: tool
+when: [has_python_pkg]
+requires: [uvx]
+run: [uvx, -q, --python, "3.12", guarddog@3.2.0, pypi, verify, "{src}/requirements.txt", --output-format, sarif]
+stdout: true
+output: guarddog-pypi.sarif
+parse: sarif
+timeout: 1800
+notes: guarddog 3.2.0 via uvx on Python 3.12. Downloads each dependency from PyPI; runs none of it.

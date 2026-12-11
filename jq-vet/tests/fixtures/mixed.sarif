@@ -1,0 +1,36 @@
+{
+  "version": "2.1.0",
+  "runs": [
+    {
+      "tool": {
+        "driver": {
+          "name": "planted",
+          "rules": [
+            {"id": "cvss-critical", "properties": {"security-severity": "9.8", "tags": ["security"]}},
+            {"id": "cvss-high", "properties": {"security-severity": "7.5"}},
+            {"id": "cvss-medium", "properties": {"security-severity": "4.0"}},
+            {"id": "cvss-low", "properties": {"security-severity": "0.1"}},
+            {"id": "cvss-zero", "properties": {"security-severity": "0"}},
+            {"id": "level-error", "defaultConfiguration": {"level": "error"}},
+            {"id": "level-note", "defaultConfiguration": {"level": "note"}},
+            {"id": "MAL-2025-1234", "defaultConfiguration": {"level": "note"}}
+          ]
+        }
+      },
+      "results": [
+        {"ruleId": "cvss-critical", "ruleIndex": 0, "level": "note", "message": {"text": "critical by CVSS"},
+         "locations": [{"physicalLocation": {"artifactLocation": {"uri": "package-lock.json"}, "region": {"startLine": 12}}}]},
+        {"ruleId": "cvss-high", "message": {"text": "high by CVSS"}},
+        {"ruleId": "cvss-medium", "message": {"text": "medium by CVSS"}},
+        {"ruleId": "cvss-low", "message": {"text": "low by CVSS"}},
+        {"ruleId": "cvss-zero", "message": {"text": "zero CVSS"}},
+        {"ruleId": "level-error", "message": {"text": "error from the rule's default level"}},
+        {"ruleId": "level-note", "level": "warning", "message": {"text": "the result's own level wins"}},
+        {"ruleId": "plain", "message": {"text": "no level anywhere means warning"}},
+        {"ruleId": "result-cvss", "level": "note", "properties": {"security-severity": "9.1"}, "message": {"text": "CVSS on the result"}},
+        {"ruleId": "MAL-2025-1234", "message": {"text": "malicious package"},
+         "locations": [{"physicalLocation": {"artifactLocation": {"uri": "web/package-lock.json"}}}]}
+      ]
+    }
+  ]
+}

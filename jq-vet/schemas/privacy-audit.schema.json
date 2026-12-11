@@ -1,0 +1,29 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "jq-vet privacy-audit result",
+  "description": "What the privacy-audit agent check writes to {out}/privacy-audit.json. Verdicts and severities are those of jq-privacy-common/references/policy.md; the verdict follows from the worst finding, except Can't tell.",
+  "type": "object",
+  "required": ["verdict", "findings", "coverage_gaps"],
+  "properties": {
+    "verdict": {"type": "string", "enum": ["Local only", "Needs your decision", "Do not use", "Can't tell"]},
+    "findings": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["title", "severity", "evidence", "detail"],
+        "properties": {
+          "title": {"type": "string", "description": "A short title, as in the report's Findings section."},
+          "severity": {"type": "string", "enum": ["blocker", "decide", "note"]},
+          "evidence": {"type": "string", "description": "file:line, relative to the vetted source."},
+          "host": {"type": "string", "description": "The host the finding is about, if any."},
+          "detail": {"type": "string", "description": "What happens to the user's data, in one or two plain sentences."}
+        }
+      }
+    },
+    "coverage_gaps": {
+      "type": "array",
+      "description": "What could not be read (minified bundles, binaries, unread dependencies). Any entry makes the check a coverage gap.",
+      "items": {"type": "string"}
+    }
+  }
+}

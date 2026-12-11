@@ -4,7 +4,7 @@
     "name": "Josh Quinn"
   },
   "metadata": {
-    "description": "Josh Quinn's agent skills: privacy audit, repo setup and OpenSSF badges."
+    "description": "Josh Quinn's agent skills: privacy audit, repo vetting, repo setup and OpenSSF badges."
   },
   "plugins": [
     {
@@ -17,6 +17,16 @@
         "./jq-privacy-audit",
         "./jq-privacy-sandbox",
         "./jq-privacy-common"
+      ]
+    },
+    {
+      "name": "jq-vet",
+      "source": "./",
+      "strict": false,
+      "description": "Vet a third-party repository before you try it: reputation and static security scanners, chosen by what the repo contains, with a configurable verdict.",
+      "version": "0.4.0",
+      "skills": [
+        "./jq-vet"
       ]
     },
     {

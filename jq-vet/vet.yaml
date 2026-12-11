@@ -1,0 +1,182 @@
+# jq-vet built-in defaults. Every key here can be changed by a later layer:
+#   this file <- $TOOLS_CONFIG/vet/config.yaml (default ~/.config/jq-tools) <- each --config FILE
+#   <- command-line flags.
+# Dicts merge key by key; `suppress`, `classify` and `check_dirs` lists add up across layers;
+# any other list is replaced by the later layer.
+
+# Runs go to <data_dir>/vet/<target>/<date>/ unless --out is given.
+data_dir: ~/.local/share/jq-tools
+
+# Seconds a check may run before it is stopped and marked TIMEOUT. A check can set its own.
+timeout: 900
+
+# A profile is the list of stages it runs. A check's stage must be one of these.
+# The privacy, sandbox and ai-audit stages hold agent checks: the coding agent runs them with
+# a skill. The sandbox runs the target's code and an ai-audit can cost money and hours, so
+# only `deep` includes them. `ci` is everything that needs no agent, for a CI runner.
+default_profile: quick
+profiles:
+  quick: [static]
+  ci: [reputation, static]
+  full: [reputation, static, privacy]
+  deep: [reputation, static, privacy, sandbox, ai-audit]
+
+# Facts a check can require in `when`. Each fact is true when any of its globs matches a file
+# under the target. Globs are relative to the target root: `*` and `?` stay inside one folder,
+# `**/` matches any number of folders, and a glob with no folder matches the root only.
+# Files under .git/ and node_modules/ are ignored unless the glob names that folder.
+# github_repo is also available: the target is a GitHub URL or a clone whose origin is GitHub.
+facts:
+  has_lockfile:
+    - "**/package-lock.json"
+    - "**/npm-shrinkwrap.json"
+    - "**/yarn.lock"
+    - "**/pnpm-lock.yaml"
+    - "**/bun.lock"
+    - "**/go.mod"
+    - "**/Cargo.lock"
+    - "**/poetry.lock"
+    - "**/uv.lock"
+    - "**/Pipfile.lock"
+    - "**/pdm.lock"
+    - "**/requirements*.txt"
+    - "**/Gemfile.lock"
+    - "**/composer.lock"
+    - "**/pubspec.lock"
+    - "**/mix.lock"
+    - "**/gradle.lockfile"
+    - "**/pom.xml"
+    - "**/packages.lock.json"
+  # guarddog verify reads one manifest at the root, so these facts look at the root only.
+  has_npm_pkg: [package.json]
+  has_python_pkg: [requirements.txt]
+  has_go_module: [go.mod]
+  # Source in a language guarddog has malware rules for, anywhere in the target.
+  has_js_code: ["**/package.json", "**/*.js", "**/*.mjs", "**/*.cjs", "**/*.jsx", "**/*.ts", "**/*.mts",
+                "**/*.cts", "**/*.tsx"]
+  has_python_code: ["**/*.py", "**/pyproject.toml", "**/setup.cfg"]
+  has_go_code: ["**/*.go"]
+  # What jq-privacy-sandbox can install from a source folder: it looks at the root only
+  # (npm install for package.json, pip install for pyproject.toml or setup.py).
+  sandbox_installable: [package.json, pyproject.toml, setup.py]
+  has_actions:
+    - ".github/workflows/*.yml"
+    - ".github/workflows/*.yaml"
+    - "**/action.yml"
+    - "**/action.yaml"
+
+# How findings become a verdict. A matcher matches a finding when every key it names matches:
+#   severity: this level or worse (critical > high > medium > low > info)
+#   tag: one of the finding's tags         check / rule: shell-style pattern (MAL-*)
+# Any blocker match -> DO_NOT_USE; else any decide match -> NEEDS_DECISION; else any check that
+# should have run but could not (error, timeout, tool or env var missing) -> CANT_TELL;
+# else NO_ISSUES_FOUND.
+# The question is whether the author or the supply chain is hostile, not whether the code has
+# bugs. Only malware blocks; a critical CVE is a vulnerability, so it needs a decision
+# (ADR 0005). To block on critical CVEs too, add `- severity: critical` under blocker.
+# A privacy-audit blocker (undisclosed sending of personal data, credential collection, code
+# fetched and run) also blocks: on a work laptop it is as bad as malware (ADR 0007).
+policy:
+  blocker:
+    - tag: malware
+    - tag: privacy-blocker
+  decide:
+    - severity: high
+
+# Re-grade findings by rule and place before the verdict. An entry matches a finding when
+# `check` (a shell-style pattern) matches its check, any of `rules` matches its rule and any of
+# `paths` matches its location (default: anywhere). It then sets `severity` (if given) and adds
+# `tags`. The first matching entry wins: entries from later layers come first, then each layer's
+# entries in the order written, so a later layer can re-grade what this file sets.
+# `paths` and suppress's `path` are shell-style patterns on the file (or file:line), where `*`
+# also matches `/`, a leading `**/` also matches at the root, and a pattern without `/` also
+# matches the file name in any folder.
+#
+# guarddog reports every rule hit as medium. Two lists of its rules show intent to harm:
+# - strict: rules specific to attacks (data sent out, code fetched and run, hidden code,
+#   install-time code, worms, keyloggers). They are tagged malware and block wherever they hit.
+# - noisy (&noisy below): rules that point at intent but match plain substrings. In real runs
+#   every false hit but one was in tests, docs or vendored bundles: documentation IP addresses
+#   in Go tests (network-exfiltration), `.bashrc` in a test string (filesystem-autostart),
+#   `Exec(` and `Eval(` in tests (base64exec, steganography) and a minified bundle under
+#   node_modules (log-suppress). The exception is download-exec, whose case-insensitive
+#   PowerShell pattern matches any JS `downloadFile(` call.
+# So the noisy rules block only in the target's own shipped code (the -code checks), need a
+# decision in tests, docs and vendored code, and always need a decision for download-exec and
+# for dependency hits, whose location is the manifest line rather than the file.
+# Tradeoff: malware placed in a test, docs or vendored path gets a decision instead of a
+# block. It is still reported, never dropped.
+# All other rules show only that code can do something (read env vars or files, open sockets,
+# spawn processes, minify, delete files) and stay medium with no tag. guarddog-npm, -pypi and
+# -go check the dependencies; the -code checks scan the target's own source with the same rules.
+classify:
+  - check: "guarddog-*"
+    severity: high
+    rules: &noisy
+      - threat-network-exfiltration
+      - threat-process-download-exec
+      - threat-runtime-obfuscation-base64exec
+      - threat-runtime-obfuscation-steganography
+      - threat-runtime-obfuscation-log-suppress
+      - threat-filesystem-autostart
+    paths:
+      - "**/test/**"
+      - "**/tests/**"
+      - "**/__tests__/**"
+      - "**/testdata/**"
+      - "*_test.go"
+      - "*.test.*"
+      - "*.spec.*"
+      - "test_*.py"
+      - "**/node_modules/**"
+      - "**/vendor/**"
+      - "**/docs/**"
+      - "*.md"
+  - check: "guarddog-*"
+    severity: high
+    rules: [threat-process-download-exec]
+  - check: "guarddog-*"
+    severity: high
+    tags: [malware]
+    rules:
+      - threat-network-exfil-sysinfo
+      - threat-network-exfil-messenger
+      - threat-network-dns-exfil
+      - threat-network-reverse-shell
+      - threat-runtime-dynamic-loader
+      - threat-process-cryptomining
+      - threat-process-powershell-encoded
+      - threat-process-injection-dll
+      - threat-process-memory
+      - threat-process-hooks
+      - threat-npm-preinstall-script
+      - threat-npm-dependency-confusion
+      - threat-setup-network-in-install
+      - threat-setup-import-aliasing
+      - threat-runtime-obfuscation-chr
+      - threat-runtime-obfuscation-dynamic-eval
+      - threat-runtime-obfuscation-hidden-code
+      - threat-runtime-obfuscation-import-exec
+      - threat-runtime-keylogging
+      - threat-runtime-self-propagation
+  - check: "guarddog-*-code"
+    severity: high
+    tags: [malware]
+    rules: *noisy
+  - check: "guarddog-*"
+    severity: high
+    rules: *noisy
+
+# Findings to drop from the verdict; they still appear in the report with the reason.
+#   - {check: semgrep, rule: "python.lang.*", path: "tests/*", reason: "test code, never shipped"}
+# check and reason are required; rule and path are shell-style patterns (path matches the
+# finding's location, file:line).
+suppress: []
+
+# More folders of check files (one <id>.yaml per check), relative to the config file that
+# lists them. The built-in checks/ folder is always loaded.
+check_dirs: []
+
+# Per-check overrides by id, merged onto the check's file, e.g. {semgrep: {enabled: false}}.
+# A full definition here adds a new check without a file.
+checks: {}

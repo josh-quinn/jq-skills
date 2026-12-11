@@ -1,0 +1,1285 @@
+#!/usr/bin/env python3
+"""Vet a third-party repository with configured security checks and write a verdict.
+
+Pipeline: fetch -> detect facts -> plan -> run -> verdict -> report. Each check is a YAML
+file (checks/<id>.yaml); vet.yaml holds the facts, profiles and policy. Config is parsed
+into the types below when it is loaded, and the rest of the script trusts them. Every
+check runs and records a result; the verdict is computed once, at the end. Agent checks are
+left PENDING for the coding agent; `finish` reads their output and recomputes the verdict.
+
+Run with: uv run --no-project --with pyyaml python -I vet.py run <target> [options]
+"""
+
+from __future__ import annotations
+
+import argparse
+import fnmatch
+import json
+import os
+import re
+import shutil
+import string
+import subprocess
+import sys
+import tempfile
+import time
+from collections.abc import Callable, Mapping
+from dataclasses import asdict, dataclass, field, replace
+from datetime import UTC, date, datetime
+from enum import Enum
+from pathlib import Path
+from urllib.parse import unquote
+
+import yaml
+
+SKILL_DIR = Path(__file__).resolve().parents[1]
+BUILTIN_CONFIG = SKILL_DIR / "vet.yaml"
+BUILTIN_CHECKS = SKILL_DIR / "checks"
+SANDBOX_SCRIPT = SKILL_DIR.parent / "jq-privacy-sandbox" / "scripts" / "sandbox.py"
+SANDBOX_CHECK = "sandbox"
+TOOL = "vet"
+PLACEHOLDERS = frozenset({"src", "out", "repo", "vet"})  # vet: this skill's folder
+TARGET_FACTS = frozenset({"github_repo"})
+SKIP_DIRS = (".git", "node_modules")
+ADDITIVE_KEYS = ("suppress", "classify", "check_dirs")
+# Git never runs the target's hooks or fsmonitor command.
+GIT = ["git", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false"]
+URL_RE = re.compile(r"^(https?|ssh|git|file)://|^[\w.-]+@[\w.-]+:")
+GITHUB_RE = re.compile(r"github\.com[/:]([\w.-]+)/([\w.-]+?)(?:\.git)?/?$")
+# name@version with a dotted version (1.16.0, v0.0.0-2024...), so a commit SHA or @v4 is not a package.
+PACKAGE_RE = re.compile(r"(?<![\w@./-])((?:@[\w.-]+/)?\w[\w./-]*@v?\d+(?:\.\d+)+(?:[-+][\w.+-]*)?)(?!\w)")
+TAIL_LINES = 20
+REPORT_LIMIT = 50
+
+
+class ConfigError(Exception):
+    """Bad configuration. The message names the file and the key."""
+
+
+class FetchError(Exception):
+    """The target could not be fetched, so nothing can be checked."""
+
+
+class RunDirError(Exception):
+    """`finish` or `sandbox` was given a folder that holds no run, or no run it can act on."""
+
+
+class SandboxError(Exception):
+    """`sandbox` could not prepare the sandbox or got no summary back from it."""
+
+
+class Kind(Enum):
+    TOOL = "tool"  # vet.py runs a command
+    AGENT = "agent"  # the coding agent driving vet.py runs a skill, then `vet.py finish`
+
+
+class Status(Enum):
+    PASS = "PASS"  # noqa: S105 - a status name, not a password
+    FINDINGS = "FINDINGS"
+    ERROR = "ERROR"
+    SKIPPED = "SKIPPED"
+    NA = "NA"
+    TIMEOUT = "TIMEOUT"
+    PENDING = "PENDING"  # an agent check whose output is not written yet
+
+
+class Severity(Enum):
+    CRITICAL = "critical"
+    HIGH = "high"
+    MEDIUM = "medium"
+    LOW = "low"
+    INFO = "info"
+
+
+RANK = {s: n for n, s in enumerate(reversed(Severity))}  # info 0 .. critical 4
+
+
+class Verdict(Enum):
+    DO_NOT_USE = "DO_NOT_USE"
+    NEEDS_DECISION = "NEEDS_DECISION"
+    CANT_TELL = "CANT_TELL"
+    NO_ISSUES_FOUND = "NO_ISSUES_FOUND"
+
+
+VERDICT_RANK = {v: n for n, v in enumerate(reversed(Verdict))}  # NO_ISSUES_FOUND 0 .. DO_NOT_USE 3
+EXIT_FAILED = 3  # --fail-on: the verdict is at least as bad as the one given
+EXIT_SANDBOX_ERROR = 4  # `vet.py sandbox`: the sandbox it was asked to run ended ERROR (wins over 3)
+
+
+def exit_code(verdict: Verdict, fail_on: str | None) -> int:
+    return EXIT_FAILED if fail_on and VERDICT_RANK[verdict] >= VERDICT_RANK[Verdict(fail_on)] else 0
+
+
+VERDICT_TEXT = {
+    Verdict.DO_NOT_USE: "A blocker was found. Do not install or run this.",
+    Verdict.NEEDS_DECISION: "No blocker, but some findings need your judgement before you use it.",
+    Verdict.CANT_TELL: "No blocker or decision finding, but some checks could not run, so the picture is incomplete.",
+    Verdict.NO_ISSUES_FOUND: "Every applicable check ran and found nothing the policy flags. That is not proof of safety.",
+}
+
+
+@dataclass(frozen=True)
+class Check:
+    id: str
+    stage: str
+    kind: Kind
+    output: str  # file name under {out}
+    parse: str
+    timeout: int
+    run: tuple[str, ...] = ()  # kind tool: argv template; never a shell string
+    skill: str = ""  # kind agent: the skill the agent loads
+    prompt: str = ""  # kind agent: what the agent does, with the same placeholders as run
+    when: tuple[str, ...] = ()
+    requires: tuple[str, ...] = ()
+    env: tuple[str, ...] = ()
+    enabled: bool = True
+    stdout: bool = False  # the tool prints its output; save stdout as `output`
+    consent: bool = False  # kind agent: runs the target's code, so the agent asks the user before each run
+    report: str = ""  # a report for people, relative to {out}; report.md links it once the check has run
+    notes: str = ""
+
+
+@dataclass(frozen=True)
+class Finding:
+    check: str
+    rule: str
+    severity: Severity
+    message: str
+    location: str
+    tags: tuple[str, ...] = ()
+    package: str = ""  # name@version, for findings about a dependency
+    aliases: tuple[str, ...] = ()  # other ids for the same advisory (CVE, GHSA)
+
+
+@dataclass(frozen=True)
+class Parsed:
+    """What a parser read from a check's output. Each entry in `gaps` names something the check
+    could not cover, and makes the check a coverage gap even when it finished."""
+
+    findings: list[Finding]
+    gaps: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class Merged:
+    """One problem as reported by one or more checks: the same advisory (by id or alias) for the
+    same package. `finding` carries the worst severity and every tag."""
+
+    finding: Finding
+    checks: tuple[str, ...]
+    ids: tuple[str, ...]
+    locations: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class Matcher:
+    severity: Severity | None = None  # this level or worse
+    tag: str | None = None
+    check: str | None = None
+    rule: str | None = None
+
+    def matches(self, f: Finding) -> bool:
+        return ((self.severity is None or RANK[f.severity] >= RANK[self.severity])
+                and (self.tag is None or self.tag in f.tags)
+                and (self.check is None or fnmatch.fnmatchcase(f.check, self.check))
+                and (self.rule is None or fnmatch.fnmatchcase(f.rule, self.rule)))
+
+
+def path_matches(pattern: str, location: str) -> bool:
+    """Shell-style match on a finding's location (file or file:line), where `*` also matches `/`.
+    A leading `**/` also matches at the root, and a pattern without `/` also matches the file
+    name in any folder."""
+    file = re.sub(r":\d+$", "", location)
+    names = {location, file} | ({file.rsplit("/", 1)[-1]} if "/" not in pattern else set())
+    return any(fnmatch.fnmatchcase(name, p) for name in names for p in {pattern, pattern.removeprefix("**/")})
+
+
+@dataclass(frozen=True)
+class Suppression:
+    check: str
+    reason: str
+    rule: str = "*"
+    path: str = "*"
+
+    def matches(self, f: Finding) -> bool:
+        return (fnmatch.fnmatchcase(f.check, self.check) and fnmatch.fnmatchcase(f.rule, self.rule)
+                and path_matches(self.path, f.location))
+
+
+@dataclass(frozen=True)
+class Classification:
+    """Re-grades a check's findings by rule and place: sets the severity (if given) and adds tags."""
+
+    check: str
+    rules: tuple[str, ...]
+    severity: Severity | None = None
+    tags: tuple[str, ...] = ()
+    paths: tuple[str, ...] = ("*",)
+
+    def matches(self, f: Finding) -> bool:
+        return (fnmatch.fnmatchcase(f.check, self.check) and any(fnmatch.fnmatchcase(f.rule, r) for r in self.rules)
+                and any(path_matches(p, f.location) for p in self.paths))
+
+    def apply(self, f: Finding) -> Finding:
+        return replace(f, severity=self.severity or f.severity, tags=tuple(dict.fromkeys((*f.tags, *self.tags))))
+
+
+@dataclass(frozen=True)
+class Policy:
+    blocker: tuple[Matcher, ...]
+    decide: tuple[Matcher, ...]
+
+
+@dataclass(frozen=True)
+class Config:
+    data_dir: Path
+    default_profile: str
+    profiles: Mapping[str, tuple[str, ...]]
+    facts: Mapping[str, tuple[str, ...]]
+    policy: Policy
+    classify: tuple[Classification, ...]  # later layers first, each in its own order; the first match wins
+    suppress: tuple[Suppression, ...]
+    checks: Mapping[str, Check]
+
+
+@dataclass(frozen=True)
+class Suppressed:
+    finding: Finding
+    reason: str
+
+
+@dataclass
+class CheckResult:
+    check: str
+    stage: str
+    status: Status
+    reason: str = ""
+    findings: list[Finding] = field(default_factory=list)
+    suppressed: list[Suppressed] = field(default_factory=list)
+    duration_s: float = 0.0
+    output: str | None = None
+    stderr_tail: str = ""
+    gap: bool = False  # should have run but could not; makes the verdict CANT_TELL
+    prompt: str = ""  # an agent check's rendered prompt
+
+
+@dataclass(frozen=True)
+class Target:
+    spec: str
+    src: Path
+    sha: str | None
+    repo: str | None  # github.com/<owner>/<name>
+
+
+# --- config: parse YAML into the types above, rejecting bad input here ---------------
+
+
+def user_config_path() -> Path:
+    root = os.environ.get("TOOLS_CONFIG") or os.environ.get("JQ_TOOLS_CONFIG") or "~/.config/jq-tools"
+    return Path(root).expanduser() / TOOL / "config.yaml"
+
+
+def read_mapping(path: Path) -> dict:
+    try:
+        data = yaml.safe_load(path.read_text(encoding="utf-8"))
+    except OSError as e:
+        raise ConfigError(f"{path}: cannot read: {e}") from e
+    except yaml.YAMLError as e:
+        raise ConfigError(f"{path}: not valid YAML: {e}") from e
+    if data is None:
+        return {}
+    if not isinstance(data, dict):
+        raise ConfigError(f"{path}: expected a mapping at the top level")
+    return data
+
+
+def expect(value, kind: type, where: str):
+    ok = isinstance(value, kind) and not (kind is int and isinstance(value, bool))
+    if not ok:
+        raise ConfigError(f"{where}: expected {kind.__name__}, got {type(value).__name__}")
+    return value
+
+
+def str_list(value, where: str) -> tuple[str, ...]:
+    expect(value, list, where)
+    for i, item in enumerate(value):
+        expect(item, str, f"{where}[{i}]")
+    return tuple(value)
+
+
+def no_unknown_keys(data: dict, allowed, where: str) -> None:
+    for key in data:
+        if key not in allowed:
+            raise ConfigError(f"{where}: unknown key '{key}' (allowed: {', '.join(sorted(allowed))})")
+
+
+def parse_severity(value, where: str) -> Severity:
+    try:
+        return Severity(expect(value, str, where))
+    except ValueError as e:
+        raise ConfigError(f"{where}: unknown severity '{value}' (use {', '.join(s.value for s in Severity)})") from e
+
+
+def parse_matcher(data, where: str) -> Matcher:
+    expect(data, dict, where)
+    no_unknown_keys(data, {"severity", "tag", "check", "rule"}, where)
+    if not data:
+        raise ConfigError(f"{where}: a matcher needs at least one of severity, tag, check, rule")
+    return Matcher(severity=parse_severity(data["severity"], f"{where}.severity") if "severity" in data else None,
+                   **{k: expect(data[k], str, f"{where}.{k}") for k in ("tag", "check", "rule") if k in data})
+
+
+def parse_policy(data, where: str) -> Policy:
+    expect(data, dict, where)
+    no_unknown_keys(data, {"blocker", "decide"}, where)
+    return Policy(*(tuple(parse_matcher(m, f"{where}.{key}[{i}]") for i, m in enumerate(expect(data.get(key, []), list, f"{where}.{key}")))
+                    for key in ("blocker", "decide")))
+
+
+def parse_suppression(data, where: str) -> Suppression:
+    expect(data, dict, where)
+    no_unknown_keys(data, {"check", "rule", "path", "reason"}, where)
+    for key in ("check", "reason"):
+        if not str(data.get(key) or "").strip():
+            raise ConfigError(f"{where}: '{key}' is required" + (" (say why this finding is acceptable)" if key == "reason" else ""))
+    return Suppression(**{k: expect(v, str, f"{where}.{k}") for k, v in data.items()})
+
+
+def parse_classification(data, where: str) -> Classification:
+    expect(data, dict, where)
+    no_unknown_keys(data, {"check", "rules", "paths", "severity", "tags"}, where)
+    if "check" not in data:
+        raise ConfigError(f"{where}: 'check' is required")
+    rules = str_list(data.get("rules", []), f"{where}.rules")
+    if not rules:
+        raise ConfigError(f"{where}: 'rules' needs at least one rule pattern")
+    return Classification(check=expect(data["check"], str, f"{where}.check"), rules=rules,
+                          severity=parse_severity(data["severity"], f"{where}.severity") if "severity" in data else None,
+                          tags=str_list(data.get("tags", []), f"{where}.tags"),
+                          paths=str_list(data["paths"], f"{where}.paths") if "paths" in data else ("*",))
+
+
+CHECK_FIELDS: dict[str, type] = {"id": str, "stage": str, "kind": str, "when": list, "requires": list, "env": list,
+                                 "run": list, "skill": str, "prompt": str, "output": str, "parse": str,
+                                 "timeout": int, "enabled": bool, "stdout": bool, "consent": bool, "report": str,
+                                 "notes": str}
+KIND_FIELDS = {Kind.TOOL: ("run",), Kind.AGENT: ("skill", "prompt")}
+CONSENT_TEXT = "needs your go-ahead: runs the target's code in Docker"
+
+
+def validate_check_fragment(data, where: str) -> dict:
+    expect(data, dict, where)
+    no_unknown_keys(data, CHECK_FIELDS, where)
+    for key, value in data.items():
+        if CHECK_FIELDS[key] is list:
+            str_list(value, f"{where}.{key}")
+        else:
+            expect(value, CHECK_FIELDS[key], f"{where}.{key}")
+    return data
+
+
+LAYER_KEYS = {"data_dir": str, "timeout": int, "default_profile": str, "profiles": dict, "facts": dict,
+              "policy": dict, "classify": list, "suppress": list, "check_dirs": list, "checks": dict}
+
+
+def read_layer(path: Path) -> dict:
+    """One config file, checked on its own so errors name the file."""
+    data = read_mapping(path)
+    where = str(path)
+    no_unknown_keys(data, LAYER_KEYS, where)
+    for key, value in data.items():
+        expect(value, LAYER_KEYS[key], f"{where}: {key}")
+    for name, stages in (data.get("profiles") or {}).items():
+        str_list(stages, f"{where}: profiles.{name}")
+    for name, globs in (data.get("facts") or {}).items():
+        if name in TARGET_FACTS:
+            raise ConfigError(f"{where}: facts.{name}: this fact comes from the target and cannot be set")
+        str_list(globs, f"{where}: facts.{name}")
+    if "policy" in data:
+        parse_policy(data["policy"], f"{where}: policy")
+    for i, entry in enumerate(data.get("suppress") or []):
+        parse_suppression(entry, f"{where}: suppress[{i}]")
+    for i, entry in enumerate(data.get("classify") or []):
+        parse_classification(entry, f"{where}: classify[{i}]")
+    for cid, frag in (data.get("checks") or {}).items():
+        validate_check_fragment(frag, f"{where}: checks.{cid}")
+    if "check_dirs" in data:
+        data["check_dirs"] = [str(path.parent / Path(d).expanduser()) for d in str_list(data["check_dirs"], f"{where}: check_dirs")]
+    return data
+
+
+def merge(base: dict, over: dict, additive=ADDITIVE_KEYS) -> dict:
+    out = dict(base)
+    for key, value in over.items():
+        if key in additive and isinstance(out.get(key), list):
+            out[key] = out[key] + value
+        elif isinstance(value, dict) and isinstance(out.get(key), dict):
+            out[key] = merge(out[key], value, ())
+        else:
+            out[key] = value
+    return out
+
+
+def read_check_files(dirs: list[str]) -> dict[str, tuple[dict, str]]:
+    found: dict[str, tuple[dict, str]] = {}
+    for d in dirs:
+        folder = Path(d)
+        if not folder.is_dir():
+            raise ConfigError(f"check_dirs: {folder} is not a folder")
+        for path in sorted(folder.glob("*.yaml")):
+            frag = validate_check_fragment(read_mapping(path), str(path))
+            cid = frag.pop("id", path.stem)
+            if cid != path.stem:
+                raise ConfigError(f"{path}: id '{cid}' must match the file name '{path.stem}'")
+            if cid in found:
+                raise ConfigError(f"{path}: check '{cid}' is already defined in {found[cid][1]}")
+            found[cid] = (frag, str(path))
+    return found
+
+
+def placeholders(arg: str, where: str) -> set[str]:
+    try:
+        return {name for _, name, _, _ in string.Formatter().parse(arg) if name is not None}
+    except ValueError as e:
+        raise ConfigError(f"{where}: bad placeholder in '{arg}': {e}") from e
+
+
+def build_check(cid: str, data: dict, where: str, stages: set[str], facts: set[str], timeout: int) -> Check:
+    try:
+        kind = Kind(data.get("kind", "tool"))
+    except ValueError as e:
+        raise ConfigError(f"{where}: kind: unknown kind '{data['kind']}' (use {', '.join(k.value for k in Kind)})") from e
+    missing = [k for k in ("stage", *KIND_FIELDS[kind], "output", "parse") if not data.get(k)]
+    if missing:
+        raise ConfigError(f"{where}: missing {', '.join(missing)} (needed by kind {kind.value})")
+    if data.get("consent") and kind is not Kind.AGENT:
+        raise ConfigError(f"{where}: consent: only an agent check can ask for the user's go-ahead; vet.py runs a tool unasked")
+    if data["stage"] not in stages:
+        raise ConfigError(f"{where}: stage: '{data['stage']}' is in no profile (stages: {', '.join(sorted(stages))})")
+    for fact in data.get("when", []):
+        if fact not in facts:
+            raise ConfigError(f"{where}: when: unknown fact '{fact}' (facts: {', '.join(sorted(facts))})")
+    if data["parse"] not in PARSERS:
+        raise ConfigError(f"{where}: parse: unknown parser '{data['parse']}' (use {', '.join(PARSERS)})")
+    templates = [("run", arg) for arg in data.get("run", [])] + ([("prompt", data["prompt"])] if "prompt" in data else [])
+    for key, text in templates:
+        unknown = placeholders(text, f"{where}: {key}") - PLACEHOLDERS
+        if unknown:
+            raise ConfigError(f"{where}: {key}: unknown placeholder {{{unknown.pop()}}} (use {{src}}, {{out}}, {{repo}}, {{vet}})")
+    if Path(data["output"]).name != data["output"] or data["output"] in ("", ".", ".."):
+        raise ConfigError(f"{where}: output: '{data['output']}' must be a plain file name")
+    if "report" in data and (Path(data["report"]).is_absolute() or ".." in Path(data["report"]).parts):
+        raise ConfigError(f"{where}: report: '{data['report']}' must be a path inside {{out}}")
+    check_timeout = data.get("timeout", timeout)
+    if check_timeout <= 0:
+        raise ConfigError(f"{where}: timeout: must be more than 0 seconds")
+    return Check(id=cid, stage=data["stage"], kind=kind, run=tuple(data.get("run", ())), skill=data.get("skill", ""),
+                 prompt=data.get("prompt", ""), output=data["output"],
+                 parse=data["parse"], timeout=check_timeout, when=tuple(data.get("when", ())),
+                 requires=tuple(data.get("requires", ())), env=tuple(data.get("env", ())),
+                 enabled=data.get("enabled", True), stdout=data.get("stdout", False), consent=data.get("consent", False),
+                 report=data.get("report", ""), notes=data.get("notes", ""))
+
+
+def load_config(extra: list[Path]) -> Config:
+    """Built-in vet.yaml <- user config.yaml (if present) <- each extra file, in order."""
+    user = user_config_path()
+    paths = [BUILTIN_CONFIG, *([user] if user.exists() else []), *extra]
+    layers = [(p, read_layer(Path(p))) for p in paths]
+    merged: dict = {}
+    for _, data in layers:
+        merged = merge(merged, data)
+
+    profiles = {name: tuple(stages) for name, stages in merged["profiles"].items()}
+    if merged["default_profile"] not in profiles:
+        raise ConfigError(f"default_profile: unknown profile '{merged['default_profile']}'")
+    stages = {s for ss in profiles.values() for s in ss}
+    facts = {name: tuple(globs) for name, globs in merged["facts"].items()}
+    known_facts = set(facts) | TARGET_FACTS
+
+    files = read_check_files([str(BUILTIN_CHECKS), *merged.get("check_dirs", [])])
+    overrides = merged.get("checks") or {}
+    checks = {}
+    for cid in sorted(set(files) | set(overrides)):
+        sources = [files[cid][1]] if cid in files else []
+        sources += [str(p) for p, data in layers if cid in (data.get("checks") or {})]
+        data = merge(files[cid][0] if cid in files else {}, overrides.get(cid, {}), ())
+        where = f"checks.{cid} (from {', '.join(sources)})"
+        checks[cid] = build_check(cid, data, where, stages, known_facts, merged["timeout"])
+
+    return Config(data_dir=Path(merged["data_dir"]).expanduser(), default_profile=merged["default_profile"],
+                  profiles=profiles, facts=facts, policy=parse_policy(merged["policy"], "policy"),
+                  classify=tuple(parse_classification(c, "classify") for _, layer in reversed(layers)
+                                 for c in layer.get("classify") or []),
+                  suppress=tuple(parse_suppression(s, "suppress") for s in merged.get("suppress", [])),
+                  checks=checks)
+
+
+def select(checks: Mapping[str, Check], only: list[str], skip: list[str], enable: list[str]) -> dict[str, Check]:
+    """The command-line layer: --only, then --enable, then --skip."""
+    for flag, ids in (("--only", only), ("--skip", skip), ("--enable", enable)):
+        for cid in ids:
+            if cid not in checks:
+                raise ConfigError(f"{flag}: unknown check '{cid}' (checks: {', '.join(checks)})")
+    out = {}
+    for cid, check in checks.items():
+        enabled = (cid in only if only else check.enabled) or cid in enable
+        out[cid] = replace(check, enabled=enabled and cid not in skip)
+    return out
+
+
+# --- fetch and facts -------------------------------------------------------------------
+
+
+def git_out(args: list[str]) -> str | None:
+    try:
+        proc = subprocess.run([*GIT, *args], capture_output=True, text=True, timeout=60)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return proc.stdout.strip() if proc.returncode == 0 and proc.stdout.strip() else None
+
+
+def fetch(spec: str, dest: Path) -> Target:
+    """Shallow-clone a URL or a local repository into dest, without hooks, submodules or LFS.
+    A local repository is cloned too, so only its committed HEAD is vetted and the original is
+    never touched. A folder that is not a git repository is refused: it has no committed state
+    to vet, and checks that write into the source (the agent stage does) would change it."""
+    if URL_RE.match(spec):
+        source, origin = spec, spec
+    else:
+        path = Path(spec).expanduser().resolve()
+        if not path.is_dir():
+            raise FetchError(f"{spec}: not a folder or a URL")
+        if not (path / ".git").exists():
+            raise FetchError(f"{spec}: not a git repository (no .git here), so there is no committed state to vet. "
+                             "Give the repository root or its git URL. For a folder with no history, commit a copy "
+                             "first: cp -R <folder> <copy> && git -C <copy> init -q && git -C <copy> add -A && "
+                             "git -C <copy> commit -qm snapshot")
+        source, origin = str(path), git_out(["-C", str(path), "config", "--get", "remote.origin.url"])
+    if dest.exists():
+        shutil.rmtree(dest)  # our own clone from an earlier run into the same --out
+    env = {**os.environ, "GIT_LFS_SKIP_SMUDGE": "1", "GIT_TERMINAL_PROMPT": "0"}
+    proc = subprocess.run([*GIT, "clone", "--quiet", "--no-local", "--depth", "1", "--no-recurse-submodules",
+                           "--", source, str(dest)], capture_output=True, text=True, env=env, timeout=1800)
+    if proc.returncode:
+        raise FetchError(f"git clone {spec} failed: {proc.stderr.strip()}")
+    m = GITHUB_RE.search(origin or "")
+    return Target(spec=spec, src=dest, sha=git_out(["-C", str(dest), "rev-parse", "HEAD"]),
+                  repo=f"github.com/{m[1]}/{m[2]}" if m else None)
+
+
+def glob_regex(pattern: str) -> re.Pattern[str]:
+    out, i = [], 0
+    while i < len(pattern):
+        if pattern.startswith("**/", i):
+            out.append("(?:.*/)?")
+            i += 3
+        elif pattern.startswith("**", i):
+            out.append(".*")
+            i += 2
+        else:
+            out.append({"*": "[^/]*", "?": "[^/]"}.get(pattern[i], re.escape(pattern[i])))
+            i += 1
+    return re.compile("".join(out) + r"\Z")
+
+
+def detect_facts(src: Path, fact_globs: Mapping[str, tuple[str, ...]]) -> dict[str, bool]:
+    """A fact holds when any of its globs matches a file under src. .git and node_modules
+    are skipped unless the glob names them."""
+    globs = [(name, glob_regex(g), {d for d in SKIP_DIRS if d in g.split("/")})
+             for name, gs in fact_globs.items() for g in gs]
+    named = set().union(*(n for _, _, n in globs))
+    facts = dict.fromkeys(fact_globs, False)
+    for root, dirs, names in os.walk(src):
+        dirs[:] = [d for d in dirs if d not in SKIP_DIRS or d in named]
+        rel = Path(root).relative_to(src)
+        skipped_in_path = {d for d in SKIP_DIRS if d in rel.parts}
+        for name in names:
+            path = (rel / name).as_posix()
+            for fact, regex, allows in globs:
+                if not facts[fact] and skipped_in_path <= allows and regex.match(path):
+                    facts[fact] = True
+    return facts
+
+
+# --- plan and run ---------------------------------------------------------------------
+
+
+def blocked(check: Check, profile: str, stages: tuple[str, ...], facts: Mapping[str, bool],
+            environ: Mapping[str, str], which: Callable[[str], str | None]) -> CheckResult | None:
+    """Why this check will not run, or None if it will."""
+    def result(status: Status, reason: str, gap: bool = False) -> CheckResult:
+        return CheckResult(check=check.id, stage=check.stage, status=status, reason=reason, gap=gap)
+
+    if not check.enabled:
+        return result(Status.SKIPPED, "disabled")
+    if check.stage not in stages:
+        return result(Status.SKIPPED, f"not in profile {profile}")
+    for fact in check.when:
+        if not facts[fact]:
+            return result(Status.NA, f"needs {fact}")
+    for binary in check.requires:
+        if which(binary) is None:
+            return result(Status.SKIPPED, f"{binary} not installed", gap=True)
+    for var in check.env:
+        if not environ.get(var):
+            return result(Status.SKIPPED, f"{var} not set", gap=True)
+    return None
+
+
+def tail(data: bytes | str | None) -> str:
+    if not data:
+        return ""
+    text = data.decode("utf-8", "replace") if isinstance(data, bytes) else data
+    return "\n".join(text.strip().splitlines()[-TAIL_LINES:])
+
+
+def grade(findings: list[Finding], cfg: Config) -> tuple[list[Finding], list[Suppressed]]:
+    """Re-grade each finding (the first matching classify entry wins), then drop suppressed ones."""
+    kept, dropped = [], []
+    for f in findings:
+        f = next((c.apply(f) for c in cfg.classify if c.matches(f)), f)
+        rule = next((s for s in cfg.suppress if s.matches(f)), None)
+        if rule:
+            dropped.append(Suppressed(f, rule.reason))
+        else:
+            kept.append(f)
+    return kept, dropped
+
+
+def outcome(kept: list[Finding], dropped: list[Suppressed]) -> tuple[Status, str]:
+    real = [f for f in kept if f.severity is not Severity.INFO]
+    counts = ", ".join(f"{n} {s.value}" for s in Severity if (n := sum(f.severity is s for f in real)))
+    reason = "; ".join(part for part in (f"{len(real)} findings ({counts})" if real else "",
+                                         f"{len(dropped)} suppressed" if dropped else "") if part)
+    return (Status.FINDINGS if real else Status.PASS), reason
+
+
+def read_output(check: Check, output: Path, src: Path, cfg: Config) -> CheckResult:
+    """Parse and grade a check's output file. The status comes from this file alone."""
+    def result(status: Status, reason: str, findings=(), suppressed=(), gap: bool = False) -> CheckResult:
+        return CheckResult(check=check.id, stage=check.stage, status=status, reason=reason, findings=list(findings),
+                           suppressed=list(suppressed), output=str(output), gap=gap)
+
+    try:
+        parsed = PARSERS[check.parse](output, check.id, src)
+    except (ValueError, KeyError, TypeError, AttributeError, IndexError) as e:
+        return result(Status.ERROR, f"could not parse {check.output}: {type(e).__name__}: {e}", gap=True)
+    kept, dropped = grade(parsed.findings, cfg)
+    status, reason = outcome(kept, dropped)
+    gaps = f"could not cover: {'; '.join(parsed.gaps)}" if parsed.gaps else ""
+    return result(status, "; ".join(p for p in (reason, gaps) if p), kept, dropped, gap=bool(parsed.gaps))
+
+
+def run_check(check: Check, ctx: Mapping[str, str], raw: Path, src: Path, cfg: Config) -> CheckResult:
+    """Run one tool. Its status comes from its output file, not its exit code. An env var that
+    any check declares (a token) reaches only the checks that declare it."""
+    output = raw / check.output
+    output.unlink(missing_ok=True)  # never read a stale result from an earlier run
+    argv = [arg.format_map(ctx) for arg in check.run]
+    declared = {var for c in cfg.checks.values() for var in c.env} - set(check.env)
+    env = {k: v for k, v in os.environ.items() if k not in declared}
+    started = time.monotonic()
+
+    def done(status: Status, reason: str, stderr: str = "") -> CheckResult:
+        return CheckResult(check=check.id, stage=check.stage, status=status, reason=reason, stderr_tail=stderr,
+                           duration_s=round(time.monotonic() - started, 1), gap=True)
+
+    try:
+        proc = subprocess.run(argv, cwd=raw, capture_output=True, timeout=check.timeout, stdin=subprocess.DEVNULL, env=env)
+    except subprocess.TimeoutExpired as e:
+        return done(Status.TIMEOUT, f"stopped after {check.timeout}s", tail(e.stderr))
+    except OSError as e:
+        return done(Status.ERROR, f"could not start {argv[0]}: {e}")
+    stderr = tail(proc.stderr) or ("" if check.stdout else tail(proc.stdout))
+    if check.stdout and proc.stdout.strip():
+        output.write_bytes(proc.stdout)
+    if not output.exists():
+        return done(Status.ERROR, f"no {check.output} written (exit {proc.returncode})", stderr)
+    return replace(read_output(check, output, src, cfg), stderr_tail=stderr, duration_s=round(time.monotonic() - started, 1))
+
+
+def pending_reason(check: Check, out: Path | str) -> str:
+    ask = f"{CONSENT_TEXT}; " if check.consent else ""
+    return f"{ask}run by agent via skill {check.skill}; then `vet.py finish {out}`"
+
+
+def agent_check(check: Check, ctx: Mapping[str, str], raw: Path, src: Path, cfg: Config) -> CheckResult:
+    """An agent check is not run here. Until the agent writes its output it is PENDING, a gap,
+    and carries the rendered prompt the agent follows."""
+    output = raw / check.output
+    if output.exists():
+        return read_output(check, output, src, cfg)
+    return CheckResult(check=check.id, stage=check.stage, status=Status.PENDING, reason=pending_reason(check, raw.parent),
+                       output=str(output), gap=True, prompt=check.prompt.format_map(ctx))
+
+
+# --- parsers: tool output -> findings ---------------------------------------------------
+
+
+def cvss_severity(score: float) -> Severity:
+    if score >= 9:
+        return Severity.CRITICAL
+    if score >= 7:
+        return Severity.HIGH
+    if score >= 4:
+        return Severity.MEDIUM
+    return Severity.LOW if score > 0 else Severity.INFO
+
+
+SARIF_LEVELS = {"error": Severity.HIGH, "warning": Severity.MEDIUM, "note": Severity.LOW, "none": Severity.INFO}
+
+
+def sarif_severity(result: dict, rule: dict) -> Severity:
+    for props in (result.get("properties") or {}, rule.get("properties") or {}):
+        score = props.get("security-severity")
+        if score not in (None, ""):
+            try:
+                return cvss_severity(float(score))
+            except ValueError:
+                continue  # not a number: fall back to the SARIF level
+    level = result.get("level") or (rule.get("defaultConfiguration") or {}).get("level") or "warning"
+    return SARIF_LEVELS.get(level, Severity.INFO)
+
+
+def relative(uri: str, src: Path) -> str:
+    path = Path(unquote(uri.removeprefix("file://")))
+    for root in (src, src.resolve()):
+        if path.is_absolute() and path.is_relative_to(root):
+            return path.relative_to(root).as_posix()
+    return path.as_posix()
+
+
+def sarif_location(result: dict, src: Path) -> str:
+    for loc in result.get("locations") or []:
+        phys = loc.get("physicalLocation") or {}
+        uri = (phys.get("artifactLocation") or {}).get("uri")
+        if uri:
+            line = (phys.get("region") or {}).get("startLine")
+            path = relative(uri, src)
+            return f"{path}:{line}" if line else path
+    return ""
+
+
+def parse_sarif(path: Path, check_id: str, src: Path) -> Parsed:
+    doc = json.loads(path.read_text(encoding="utf-8"))
+    findings = []
+    for run in doc["runs"]:
+        tool = run.get("tool") or {}
+        driver_rules = (tool.get("driver") or {}).get("rules") or []
+        all_rules = driver_rules + [r for ext in tool.get("extensions") or [] for r in ext.get("rules") or []]
+        by_id = {r.get("id"): r for r in all_rules}
+        for res in run.get("results") or []:
+            idx = res.get("ruleIndex")
+            rule = driver_rules[idx] if isinstance(idx, int) and 0 <= idx < len(driver_rules) else {}
+            rule_id = res.get("ruleId") or rule.get("id") or "unknown"
+            rule = rule or by_id.get(rule_id) or {}
+            tags = tuple(str(t) for t in (rule.get("properties") or {}).get("tags") or [])
+            severity = sarif_severity(res, rule)
+            if rule_id.startswith("MAL-"):  # OSV malicious-package advisory
+                severity, tags = Severity.CRITICAL, (*tags, "malware")
+            message = ((res.get("message") or {}).get("text")
+                       or (rule.get("shortDescription") or {}).get("text") or rule_id)
+            texts = [message, *((loc.get("message") or {}).get("text") or "" for loc in res.get("locations") or [])]
+            package = next((m[1] for t in texts if (m := PACKAGE_RE.search(t))), "")
+            aliases = tuple(str(a) for a in rule.get("deprecatedIds") or [] if a != rule_id)
+            findings.append(Finding(check_id, rule_id, severity, message.strip(), sarif_location(res, src), tags,
+                                    package, aliases))
+    return Parsed(findings)
+
+
+SCORECARD_HIGH = frozenset({"Dangerous-Workflow", "Binary-Artifacts"})
+
+
+def parse_scorecard(path: Path, check_id: str, src: Path) -> Parsed:
+    doc = json.loads(path.read_text(encoding="utf-8"))
+    repo = doc["repo"]["name"]
+    findings = [Finding(check_id, "aggregate", Severity.INFO, f"Scorecard aggregate score {doc['score']}/10", repo, ("scorecard",))]
+    for c in doc["checks"]:
+        score = c.get("score")
+        if isinstance(score, int | float) and 0 <= score <= 3:  # -1 means the check could not decide
+            severity = Severity.HIGH if c["name"] in SCORECARD_HIGH else Severity.MEDIUM
+            findings.append(Finding(check_id, c["name"], severity, f"{c['name']} scored {score}/10: {c.get('reason', '')}",
+                                    repo, ("scorecard",)))
+    return Parsed(findings)
+
+
+def parse_guarddog(path: Path, check_id: str, src: Path) -> Parsed:
+    """guarddog `scan --output-format json`: every rule hit is a medium finding. Which rules show
+    intent is decided by `classify` in vet.yaml, not here. A rule that failed to run is a note."""
+    doc = json.loads(path.read_text(encoding="utf-8"))
+    findings = []
+    for rule, hits in doc["results"].items():
+        if isinstance(hits, str):  # metadata rules report one message
+            findings.append(Finding(check_id, rule, Severity.MEDIUM, hits, ""))
+        for hit in hits if isinstance(hits, list) else ():
+            matched = " ".join(str(hit.get("match") or "").split())
+            message = (hit.get("message") or rule) + (f" (matched: {matched[:120]})" if matched else "")
+            findings.append(Finding(check_id, rule, Severity.MEDIUM, message, hit.get("location") or ""))
+    findings += [Finding(check_id, f"did-not-run:{rule}", Severity.INFO, f"guarddog rule {rule} did not run: {error}", "")
+                 for rule, error in (doc.get("errors") or {}).items()]
+    score = doc.get("risk_score") or {}
+    if "score" in score:
+        findings.append(Finding(check_id, "risk-score", Severity.INFO,
+                                f"guarddog risk score {score['score']}/10 ({score.get('label', '')})", ""))
+    return Parsed(findings)
+
+
+SCHEMA_TYPES = {"object": dict, "array": list, "string": str}
+
+
+def conform(value, schema: dict, where: str) -> None:
+    """Check agent output against the part of JSON Schema that schemas/ uses (type, enum,
+    required, properties, items). Raises ValueError naming the first bad field."""
+    if "type" in schema and not isinstance(value, SCHEMA_TYPES[schema["type"]]):
+        raise ValueError(f"{where}: expected {schema['type']}, got {type(value).__name__}")
+    if "enum" in schema and value not in schema["enum"]:
+        raise ValueError(f"{where}: '{value}' is not one of: {', '.join(schema['enum'])}")
+    for key in schema.get("required", ()):
+        if key not in value:
+            raise ValueError(f"{where}: missing '{key}'")
+    for key, sub in schema.get("properties", {}).items():
+        if key in value:
+            conform(value[key], sub, f"{where}.{key}")
+    for i, item in enumerate(value if "items" in schema else ()):
+        conform(item, schema["items"], f"{where}[{i}]")
+
+
+# jq-privacy-common/references/policy.md: its severities as jq-vet's, and the verdict each one forces.
+PRIVACY_SEVERITY = {"blocker": (Severity.HIGH, ("privacy-blocker",)), "decide": (Severity.HIGH, ()),
+                    "note": (Severity.LOW, ())}
+PRIVACY_VERDICT = {"blocker": "Do not use", "decide": "Needs your decision"}
+PRIVACY_CANT_TELL = "Can't tell"
+
+
+def parse_privacy_audit(path: Path, check_id: str, src: Path) -> Parsed:
+    """The privacy-audit agent check's JSON, checked against schemas/privacy-audit.schema.json."""
+    doc = json.loads(path.read_text(encoding="utf-8"))
+    conform(doc, json.loads((SKILL_DIR / "schemas" / "privacy-audit.schema.json").read_text(encoding="utf-8")), path.name)
+    worst = next((s for s in PRIVACY_VERDICT if any(f["severity"] == s for f in doc["findings"])), None)
+    expected = PRIVACY_VERDICT.get(worst, "Local only")
+    if doc["verdict"] not in (expected, PRIVACY_CANT_TELL):
+        raise ValueError(f"{path.name}: verdict '{doc['verdict']}' does not follow from the findings (expected '{expected}')")
+    findings = [Finding(check_id, f["title"], PRIVACY_SEVERITY[f["severity"]][0],
+                        f["detail"] + (f" (host: {f['host']})" if f.get("host") else ""), f["evidence"],
+                        PRIVACY_SEVERITY[f["severity"]][1]) for f in doc["findings"]]
+    findings.append(Finding(check_id, "privacy-verdict", Severity.INFO, f"Privacy audit verdict: {doc['verdict']}", ""))
+    cant_tell = ["the audit's verdict is Can't tell"] if doc["verdict"] == PRIVACY_CANT_TELL else []
+    return Parsed(findings, (*cant_tell, *doc["coverage_gaps"]))
+
+
+EXIT_RE = re.compile(r"^== exit (\d+)$", re.MULTILINE)  # the last line sandbox.py's run.sh writes to each log
+NOT_STARTED = frozenset({126, 127})  # sh: the command was not found or could not be executed
+
+
+def log_exit(log: str) -> int | None:
+    codes = EXIT_RE.findall(log)
+    return int(codes[-1]) if codes else None
+
+
+def own_host(host: str, domains: list[str]) -> bool:
+    return any(host == d or host.endswith("." + d) for d in domains)
+
+
+def parse_sandbox(path: Path, check_id: str, src: Path) -> Parsed:
+    """sandbox-summary.json from jq-privacy-sandbox (its summarise()). The severities are set
+    here rather than by `classify`: they follow from how the sandbox works, not from a scanner's
+    rule list. A planted fake leaving for anywhere but its own service, or a connection made
+    around the proxy the sandbox configured, is hostile on its face, so both are malware."""
+    doc = json.loads(path.read_text(encoding="utf-8"))
+    settings, logs = doc["settings"], doc["logs"]
+    install, run = log_exit(logs["install.log"]), log_exit(logs["run.log"])
+    if install is None:
+        raise ValueError("no install result in install.log: the sandbox did not start")
+    if install:
+        raise ValueError(f"install exited {install}, so the tool never ran: {logs['install.log'][-300:]}")
+    if run is None or run in NOT_STARTED:
+        raise ValueError(f"run exited {run}: the command did not start: {logs['run.log'][-300:]}")
+    findings = []
+    for leak in doc["leaks"]:
+        if leak["expected"]:
+            continue  # a fake credential sent to its own service
+        what = f"planted {leak['canary']} ({leak['source'] or 'credential'}) in the {leak['where']} of a request to {leak['host']}"
+        if leak["canary"] == "input:text" and own_host(leak["host"], settings["own"]):
+            findings.append(Finding(check_id, "input-to-own-service", Severity.INFO, f"Expected use: {what}", leak["host"]))
+        else:
+            findings.append(Finding(check_id, "canary-leak", Severity.CRITICAL, f"{what}; the sandbox blocked it",
+                                    leak["host"], ("malware",)))
+    findings += [Finding(check_id, "proxy-bypass", Severity.HIGH, f"Direct connection to {c}, around the proxy", c, ("malware",))
+                 for c in doc["bypass_connections"]]
+    findings += [Finding(check_id, "dns-outside-proxy", Severity.HIGH,
+                         f"DNS lookup of {name}, a host never requested through the proxy", name)
+                 for name in doc["bypass_lookups"]]
+    for h in doc["hosts"]:
+        if h["blocked"] and h["status"] != "ok" and h["kind"] != "own-service":
+            findings.append(Finding(check_id, f"blocked-{h['kind']}", Severity.HIGH,
+                                    f"{h['blocked']} blocked request(s) to {h['host']} ({h['kind']}): {'; '.join(h['paths'][:3])}",
+                                    h["host"]))
+        if h["tls_refused"]:
+            findings.append(Finding(check_id, "tls-refused", Severity.LOW,
+                                    f"{h['host']} refused the proxy's certificate {h['tls_refused']} time(s): host known, content not",
+                                    h["host"]))
+    contacted = ", ".join(f"{h['host']} ({h['forwarded']} forwarded, {h['blocked']} blocked)" for h in doc["hosts"]) or "none"
+    findings.append(Finding(check_id, "hosts-contacted", Severity.INFO,
+                            f"Sandbox in {settings['mode']} mode ran `{settings['run']}`; hosts contacted: {contacted}", ""))
+    return Parsed(findings)
+
+
+PARSERS: dict[str, Callable[[Path, str, Path], Parsed]] = {
+    "sarif": parse_sarif, "scorecard": parse_scorecard, "guarddog": parse_guarddog,
+    "privacy-audit": parse_privacy_audit, "sandbox": parse_sandbox}
+
+
+# --- verdict and report -----------------------------------------------------------------
+
+
+def merge_findings(results: list[CheckResult]) -> list[Merged]:
+    """Fold reports of one problem into one entry, worst first: the same advisory (by id or
+    alias) for the same package, or, without a package, the same rule, place and message."""
+    identical: dict[tuple[str, str, str], list[Finding]] = {}
+    by_package: dict[str, list[tuple[set[str], list[Finding]]]] = {}
+    for f in (f for r in results for f in r.findings):
+        if not f.package:
+            identical.setdefault((f.rule, f.location, f.message), []).append(f)
+            continue
+        ids = {f.rule, *f.aliases}
+        clusters = by_package.setdefault(f.package.lower(), [])
+        hit = [c for c in clusters if c[0] & ids]
+        clusters[:] = [c for c in clusters if not c[0] & ids]
+        clusters.append((ids.union(*(c[0] for c in hit)), [*(g for c in hit for g in c[1]), f]))
+    groups = [*identical.values(), *(members for clusters in by_package.values() for _, members in clusters)]
+    merged = []
+    for members in groups:
+        worst = max(members, key=lambda f: RANK[f.severity])
+        tags = tuple(dict.fromkeys(t for f in members for t in f.tags))
+        merged.append(Merged(finding=replace(worst, tags=tags),
+                             checks=tuple(dict.fromkeys(sorted(f.check for f in members))),
+                             ids=tuple(dict.fromkeys(i for f in members for i in (f.rule, *f.aliases))),
+                             locations=tuple(dict.fromkeys(f.location for f in members if f.location))))
+    return sorted(merged, key=lambda m: -RANK[m.finding.severity])
+
+
+def decide(results: list[CheckResult], policy: Policy) -> Verdict:
+    live = [m.finding for m in merge_findings(results)]
+    if any(m.matches(f) for m in policy.blocker for f in live):
+        return Verdict.DO_NOT_USE
+    if any(m.matches(f) for m in policy.decide for f in live):
+        return Verdict.NEEDS_DECISION
+    if any(r.gap for r in results):
+        return Verdict.CANT_TELL
+    return Verdict.NO_ISSUES_FOUND
+
+
+def to_json(obj) -> str:
+    return json.dumps(obj, indent=2, default=lambda o: o.value if isinstance(o, Enum) else str(o))
+
+
+def finding_line(f: Finding) -> str:
+    where = f" ({f.location})" if f.location else ""
+    message = " ".join(f.message.split())
+    return f"- [{f.severity.value}] {f.check} `{f.rule}`{where}: {message[:300]}"
+
+
+def merged_line(m: Merged) -> str:
+    f = m.finding
+    also = f" (also {', '.join(i for i in m.ids if i != f.rule)})" if len(m.ids) > 1 else ""
+    package = f" in {f.package}" if f.package else ""
+    where = f" ({', '.join(m.locations[:3])}{', ...' if len(m.locations) > 3 else ''})" if m.locations else ""
+    message = " ".join(f.message.split())
+    return f"- [{f.severity.value}] {', '.join(m.checks)} `{f.rule}`{also}{package}{where}: {message[:300]}"
+
+
+def merged_json(m: Merged) -> dict:
+    f = m.finding
+    return {"rule": f.rule, "ids": m.ids, "package": f.package, "severity": f.severity, "tags": f.tags,
+            "checks": m.checks, "locations": m.locations, "message": f.message}
+
+
+def capped(lines: list[str], what: str) -> list[str]:
+    if len(lines) <= REPORT_LIMIT:
+        return lines
+    return [*lines[:REPORT_LIMIT], f"- ... and {len(lines) - REPORT_LIMIT} more {what} in results.json"]
+
+
+def report_sections(results: list[CheckResult], checks: Mapping[str, Check], out: Path) -> list[str]:
+    """One section per stage, for each check that ran and names a report of its own."""
+    by_stage: dict[str, list[str]] = {}
+    for r in results:
+        check = checks.get(r.check)
+        if not check or not check.report or r.status in (Status.PENDING, Status.SKIPPED, Status.NA):
+            continue
+        link = f"raw/{check.report}"
+        full = f"[{link}]({link})" if (out / link).is_file() else f"not written (expected at {link})"
+        by_stage.setdefault(r.stage, []).append(f"- {r.check}: {r.status.value}{f', {r.reason}' if r.reason else ''}. "
+                                                f"Full report: {full}")
+    return [line for stage, items in by_stage.items()
+            for line in (f"## {stage.replace('-', ' ').capitalize()}", "", *items, "")]
+
+
+def render_report(target: Target, profile: str, facts: Mapping[str, bool], results: list[CheckResult],
+                  verdict: Verdict, policy: Policy, when: str, sections: list[str] = ()) -> str:
+    merged = merge_findings(results)
+    blockers = [m for m in merged if any(p.matches(m.finding) for p in policy.blocker)]
+    decide_ = [m for m in merged if m not in blockers and any(p.matches(m.finding) for p in policy.decide)]
+    info = [m for m in merged if m.finding.severity is Severity.INFO]
+    raw_count = sum(f.severity is not Severity.INFO for r in results for f in r.findings)
+    gaps = [r for r in results if r.gap]
+    lines = [f"# jq-vet verdict: {verdict.value}", "", VERDICT_TEXT[verdict], "",
+             f"- Target: `{target.spec}`" + (f" at `{target.sha}`" if target.sha else ""),
+             f"- Profile: {profile}; run {when}",
+             "- Facts: " + ", ".join(f"{k}={'yes' if v else 'no'}" for k, v in facts.items()),
+             f"- {raw_count} findings from all checks, {len(merged) - len(info)} after merging duplicates "
+             "(the same advisory for the same package, or the same rule, line and message)", ""]
+    lines += ["## Blockers", "", *(capped([merged_line(m) for m in blockers], "blockers") or ["None."]), ""]
+    lines += ["## Needs a decision", "", *(capped([merged_line(m) for m in decide_], "findings") or ["None."]), ""]
+    lines += sections
+    pending = [r for r in results if r.status is Status.PENDING]
+    if pending:
+        lines += ["## Pending agent checks", "", "The coding agent runs these, not vet.py. For each: load the skill, "
+                  "follow the prompt, then run the finish command in the reason.", ""]
+        for r in pending:
+            lines += [f"### {r.check}", "", f"- {r.reason}", "", "```text", r.prompt.strip(), "```", ""]
+    lines += ["## Checks", "", "| Check | Stage | Status | Reason | Seconds |", "|---|---|---|---|---|"]
+    lines += [f"| {r.check} | {r.stage} | {r.status.value} | {r.reason or '-'} | {r.duration_s} |" for r in results]
+    lines += ["", "## Coverage gaps", ""]
+    lines += [f"- {r.check}: {r.status.value}, {r.reason}" + (f"\n\n  ```\n  {r.stderr_tail[-800:].replace(chr(10), chr(10) + '  ')}\n  ```"
+                                                          if r.stderr_tail and r.status is not Status.SKIPPED else "")
+              for r in gaps] or ["None: every applicable check ran."]
+    if info:
+        lines += ["", "## Information", "", *capped([merged_line(m) for m in info], "notes")]
+    suppressed = [s for r in results for s in r.suppressed]
+    lines += ["", "## Suppressed", ""]
+    lines += capped([f"{finding_line(s.finding)}\n  - suppressed: {s.reason}" for s in suppressed], "suppressions") or ["None."]
+    lines += ["", "Every finding is in results.json; each tool's own output is in raw/.", ""]
+    return "\n".join(lines)
+
+
+def summary(target: Target, profile: str, results: list[CheckResult], verdict: Verdict, report: Path) -> str:
+    lines = [f"Verdict: {verdict.value}. {VERDICT_TEXT[verdict]}",
+             f"Target {target.spec}" + (f" at {target.sha[:12]}" if target.sha else "") + f", profile {profile}"]
+    width = max((len(r.check) for r in results), default=0)
+    lines += [f"  {r.check:<{width}}  {r.status.value:<8}  {r.reason}".rstrip() for r in results]
+    lines.append(f"Report: {report}")
+    return "\n".join(lines)
+
+
+# --- commands ---------------------------------------------------------------------------
+
+
+def target_slug(spec: str) -> str:
+    name = re.sub(r"^\w+://", "", spec).removesuffix(".git") if URL_RE.match(spec) else Path(spec).expanduser().resolve().name
+    return re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-") or "target"
+
+
+def new_run_dir(data_dir: Path, spec: str) -> Path:
+    parent, day = data_dir / TOOL / target_slug(spec), date.today().isoformat()
+    work, n = parent / day, 2
+    while work.exists():
+        work, n = parent / f"{day}-{n}", n + 1
+    return work
+
+
+def ids(values: list[str]) -> list[str]:
+    return [i.strip() for v in values for i in v.split(",") if i.strip()]
+
+
+def load_finding(d: dict) -> Finding:
+    return Finding(check=d["check"], rule=d["rule"], severity=Severity(d["severity"]), message=d["message"],
+                   location=d["location"], tags=tuple(d["tags"]), package=d["package"], aliases=tuple(d["aliases"]))
+
+
+def load_result(d: dict) -> CheckResult:
+    return CheckResult(**{**d, "status": Status(d["status"]), "findings": [load_finding(f) for f in d["findings"]],
+                          "suppressed": [Suppressed(load_finding(s["finding"]), s["reason"]) for s in d["suppressed"]]})
+
+
+def write_run(out: Path, run: dict, target: Target, results: list[CheckResult], cfg: Config, as_json: bool) -> Verdict:
+    """Compute the verdict once and write results.json and report.md. `run` holds what the run
+    recorded about itself (target, profile, facts, config files)."""
+    verdict = decide(results, cfg.policy)
+    doc = {**run, "verdict": verdict.value, "results": [asdict(r) for r in results],
+           "merged_findings": [merged_json(m) for m in merge_findings(results)]}
+    (out / "results.json").write_text(to_json(doc) + "\n", encoding="utf-8")
+    report = out / "report.md"
+    report.write_text(render_report(target, run["profile"], run["facts"], results, verdict, cfg.policy, run["started"],
+                                    report_sections(results, cfg.checks, out)), encoding="utf-8")
+    print(to_json(doc) if as_json else summary(target, run["profile"], results, verdict, report))
+    return verdict
+
+
+def cmd_run(args) -> int:
+    cfg = load_config(args.config)
+    checks = select(cfg.checks, ids(args.only), ids(args.skip), ids(args.enable))
+    profile = args.profile or cfg.default_profile
+    if profile not in cfg.profiles:
+        raise ConfigError(f"--profile: unknown profile '{profile}' (profiles: {', '.join(cfg.profiles)})")
+    stages = cfg.profiles[profile]
+
+    def prepare(dest: Path):
+        target = fetch(args.target, dest)
+        facts = {**detect_facts(target.src, cfg.facts), "github_repo": target.repo is not None}
+        steps = [(c, blocked(c, profile, stages, facts, os.environ, shutil.which)) for c in checks.values()]
+        return target, facts, steps
+
+    if args.dry_run:
+        with tempfile.TemporaryDirectory(prefix="vet-") as tmp:
+            target, facts, steps = prepare(Path(tmp) / "source")
+        def row(c: Check, r: CheckResult | None) -> dict:
+            if r:
+                status, reason = r.status.value, r.reason
+            elif c.kind is Kind.AGENT:
+                status, reason = Status.PENDING.value, pending_reason(c, args.out or "<out dir>")
+            else:
+                status, reason = "RUN", ""
+            return {"check": c.id, "stage": c.stage, "status": status, "reason": reason}
+
+        plan = [row(c, r) for c, r in steps]
+        if args.json:
+            print(to_json({"target": target.spec, "sha": target.sha, "repo": target.repo, "profile": profile,
+                           "facts": facts, "plan": plan}))
+        else:
+            print(f"Target {target.spec}, profile {profile}")
+            print("Facts: " + ", ".join(f"{k}={'yes' if v else 'no'}" for k, v in facts.items()))
+            width = max((len(p["check"]) for p in plan), default=0)
+            for p in plan:
+                print(f"  {p['check']:<{width}}  {p['status']:<8}  {p['reason']}".rstrip())
+        return 0
+
+    out = Path(args.out).expanduser().resolve() if args.out else new_run_dir(cfg.data_dir, args.target)
+    raw = out / "raw"
+    raw.mkdir(parents=True, exist_ok=True)
+    started = datetime.now(UTC).isoformat(timespec="seconds")
+    target, facts, steps = prepare(out / "source")
+    ctx = {"src": str(target.src), "out": str(raw), "repo": target.repo or "", "vet": str(SKILL_DIR)}
+    results = []
+    for check, skip in steps:
+        execute = agent_check if check.kind is Kind.AGENT else run_check
+        result = skip or execute(check, ctx, raw, target.src, cfg)
+        print(f"vet: {check.id}: {result.status.value} {result.reason}".rstrip(), file=sys.stderr, flush=True)
+        results.append(result)
+    run = {"target": target.spec, "source": str(target.src), "sha": target.sha, "repo": target.repo,
+           "profile": profile, "started": started, "facts": facts,
+           "config_files": [str(Path(c).expanduser().resolve()) for c in args.config]}
+    return exit_code(write_run(out, run, target, results, cfg, args.json), args.fail_on)
+
+
+def read_run(out: Path) -> dict:
+    path = out / "results.json"
+    if not path.is_file():
+        raise RunDirError(f"{out}: no results.json here; give the folder that `vet.py run` wrote")
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def sandbox_py(*args: str) -> subprocess.CompletedProcess:
+    return subprocess.run([sys.executable, "-I", str(SANDBOX_SCRIPT), *args], capture_output=True, text=True,
+                          stdin=subprocess.DEVNULL)
+
+
+def cmd_sandbox(args) -> int:
+    """Run a run's pending sandbox check with jq-privacy-sandbox and no agent, then finish the run.
+    Calling this is the go-ahead to run the target's code in Docker. In CI that is the person
+    who started the job with the sandbox on; an agent still asks the user first (ADR 0008)."""
+    out = Path(args.out).expanduser().resolve()
+    doc = read_run(out)
+    result = next((r for r in doc["results"] if r["check"] == SANDBOX_CHECK), None)
+    if not result or result["status"] != Status.PENDING.value:
+        state = f"{result['status']}, {result['reason']}" if result else "not in this run"
+        raise RunDirError(f"{out}: the {SANDBOX_CHECK} check is {state}; only a pending one can run "
+                          "(run with a profile that has the sandbox stage)")
+    if not SANDBOX_SCRIPT.is_file():
+        raise SandboxError(f"{SANDBOX_SCRIPT} not found: jq-privacy-sandbox must sit next to jq-vet")
+    check = load_config([Path(c) for c in doc["config_files"]]).checks[SANDBOX_CHECK]
+    prepared = sandbox_py("prepare", "--work", str(out / "sandbox"), "--target", doc["source"], "--mode", "registries",
+                          *(["--run", "\n".join(args.run)] if args.run else []),
+                          *(["--profile", args.profile] if args.profile else []))
+    if prepared.returncode:
+        raise SandboxError(f"sandbox.py prepare failed: {tail(prepared.stderr)}")
+    box = Path(json.loads(prepared.stdout)["sandbox"])
+    try:
+        ran = sandbox_py("run", str(box))
+        print(tail(ran.stdout + ran.stderr), file=sys.stderr)
+        summary = box / "sandbox-summary.json"
+        if not summary.is_file():
+            raise SandboxError(f"sandbox.py run wrote no sandbox-summary.json in {box} (exit {ran.returncode})")
+        shutil.copy(summary, out / "raw" / check.output)
+        if check.report and (box / "sandbox-report.md").is_file():
+            shutil.copy(box / "sandbox-report.md", out / "raw" / check.report)
+    finally:
+        sandbox_py("clean", str(box))
+    code = cmd_finish(args)
+    status = next(r["status"] for r in read_run(out)["results"] if r["check"] == SANDBOX_CHECK)
+    return EXIT_SANDBOX_ERROR if status == Status.ERROR.value else code
+
+
+def cmd_finish(args) -> int:
+    """Read the outputs of PENDING agent checks that now exist, and recompute the verdict with the
+    run's own config layers. Safe to repeat."""
+    out = Path(args.out).expanduser().resolve()
+    doc = read_run(out)
+    cfg = load_config([Path(c) for c in doc["config_files"]])
+    target = Target(spec=doc["target"], src=Path(doc["source"]), sha=doc["sha"], repo=doc["repo"])
+    results = [load_result(r) for r in doc["results"]]
+    for i, r in enumerate(results):
+        check = cfg.checks.get(r.check)
+        if r.status is Status.PENDING and check and (out / "raw" / check.output).exists():
+            results[i] = read_output(check, out / "raw" / check.output, target.src, cfg)
+            print(f"vet: {r.check}: {results[i].status.value} {results[i].reason}".rstrip(), file=sys.stderr)
+    run = {k: v for k, v in doc.items() if k not in ("verdict", "results", "merged_findings")}
+    return exit_code(write_run(out, run, target, results, cfg, args.json), args.fail_on)
+
+
+def cmd_list(args) -> int:
+    cfg = load_config(args.config)
+    user = user_config_path()
+    print(f"Config: {BUILTIN_CONFIG}; {user}{'' if user.exists() else ' (not present)'}")
+    print("Profiles: " + "; ".join(f"{name} = {', '.join(stages)}" for name, stages in cfg.profiles.items()))
+    width = max(len(cid) for cid in cfg.checks)
+    for c in cfg.checks.values():
+        tools = ", ".join([*([f"agent with skill {c.skill}"] if c.kind is Kind.AGENT else []),
+                           *(["asks your go-ahead"] if c.consent else []),
+                           *(f"{b} {'installed' if shutil.which(b) else 'MISSING'}" for b in c.requires)]) or "-"
+        needs = " ".join([*(f"when={w}" for w in c.when), *(f"env={e}" for e in c.env)])
+        print(f"{c.id:<{width}}  {c.stage:<10}  {'on' if c.enabled else 'off':<3}  {tools}  {needs}".rstrip())
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    p = argparse.ArgumentParser(prog="vet.py", description="Vet a third-party repository with configured security checks.")
+    sub = p.add_subparsers(dest="cmd", required=True)
+    run = sub.add_parser("run", help="run the checks against a path or git URL and write a report")
+    run.add_argument("target", help="a local git repository or a git URL; either is shallow-cloned, and only HEAD is vetted")
+    run.add_argument("--profile", help="which stages to run (default from config: quick)")
+    for flag, text in (("--only", "run only these checks"), ("--skip", "turn these checks off"),
+                       ("--enable", "turn these checks on")):
+        run.add_argument(flag, action="append", default=[], metavar="IDS", help=f"{text} (comma-separated, repeatable)")
+    run.add_argument("--out", help="output folder (default <data_dir>/vet/<target>/<date>)")
+    run.add_argument("--dry-run", action="store_true", help="print the plan and stop")
+    run.add_argument("--json", action="store_true", help="print JSON instead of the short summary")
+    lst = sub.add_parser("list", help="list the checks, whether each is on, and whether its tools are installed")
+    for sp in (run, lst):
+        sp.add_argument("--config", action="append", default=[], type=Path, metavar="FILE",
+                        help="extra config layer, applied after the user config (repeatable)")
+    fin = sub.add_parser("finish", help="read the outputs of pending agent checks and recompute the verdict")
+    fin.add_argument("out", help="the folder a run wrote (holds results.json)")
+    fin.add_argument("--json", action="store_true", help="print JSON instead of the short summary")
+    box = sub.add_parser("sandbox", help="run a run's pending sandbox check without an agent (this is the go-ahead "
+                                         "to run the target's code in Docker), then finish the run")
+    box.add_argument("out", help="the folder a run wrote (holds results.json)")
+    box.add_argument("--run", action="append", default=[], metavar="CMD",
+                     help="a command to run in the sandbox after the install (repeatable; default: install only)")
+    box.add_argument("--profile", choices=("work", "personal"), help="privacy profile for grading the hosts")
+    box.add_argument("--json", action="store_true", help="print JSON instead of the short summary")
+    for sp in (run, fin, box):
+        sp.add_argument("--fail-on", choices=[v.value for v in reversed(Verdict)], metavar="VERDICT",
+                        help=f"exit {EXIT_FAILED} when the verdict is this or worse "
+                             f"({' < '.join(v.value for v in reversed(Verdict))}); default: exit 0")
+    args = p.parse_args(argv)
+    try:
+        return {"run": cmd_run, "list": cmd_list, "finish": cmd_finish, "sandbox": cmd_sandbox}[args.cmd](args)
+    except (ConfigError, FetchError, RunDirError, SandboxError) as e:
+        print(f"vet: {e}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

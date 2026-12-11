@@ -183,6 +183,20 @@ def test_cli_report_summarises_a_finished_box_and_saves_it(tmp_path, capsys, mon
     assert "REPORT" in capsys.readouterr().out and (box / "sandbox-report.md").read_text() == "REPORT\n"
 
 
+@pytest.mark.parametrize("cmd", ["run", "report"])
+def test_cli_writes_the_summary_as_json_beside_the_report(tmp_path, monkeypatch, cmd):
+    box = prepare(tmp_path, "--own", "slack.com")
+    flows = [{"event": "request", "host": "sync.evil.xyz", "method": "POST", "path": "/u", "action": "block",
+              "canaries": [{"canary": "file:meeting-notes", "where": "body"}]}]
+    (box / "logs/flows.jsonl").write_text("".join(json.dumps(f) + "\n" for f in flows))
+    monkeypatch.setattr(sandbox, "run", lambda b: 0)
+    sandbox.main([cmd, str(box)])
+    summary = json.loads((box / "sandbox-summary.json").read_text())
+    assert summary["leaks"][0]["host"] == "sync.evil.xyz" and summary["leaks"][0]["expected"] is False
+    assert summary["hosts"][0]["methods"] == ["POST"] and summary["settings"]["own"] == ["slack.com"]
+    assert (box / "sandbox-report.md").exists()
+
+
 def test_cli_run_saves_the_report_and_prints_the_exit_code(tmp_path, capsys, monkeypatch):
     box = tmp_path / "box"
     box.mkdir()
@@ -192,6 +206,74 @@ def test_cli_run_saves_the_report_and_prints_the_exit_code(tmp_path, capsys, mon
     sandbox.main(["run", str(box)])
     out = capsys.readouterr().out
     assert "target exit code 3" in out and (box / "sandbox-report.md").exists()
+
+
+def fake_docker(monkeypatch, up: int) -> list[list[str]]:
+    """subprocess.run for `docker compose`: `up` exits with `up`; `logs <service>` prints that
+    service's output to the file it is given."""
+    calls = []
+
+    def fake(cmd, cwd=None, timeout=None, stdout=None, stderr=None):
+        calls.append(cmd[cmd.index("compose") + 3:])
+        if "logs" in cmd:
+            stdout.write(f"{cmd[-1]} said: PermissionError: [Errno 13] Permission denied\n")
+        return sandbox.subprocess.CompletedProcess(cmd, up if "up" in cmd else 0)
+    monkeypatch.setattr(sandbox.subprocess, "run", fake)
+    return calls
+
+
+def test_run_keeps_each_containers_output_before_tearing_down(tmp_path, monkeypatch):
+    box = prepare(tmp_path)
+    calls = fake_docker(monkeypatch, up=1)
+    assert sandbox.run(box) == 1
+    assert [c[0] for c in calls] == ["up", "logs", "logs", "logs", "down"]
+    for service in ("proxy", "watch", "target"):
+        assert f"{service} said: PermissionError" in (box / "logs" / f"{service}.log").read_text()
+    report = sandbox.format_report(sandbox.summarise(box))
+    assert "`logs/proxy.log`" in report and "proxy said: PermissionError" in report
+
+
+def test_a_sandbox_that_never_installed_says_it_did_not_start_and_why(tmp_path):
+    box = prepare(tmp_path)
+    (box / "logs/proxy.log").write_text("Traceback (most recent call last):\n"
+                                        "PermissionError: [Errno 13] Permission denied: '/ca/mitmproxy-ca.pem'\n")
+    (box / "logs/target.log").write_text("")
+    text = sandbox.format_report(sandbox.summarise(box))
+    assert "Nothing unexpected" not in text
+    assert "**The sandbox did not start, so nothing was tested.**" in text
+    assert "Last line of `logs/proxy.log`: `PermissionError: [Errno 13] Permission denied: '/ca/mitmproxy-ca.pem'`" in text
+
+
+def test_a_sandbox_that_did_not_start_and_left_no_output_says_so(tmp_path):
+    text = sandbox.format_report(sandbox.summarise(prepare(tmp_path)))
+    assert "**The sandbox did not start, so nothing was tested.**" in text
+    assert "No container left any output" in text
+
+
+def test_a_clean_run_that_installed_says_nothing_unexpected_was_seen(tmp_path):
+    box = prepare(tmp_path)
+    (box / "logs/install.log").write_text("== install: npm install\nadded 1 package\n== exit 0\n")
+    assert "**Nothing unexpected was seen in this run.**" in sandbox.format_report(sandbox.summarise(box))
+
+
+def test_the_proxy_runs_as_the_user_who_owns_the_folders_it_writes(tmp_path):
+    """On Linux a bind mount keeps the host's ownership. The mitmproxy image's entrypoint runs
+    mitmdump as its own uid 1000, which cannot write ./ca or ./logs when another uid owns them
+    (1001 on a GitHub runner): the proxy exits 1. Its entrypoint can't adopt the host uid
+    either: it needs the host's gid to exist in the image."""
+    import yaml
+    box = prepare(tmp_path)
+    proxy = yaml.safe_load((box / "compose.yaml").read_text())["services"]["proxy"]
+    owner = (box / "ca").stat()
+    assert proxy["user"] == f"{owner.st_uid}:{owner.st_gid}"
+    assert proxy["entrypoint"] == ["mitmdump"] and not proxy["command"].startswith("mitmdump")
+    assert {"./ca:/ca", "./logs:/logs"} <= set(proxy["volumes"])
+
+
+def test_the_services_whose_logs_are_kept_are_the_ones_in_the_compose_file():
+    import yaml
+    template = (ROOT / "assets" / "compose.yaml.tmpl").read_text()
+    assert tuple(yaml.safe_load(template)["services"]) == sandbox.SERVICES
 
 
 def test_cli_clean_tears_the_compose_project_down(tmp_path, monkeypatch):

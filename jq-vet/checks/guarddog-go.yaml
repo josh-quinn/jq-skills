@@ -1,0 +1,11 @@
+# Malicious-package heuristics on the Go modules in the root go.mod.
+stage: static
+kind: tool
+when: [has_go_module]
+requires: [uvx]
+run: [uvx, -q, --python, "3.12", guarddog@3.2.0, go, verify, "{src}/go.mod", --output-format, sarif]
+stdout: true
+output: guarddog-go.sarif
+parse: sarif
+timeout: 1800
+notes: guarddog 3.2.0 via uvx on Python 3.12. Downloads each module to inspect it; runs none of it.

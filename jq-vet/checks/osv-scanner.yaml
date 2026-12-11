@@ -1,0 +1,10 @@
+# Known vulnerabilities and OSV malicious-package advisories (MAL-*) in the target's
+# dependency lockfiles. Sends package names and versions to osv.dev.
+stage: static
+kind: tool
+when: [has_lockfile]
+requires: [osv-scanner]
+run: [osv-scanner, scan, source, --recursive, --format=sarif, "--output-file={out}/osv-scanner.sarif", "{src}"]
+output: osv-scanner.sarif
+parse: sarif
+notes: Tested with osv-scanner 2.7.1 (brew install osv-scanner). MAL-* advisories block.

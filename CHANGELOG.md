@@ -4,6 +4,44 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Versions follow [SemVer
 
 ## [Unreleased]
 
+### Added
+
+- `jq-vet`: vet a third-party repository (path or git URL) before you try it. `vet.py` runs
+  OpenSSF Scorecard, osv-scanner, guarddog, semgrep, trivy and zizmor (gitleaks is available
+  but off). It picks checks from facts about the repo, records every check's result including
+  those that could not run, and writes `report.md` and `results.json` with a verdict from a
+  configurable policy. Checks are YAML files; config layers are described in
+  [ADR 0004](docs/adr/0004-describe-vet-checks-as-yaml-data.md). Only malware blocks; critical
+  CVEs need a decision ([ADR 0005](docs/adr/0005-block-jq-vet-only-on-signs-of-hostility.md)).
+  guarddog also scans the target's own code, local repositories are cloned so only HEAD is
+  vetted, and an advisory found by several scanners is reported once. Agent checks
+  ([ADR 0006](docs/adr/0006-run-jq-vet-agent-checks-through-the-driving-agent.md)) let the
+  coding agent run a skill and `vet.py finish` read its output; the first is Cloudflare's
+  `security-audit`, off by default and only in the new `deep` profile. The `full` profile
+  adds a `privacy-audit` check (jq-privacy-audit, with JSON output checked against a shipped
+  schema), and `deep` adds a `sandbox` check (jq-privacy-sandbox in Docker, asked for every
+  time) ([ADR 0007](docs/adr/0007-run-the-privacy-audit-and-sandbox-as-jq-vet-agent-checks.md)).
+- `jq-privacy-sandbox` writes `sandbox-summary.json` beside `sandbox-report.md`.
+- `jq-vet` on GitHub: `ci/vet.yml` is a hardened `workflow_dispatch` workflow that vets a repository
+  URL on a throwaway runner and returns the report as an artifact. `ci/setup-vet-repo.sh` pushes it
+  to a private repository, and a test checks the template's hardening rules
+  ([ADR 0008](docs/adr/0008-run-jq-vet-on-a-throwaway-runner-from-a-private-repository.md)). The new
+  `ci` profile runs every stage that needs no agent. `--fail-on` exits 3 on a verdict that bad or
+  worse. `vet.py sandbox` runs a pending sandbox check without an agent. A variable a check lists
+  under `env` now reaches only that check.
+
+### Fixed
+
+- `jq-privacy-sandbox` saves each container's output to `logs/<service>.log` before teardown and
+  shows it in the report, so a sandbox that fails to start says why.
+- `jq-privacy-sandbox` no longer reports "Nothing unexpected was seen" when the install never
+  ran: the headline says the sandbox did not start, with the last line a container logged.
+- `vet.py sandbox` exits 4 when the sandbox it was asked to run ends `ERROR`, after writing the
+  results, so a CI job that asked for the sandbox fails instead of passing without it.
+- `jq-privacy-sandbox` starts on Linux hosts whose user is not uid 1000, such as a GitHub runner.
+  The proxy ran as the mitmproxy image's uid 1000 and could not write its CA or flow log into
+  folders the host user owns, so it exited 1. It now runs as the user who prepared the sandbox.
+
 ## [0.3.0] - 2026-11-22
 
 The project earned the OpenSSF Best Practices passing badge.

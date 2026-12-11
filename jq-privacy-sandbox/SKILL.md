@@ -71,12 +71,16 @@ SB="uv run --no-project --with pyyaml python -I <this skill's directory>/scripts
    $SB run <sandbox dir>      # builds the image the first time; writes sandbox-report.md
    ```
 
+   It also writes `sandbox-summary.json`, the same facts as data, for tools such as jq-vet.
+
 4. **Read the result.** `sandbox-report.md` says which canaries appeared in which
    request (a fake token sent to its own service is expected use; anything else is
    data that would have left the machine), every host contacted and whether it was
    forwarded or blocked, TLS refusals (pinned certificates: host known, content not),
    bypass attempts, and the tails of the install and run logs. `logs/flows.jsonl` has
    every request with a body preview; `logs/calls.jsonl` has MCP call results.
+   `logs/proxy.log`, `logs/watch.log` and `logs/target.log` hold each container's own
+   output, saved before teardown: when the sandbox fails to start, they say why.
 
 5. **Fold it into the audit report** as a "Sandbox run" section: what was exercised, what
    was seen, and how it changes the verdict. A canary leaving for an unexpected host is

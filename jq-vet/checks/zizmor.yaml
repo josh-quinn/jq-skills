@@ -1,0 +1,10 @@
+# GitHub Actions security: injection, over-broad permissions, unpinned actions.
+stage: static
+kind: tool
+when: [has_actions]
+requires: [uvx]
+run: [uvx, -q, zizmor@1.33.1, --offline, --format, sarif, "{src}"]
+stdout: true
+output: zizmor.sarif
+parse: sarif
+notes: zizmor 1.33.1 via uvx, offline audits only. zizmor writes SARIF to stdout only.

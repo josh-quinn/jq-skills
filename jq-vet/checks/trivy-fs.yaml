@@ -1,0 +1,9 @@
+# Vulnerable dependencies, committed secrets and misconfigurations (Dockerfiles, IaC).
+stage: static
+kind: tool
+requires: [trivy]
+run: [trivy, fs, --quiet, --scanners, "vuln,secret,misconfig", --skip-dirs, "**/node_modules",
+      --format, sarif, --output, "{out}/trivy.sarif", "{src}"]
+output: trivy.sarif
+parse: sarif
+notes: Tested with trivy 0.77.0 (brew install trivy). Downloads its vulnerability database.
