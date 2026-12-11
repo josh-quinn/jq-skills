@@ -41,6 +41,8 @@ services:
   target:
     build: {context: ., dockerfile: Dockerfile}
     image: privacy-sandbox-target:1
+    # Set for a --binary target: the platform its ELF header names, emulated if the host differs.
+    ${platform}
     depends_on:
       proxy: {condition: service_healthy}
       watch: {condition: service_started}

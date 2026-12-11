@@ -8,36 +8,14 @@ import yaml
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import vet  # noqa: E402
+from conftest import FAKE_SANDBOX, GIT  # noqa: E402
 
+pytestmark = pytest.mark.usefixtures("isolated")
 FIXTURES = Path(__file__).resolve().parent / "fixtures"
 CLEAN_SARIF = '{"version": "2.1.0", "runs": [{"tool": {"driver": {"name": "stub"}}, "results": []}]}'
 HIGH_SARIF = json.dumps({"version": "2.1.0", "runs": [{"tool": {"driver": {"name": "stub"}}, "results": [
     {"ruleId": "R1", "level": "error", "message": {"text": "bad thing"},
      "locations": [{"physicalLocation": {"artifactLocation": {"uri": "src/app.js"}, "region": {"startLine": 3}}}]}]}]})
-
-
-@pytest.fixture(autouse=True)
-def isolated(tmp_path, monkeypatch):
-    """No real config, no real scanners, no tokens: only the stubs a test writes are on PATH."""
-    monkeypatch.setenv("TOOLS_CONFIG", str(tmp_path / "jq-tools"))
-    monkeypatch.delenv("GITHUB_TOKEN", raising=False)
-    bindir = tmp_path / "bin"
-    bindir.mkdir()
-    monkeypatch.setenv("PATH", f"{bindir}:/usr/bin:/bin")
-    return bindir
-
-
-GIT = ["git", "-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false",
-       "-c", "core.hooksPath=/dev/null"]
-
-
-@pytest.fixture
-def src(tmp_path):
-    """A git repository. Tests write files into it; snapshot() commits them before a run."""
-    d = tmp_path / "target"
-    d.mkdir()
-    subprocess.run([*GIT, "init", "-q", str(d)], check=True)
-    return d
 
 
 def snapshot(repo: Path) -> str:
@@ -227,10 +205,10 @@ def test_profile_filters_stages_without_making_a_gap(tmp_path, src, isolated):
     assert by_check(results)["rep"]["status"] == "PASS"
 
 
-def test_the_ci_profile_runs_reputation_and_static_and_leaves_nothing_for_an_agent(tmp_path, src, isolated, capsys):
+def test_the_ci_profile_runs_reputation_static_and_release_and_leaves_nothing_for_an_agent(tmp_path, src, isolated, capsys):
     stub(isolated, "docker", "exit 0")
     write(src, "package.json", "{}")
-    assert vet.load_config([]).profiles["ci"] == ("reputation", "static")
+    assert vet.load_config([]).profiles["ci"] == ("reputation", "static", "release")
     plan = dry_plan(tmp_path, src, capsys, "--profile", "ci")["plan"]
     assert not [p for p in plan if p["status"] == "PENDING"]
     assert {p["check"]: p["reason"] for p in plan}["privacy-audit"] == "not in profile ci"
@@ -879,37 +857,6 @@ def test_a_sandbox_that_never_ran_the_tool_is_an_error_not_a_pass(tmp_path, src,
     assert needle in r["reason"]
 
 
-FAKE_SANDBOX = """
-import json, pathlib, sys
-here = pathlib.Path(sys.argv[0])
-cmd, rest = sys.argv[1], sys.argv[2:]
-with here.with_suffix(".log").open("a") as f:
-    f.write(json.dumps([cmd, *rest]) + "\\n")
-if cmd == "prepare":
-    box = pathlib.Path(rest[rest.index("--work") + 1]) / "sandbox-1"
-    box.mkdir(parents=True)
-    print(json.dumps({"sandbox": str(box)}))
-elif cmd == "run":
-    box = pathlib.Path(rest[0])
-    (box / "sandbox-summary.json").write_text(here.with_suffix(".json").read_text())
-    (box / "sandbox-report.md").write_text("# Sandbox run")
-"""
-
-
-@pytest.fixture
-def fake_sandbox(tmp_path, monkeypatch):
-    """vet.py's sandbox.py replaced by a script that logs its calls and 'runs' to the summary it is given."""
-    script = write(tmp_path, "fake/sandbox.py", FAKE_SANDBOX)
-    monkeypatch.setattr(vet, "SANDBOX_SCRIPT", script)
-
-    def calls(summary: dict | None = None) -> list[list[str]]:
-        if summary is not None:
-            write(tmp_path, "fake/sandbox.json", json.dumps(summary))
-        log = script.with_suffix(".log")
-        return [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
-    return calls
-
-
 def pending_sandbox_run(tmp_path, src, isolated, profile: str = "deep") -> Path:
     stub(isolated, "docker", "exit 0")
     write(src, "package.json", "{}")
@@ -981,8 +928,8 @@ def test_privacy_runs_in_full_and_deep_and_the_sandbox_only_in_deep(tmp_path, sr
     stub(isolated, "docker", "exit 0")
     write(src, "package.json", "{}")
     assert dict(vet.load_config([]).profiles) == {
-        "quick": ("static",), "ci": ("reputation", "static"), "full": ("reputation", "static", "privacy"),
-        "deep": ("reputation", "static", "privacy", "sandbox", "ai-audit")}
+        "quick": ("static",), "ci": ("reputation", "static", "release"), "full": ("reputation", "static", "release", "privacy"),
+        "deep": ("reputation", "static", "release", "privacy", "binary", "sandbox", "ai-audit")}
 
     def plan(*args):
         return {p["check"]: p for p in dry_plan(tmp_path, src, capsys, *args)["plan"]}
@@ -1005,7 +952,7 @@ def test_the_sandbox_applies_to_what_it_can_install(tmp_path, src, isolated, cap
         write(src, f, "{}")
     step = {p["check"]: p for p in dry_plan(tmp_path, src, capsys, "--profile", "deep")["plan"]}["sandbox"]
     assert (step["status"] == "PENDING") is applies
-    assert applies or step["reason"] == "needs sandbox_installable"
+    assert applies or step["reason"] == "needs sandbox_installable or has_linux_binary"
 
 
 def test_the_privacy_prompt_names_the_shipped_schema(tmp_path):
