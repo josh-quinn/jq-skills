@@ -708,7 +708,13 @@ def test_a_consent_check_says_it_needs_the_users_go_ahead_wherever_it_is_pending
     assert vet.CONSENT_TEXT in plan["box"]["reason"]
 
 
-def test_an_agent_check_whose_binary_is_missing_is_skipped_as_a_gap(tmp_path, src, isolated):
+def test_an_agent_check_whose_binary_is_missing_is_skipped_as_a_gap(tmp_path, src, isolated, monkeypatch):
+    # Force "docker" absent regardless of the real host's PATH: a CI runner ships a real
+    # docker CLI under /usr/bin, which `isolated`'s PATH (bindir:/usr/bin:/bin) still exposes,
+    # unlike most developer machines where it lives elsewhere (e.g. /usr/local/bin on macOS).
+    import shutil as _shutil
+    real_which = _shutil.which
+    monkeypatch.setattr(vet.shutil, "which", lambda b: None if b == "docker" else real_which(b))
     _, results, out = run_vet(tmp_path, src, {"box": agent(consent=True, requires=["docker"])})
     r = by_check(results)["box"]
     assert (r["status"], r["reason"], r["gap"]) == ("SKIPPED", "docker not installed", True)
