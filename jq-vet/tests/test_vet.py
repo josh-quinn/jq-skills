@@ -800,7 +800,13 @@ def test_dast_is_skipped_as_not_in_the_profile_under_full(tmp_path, src, isolate
     assert (step["status"], step["reason"]) == ("SKIPPED", "not in profile full")
 
 
-def test_dast_without_docker_is_skipped_as_a_gap(tmp_path, src, isolated):
+def test_dast_without_docker_is_skipped_as_a_gap(tmp_path, src, isolated, monkeypatch):
+    # Force "docker" absent regardless of the real host's PATH: a CI runner ships a real
+    # docker CLI under /usr/bin, which `isolated`'s PATH (bindir:/usr/bin:/bin) still exposes,
+    # unlike most developer machines where it lives elsewhere (e.g. /usr/local/bin on macOS).
+    import shutil as _shutil
+    real_which = _shutil.which
+    monkeypatch.setattr(vet.shutil, "which", lambda b: None if b == "docker" else real_which(b))
     write(src, "manage.py", "")
     out = tmp_path / "out"
     snapshot(src)
