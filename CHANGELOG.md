@@ -6,6 +6,12 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Versions follow [SemVer
 
 ### Added
 
+- `jq-vet` DAST: a `xss-reflected` fixture app (`jq-vet/tests/fixtures/dast/`) with a real
+  server-side reflected XSS, proving ZAP's 40012 (reflected XSS) and 40026 (DOM XSS) rules
+  and the active-scan policy work: run for real in the sandbox jail, both fired high with
+  saved evidence. OWASP Juice Shop (`make dast-smoke`'s target) has no server-side reflected
+  XSS to find, so its own benchmark still fails on the `xss` class; this fixture shows that
+  gap is in Juice Shop, not in jq-vet.
 - `jq-vet`: vet a third-party repository (path or git URL) before you try it. `vet.py` runs
   OpenSSF Scorecard, osv-scanner, guarddog, semgrep, trivy and zizmor (gitleaks is available
   but off). It picks checks from facts about the repo, records every check's result including
