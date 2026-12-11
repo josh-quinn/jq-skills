@@ -47,7 +47,7 @@ SB="uv run --no-project --with pyyaml python -I <this skill's directory>/scripts
                       [--scanner-image <image>] [--scanner-mount <host>:<container>[:ro]]
                [--mcp "<server command>" --calls list|auto|calls.json]
                [--mode registries|block|trusted] [--own slack.com] [--allow host,...]
-               [--timeout 120] [--linger 8] [--mem-limit 2g]
+               [--timeout 120] [--linger 8] [--mem-limit 2g] [--build-mem 2g]
    ```
 
    - `--binary <file>` takes one Linux executable (ELF), such as a release download,
@@ -58,6 +58,13 @@ SB="uv run --no-project --with pyyaml python -I <this skill's directory>/scripts
    - `--target-image <image>` runs a container image as the target with its own entrypoint,
      nothing mounted or installed: for a target that ships as an image. In web mode it needs
      no `--start` (the image starts itself).
+   - `--dockerfile <dir>` builds the folder's Dockerfile (or Containerfile) in the sandbox and
+     runs the image it built as the target. The build runs with `--network none` (the only
+     network mode the default BuildKit driver jails: a RUN step otherwise gets the docker
+     daemon's own network, not the sandbox's), a memory cap (`--build-mem`, default 2g), the
+     `--timeout`, no host secrets, no ssh forward and an empty docker config. Its output is
+     `logs/build.log`; a build that fails stops the run with exit 126. In web mode it needs
+     no `--start`; the port comes from `--port`, `--url` or the Dockerfile's `EXPOSE`.
    - `--web` is for a target that is a server, such as a web app being scanned: `--start`
      runs after the install and the target stays up, while a `scanner` container on the
      same jail network (no route out) probes `http://target:<port>/` and writes

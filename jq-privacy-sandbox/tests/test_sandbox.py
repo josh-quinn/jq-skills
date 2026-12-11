@@ -234,6 +234,73 @@ def test_block_mode_forwards_nothing(tmp_path):
     assert json.loads((box / "settings.json").read_text())["allow"] == []
 
 
+# --- a Dockerfile as the target --------------------------------------------------
+
+
+def prepare_dockerfile(tmp_path, *extra):
+    target = tmp_path / "app"
+    target.mkdir(exist_ok=True)
+    (target / "Dockerfile").write_text("FROM busybox:1.36\nRUN echo hi\n")
+    return sandbox.prepare(sandbox.cli_args(["prepare", "--work", str(tmp_path / "work"),
+                                             "--dockerfile", str(target), *extra]))
+
+
+def test_a_dockerfile_target_builds_in_the_jail_and_runs_the_image_it_built(tmp_path):
+    import yaml
+    box = prepare_dockerfile(tmp_path, "--web", "--port", "8000")
+    services = yaml.safe_load((box / "compose.yaml").read_text())["services"]
+    build = services["build"]
+    # The build is a container of its own, on the jail, before the target.
+    assert build["networks"] == ["jail"]
+    assert build["depends_on"] == {"proxy": {"condition": "service_healthy"}}
+    settings = json.loads((box / "settings.json").read_text())
+    assert services["target"]["image"] == settings["built_image"]
+    assert settings["built_image"].startswith("privacy-sandbox-") and settings["built_image"].endswith("-built:1")
+    assert services["target"]["pull_policy"] == "never"
+    assert "build" not in services["target"]["depends_on"]  # the build runs as its own phase, before the target starts
+    assert "build" not in services["target"]
+    script = (box / "sandbox/build.sh").read_text()
+    assert "docker build" in script and "--network none" in script
+    assert "--build-arg HTTP_PROXY=http://proxy:8080" in script
+    assert f"--resource memory={sandbox.BUILD_MEMORY}" in script and "timeout 120" in script
+    assert settings["kind"] == "dockerfile" and settings["image"] is True
+    assert settings["web"]["start"] == "the image's own entrypoint"
+
+
+def test_the_build_gets_no_host_secrets_and_no_host_paths(tmp_path):
+    box = prepare_dockerfile(tmp_path)
+    script = (box / "sandbox/build.sh").read_text()
+    # No secret, ssh forward, host network or extra build context: the context is the copy only.
+    for flag in ("--secret", "--ssh", "--network host", "--network=host", "--add-host", "--build-context"):
+        assert flag not in script
+    assert "DOCKER_CONFIG=/build/empty" in script  # no ~/.docker/config.json (registry credentials)
+    assert "$(readlink -f /target)" in script  # the context is the target we copied, not a path from the Dockerfile
+
+
+def test_the_build_can_raise_its_memory_and_timeout(tmp_path):
+    box = prepare_dockerfile(tmp_path, "--build-mem", "4g", "--timeout", "300")
+    script = (box / "sandbox/build.sh").read_text()
+    assert "--resource memory=4g" in script and "timeout 300" in script
+    assert json.loads((box / "settings.json").read_text())["build_mem"] == "4g"
+
+
+def test_a_dockerfile_target_needs_a_folder_with_a_dockerfile(tmp_path):
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    with pytest.raises(SystemExit) as e:
+        sandbox.main(["prepare", "--work", str(tmp_path / "work"), "--dockerfile", str(empty)])
+    assert "Dockerfile" in str(e.value)
+
+
+def test_a_dockerfile_target_is_an_alternative_to_the_other_targets(tmp_path):
+    with pytest.raises(SystemExit):
+        sandbox.main(["prepare", "--work", str(tmp_path / "work"), "--dockerfile", str(tmp_path),
+                      "--target-image", IMAGE])
+    with pytest.raises(SystemExit):
+        sandbox.main(["prepare", "--work", str(tmp_path / "work"), "--dockerfile", str(tmp_path),
+                      "--target", str(tmp_path)])
+
+
 # --- web mode ---------------------------------------------------------------
 
 

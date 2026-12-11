@@ -105,7 +105,7 @@ def default_install(kind: str, package: str | None) -> str:
             return f"pip install --no-cache-dir {shlex.quote(spec)}"
         privacy.die(f"--package takes npm:<name> or pypi:<name>, not {package!r}")
     return {"node": "npm install --no-audit --no-fund", "python": "pip install --no-cache-dir .", "generic": "true",
-            "binary": "true", "image": "true"}[kind]
+            "binary": "true", "image": "true", "dockerfile": "true"}[kind]
 
 
 # ELF e_machine -> the Docker platform that runs it. The container is Linux, so nothing else runs.
@@ -135,10 +135,82 @@ def allow_list(mode: str, policy: privacy.Policy, extra: list[str]) -> list[str]
     return sorted(allow)
 
 
+# A Dockerfile target: the Dockerfile is built by the daemon the sandbox's docker socket
+# reaches, and the target service runs the image that build produced.
+DOCKER_CLI_IMAGE = "docker@sha256:eade43d42d61395f3378ab33afb671f8f31cdc1429a525341911346348173c35"
+BUILD_MEMORY = "2g"  # a build is a scan-sized job: override with --build-mem
+EXIT_BUILD_FAILED = 126  # sandbox.py run: the Dockerfile did not build, nothing to start
+
+
+def built_image(project: str) -> str:
+    """The tag a Dockerfile target's build writes and the target service runs: one per sandbox
+    folder, so two runs on one host never share an image."""
+    return f"{project}-built:1"
+
+
+def dockerfile_dir(path: str) -> Path:
+    """The folder --dockerfile names: itself, or the folder of a Dockerfile given by path."""
+    p = Path(path).expanduser().resolve()
+    if p.is_file():
+        p = p.parent
+    if not any((p / n).exists() for n in ("Dockerfile", "Containerfile")):
+        privacy.die(f"{p} has no Dockerfile (or Containerfile)")
+    return p
+
+
+def exposed_port(folder: Path) -> int | None:
+    """The first port a Dockerfile EXPOSEs (web mode's port when none is given)."""
+    dockerfile = folder / "Dockerfile"
+    if not dockerfile.exists():
+        return None
+    for line in dockerfile.read_text(errors="replace").splitlines():
+        m = re.match(r"\s*EXPOSE\s+(.*)", line, re.IGNORECASE)
+        if m:
+            for word in m.group(1).split():
+                port = word.split("/")[0]
+                if port.isdigit():
+                    return int(port)
+    return None
+
+
+def build_script(tag: str, mem: str, timeout: int) -> str:
+    """build.sh: the target's Dockerfile built by the sandbox's docker daemon, under the
+    limits and with nothing of the host given to it.
+
+    `--network none` is the build's network. With the default BuildKit driver that is the
+    only jailed mode (a RUN step otherwise gets the daemon's own network, not the caller's
+    jail: .audit/buildkit-proto.md), so a RUN step can reach neither the host nor the proxy
+    in the jail. The proxy build args still serve the daemon-side base-image pull and any
+    Dockerfile that goes through the proxy by name where a builder allows it. No --secret,
+    no --ssh, no extra build context and an empty DOCKER_CONFIG: a Dockerfile cannot read
+    the host's registry login or any forwarded agent. The context is the copy mounted at
+    /target, never a path from the Dockerfile.
+    """
+    return f"""\
+#!/bin/sh
+# Written by sandbox.py prepare (a Dockerfile target).
+cd /build
+context=$(readlink -f /target)
+{{
+  echo "== build: docker build --resource memory={mem} (timeout {timeout}) of $context"
+  DOCKER_CONFIG=/build/empty timeout {timeout} docker build --progress plain \\
+    --resource memory={mem} --network none \\
+    --build-arg HTTP_PROXY=http://proxy:8080 --build-arg HTTPS_PROXY=http://proxy:8080 \\
+    --build-arg http_proxy=http://proxy:8080 --build-arg https_proxy=http://proxy:8080 \\
+    --build-arg NO_PROXY= --build-arg no_proxy= --no-cache \\
+    -t {tag} -f "$(ls /target/Dockerfile /target/Containerfile 2>/dev/null | head -1)" "$context"
+  code=$?
+  echo "== build exit $code"
+  exit $code
+}} > /logs/build.log 2>&1
+"""
+
+
 def prepare(args) -> Path:
     work = Path(args.work).expanduser().resolve()
     image = args.target_image
     binary = Path(args.binary).expanduser().resolve() if args.binary else None
+    dockerfile = dockerfile_dir(args.dockerfile) if args.dockerfile else None
     platform = linux_platform(binary) if binary else None
     n = 1
     while (work / f"sandbox-{n}").exists():
@@ -150,10 +222,12 @@ def prepare(args) -> Path:
         (box / "binary").mkdir()
         shutil.copyfile(binary, box / "binary" / binary.name)
         (box / "binary" / binary.name).chmod(0o755)
-    target = Path(args.target).expanduser().resolve() if args.target else box / ("binary" if binary else "empty")
+    target = (Path(args.target).expanduser().resolve() if args.target
+              else dockerfile or box / ("binary" if binary else "empty"))
     if not image and not target.is_dir():
         privacy.die(f"{target} is not a folder")
-    kind = args.kind or ("image" if image else "binary" if binary else detect(target) if args.target else "generic")
+    kind = args.kind or ("dockerfile" if dockerfile else
+                         "image" if image else "binary" if binary else detect(target) if args.target else "generic")
 
     cfg = privacy.load_config()
     profile, source = privacy.resolve_profile(cfg, args.profile)
@@ -196,6 +270,12 @@ def prepare(args) -> Path:
 
     install = args.install if args.install is not None else default_install(kind, args.package)
     web = web_settings(args, binary)
+    project = "privacy-sandbox-" + privacy.slug(work.parent.name)[:30] + f"-{n}"
+    tag = built_image(project) if dockerfile else None
+    runs_image = bool(image or dockerfile)  # the target service starts an image, nothing is mounted at /target
+    if dockerfile:
+        (box / "build" / "empty").mkdir(parents=True)
+        (box / "sandbox" / "build.sh").write_text(build_script(tag, args.build_mem, args.timeout))
     if args.mcp:
         calls = args.calls or "list"
         if calls not in ("list", "auto"):
@@ -210,7 +290,7 @@ def prepare(args) -> Path:
         # Web mode: the target is a server that stays up, and the scanner is the container that
         # runs to completion. No timeout on the start: the run's wait loop bounds it instead.
         marker = canaries[MARKER_ID]
-        if not image:
+        if not runs_image:
             (box / "sandbox" / "start.sh").write_text(f"""\
 # Written by sandbox.py prepare (web mode).
 cp -R /target/. /work/ 2>/dev/null
@@ -233,18 +313,35 @@ sleep {args.linger}
 """)
     for f in ("addon.py", "mcp_drive.py"):
         shutil.copy(ASSETS / f, box / "sandbox" / f)
-    if not image:
+    if not runs_image:
         shutil.copy(ASSETS / "Dockerfile", box / "Dockerfile")
-    project = "privacy-sandbox-" + privacy.slug(work.parent.name)[:30] + f"-{n}"
     compose = Template((ASSETS / "compose.yaml.tmpl").read_text()).substitute(
         project=project, allow=",".join(allow), target=str(target), uid=os.getuid(), gid=os.getgid(),
         platform=f"platform: {platform}" if platform else "", mem_limit=args.mem_limit,
         # An image target runs the image's own entrypoint: nothing is mounted at /target and no
-        # start script replaces its command.
-        target_image=(f"image: {image}" if image else
+        # start script replaces its command. A Dockerfile target starts the image its build made.
+        target_image=(f"image: {tag}\n    pull_policy: never" if dockerfile else
+                      f"image: {image}" if image else
                       "build: {context: ., dockerfile: Dockerfile}\n    image: privacy-sandbox-target:1"),
-        target_volume="" if image else f'- "{target}:/target:ro"',
-        target_command="" if image else f'command: ["sh", "/sandbox/{("start" if web else "run")}.sh"]',
+        target_volume="" if runs_image else f'- "{target}:/target:ro"',
+        target_command="" if runs_image else f'command: ["sh", "/sandbox/{("start" if web else "run")}.sh"]',
+        # The build runs the target's Dockerfile on the sandbox's docker daemon. It is a container
+        # of the jail so the daemon call is made from inside it, and it gets the socket, the copy
+        # of the target and its own script; nothing of the host beyond that.
+        build=f"""\
+  build:
+    image: {DOCKER_CLI_IMAGE}
+    entrypoint: ["sh"]
+    depends_on:
+      proxy: {{condition: service_healthy}}
+    networks: [jail]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: {args.build_mem}
+    volumes: ["/var/run/docker.sock:/var/run/docker.sock", "{target}:/target:ro", "./sandbox:/sandbox:ro",
+              "./logs:/logs", "./build:/build"]
+    command: ["/sandbox/build.sh"]
+""" if dockerfile else "",
         # The target shares the watch container's network namespace, so it has no service name of
         # its own: the alias on watch gives the scanner http://target:<port>/ and the proxy logs
         # the name when the target sends something out.
@@ -263,25 +360,28 @@ sleep {args.linger}
 """ if web else "")
     (box / "compose.yaml").write_text(compose)
     (box / "settings.json").write_text(json.dumps({
-        "target": image or str(binary or target), "package": args.package, "kind": kind, "mode": args.mode, "allow": allow,
-        "profile": profile, "own": own, "install": install, "run": run, "timeout": args.timeout, "web": web,
-        "image": bool(image), "mem_limit": args.mem_limit, "scan_timeout": args.scan_timeout,
+        "target": image or tag or str(binary or target), "package": args.package, "kind": kind, "mode": args.mode,
+        "allow": allow, "profile": profile, "own": own, "install": install, "run": run, "timeout": args.timeout,
+        "web": web, "image": runs_image, "built_image": tag, "build_mem": args.build_mem if dockerfile else None,
+        "mem_limit": args.mem_limit, "scan_timeout": args.scan_timeout,
     }, indent=2))
     return box
 
 
 def web_settings(args, binary: Path | None) -> dict | None:
     """The web mode's settings: target start command, port and seed URL. None outside web mode.
-    The port comes from --port, else from the port in --url, else from the settings file."""
+    The port comes from --port, else from the port in --url, else from the Dockerfile's EXPOSE,
+    else from the settings file."""
     if not getattr(args, "web", False):
         if getattr(args, "scan_timeout", None):
             privacy.die("--scan-timeout is for web mode (--web): it bounds the scanner that probes the target")
         return None
     if args.run:
         privacy.die("--web starts the target with --start; --run is for a command that finishes")
-    if getattr(args, "target_image", None):
+    if getattr(args, "target_image", None) or getattr(args, "dockerfile", None):
         if args.start:  # the image's entrypoint is the start: overriding it would need its command line
-            privacy.die("--target-image runs the image's own entrypoint; --start is for a source or binary target")
+            privacy.die(f"--{'target-image' if args.target_image else 'dockerfile'} runs the image's own "
+                        "entrypoint; --start is for a source or binary target")
         start = "the image's own entrypoint"
     elif binary:  # the ELF is the server itself: no start command to give
         start = f"./{binary.name}"
@@ -289,9 +389,11 @@ def web_settings(args, binary: Path | None) -> dict | None:
         start = args.start
         if not start:
             privacy.die("--web needs --start: the command that starts the target as a server")
-    port = args.port or port_of(args.url) or port_of(privacy.load_config().get("web_url"))
+    port = (args.port or port_of(args.url)
+            or (exposed_port(dockerfile_dir(args.dockerfile)) if getattr(args, "dockerfile", None) else None)
+            or port_of(privacy.load_config().get("web_url")))
     if not port:
-        privacy.die("--web needs --port (or a --url with a port, or a web_url in the settings)")
+        privacy.die("--web needs --port (or a --url with a port, or EXPOSE in the Dockerfile, or a web_url in the settings)")
     seed = args.url or f"http://target:{port}/"
     if port_of(seed) != port:
         privacy.die(f"--port {port} and the seed URL {seed} disagree; give one --url with the port")
@@ -336,6 +438,12 @@ def run(box: Path) -> int:
     web = settings.get("web")
     budget = 2 * int(settings["timeout"]) + 180
     try:
+        # A Dockerfile target's image must exist before compose creates the target container,
+        # so the build runs as its own compose invocation first (the proxy is its dependency).
+        if settings.get("built_image"):
+            code = compose(box, "up", "--exit-code-from", "build", "build", timeout=budget)
+            if code or build_failed(box):
+                return EXIT_BUILD_FAILED
         if not web:
             return compose(box, "up", "--build", "--exit-code-from", "target", timeout=budget)
         started = compose(box, "up", "-d", "--build", "proxy", "watch", "target", timeout=budget)
@@ -349,6 +457,12 @@ def run(box: Path) -> int:
     finally:
         save_service_logs(box, (*SERVICES, SCANNER) if web else SERVICES)
         compose(box, "down", "--remove-orphans", "--timeout", "2", timeout=120)
+
+
+def build_failed(box: Path) -> bool:
+    """Whether a Dockerfile target's build ran and did not exit 0 (its own log says so)."""
+    log = box / "logs" / "build.log"
+    return log.exists() and "== build exit 0" not in log.read_text(errors="replace")
 
 
 def web_wait_seconds(settings: dict) -> int:
@@ -632,6 +746,8 @@ def cli_args(argv):
     src.add_argument("--binary", help="one Linux executable (ELF), copied in with no install; run it as ./<its name>")
     src.add_argument("--target-image", help="a container image to run as the target, with its own entrypoint "
                                             "(nothing is mounted or installed)")
+    src.add_argument("--dockerfile", help="a folder with a Dockerfile (or Containerfile): it is built in the "
+                                         "sandbox, and the target runs the image it built")
     p.add_argument("--kind", choices=("node", "python", "generic"))
     p.add_argument("--install", help="install command (default: by kind)")
     p.add_argument("--run", help="command that exercises the tool, run after install")
@@ -657,6 +773,8 @@ def cli_args(argv):
     p.add_argument("--timeout", type=int, default=120, help="seconds for install, and again for run")
     p.add_argument("--mem-limit", default="2g",
                    help="memory limit for the target container (default 2g; a scanned server needs more)")
+    p.add_argument("--build-mem", default=BUILD_MEMORY,
+                   help=f"memory limit for a --dockerfile build and the steps it runs (default {BUILD_MEMORY})")
     p.add_argument("--linger", type=int, default=8, help="seconds to keep watching after the run (late beacons)")
     for name in ("run", "report", "clean"):
         sub.add_parser(name).add_argument("box", type=Path)
@@ -674,11 +792,15 @@ def main(argv=None):
         code = run(args.box.resolve())
         print(save_report(args.box.resolve()))
         print(f"target exit code {code}; report saved to {args.box / 'sandbox-report.md'}")
-        return code  # 125: the target never answered; 124: stopped at the time budget
+        return code  # 125: the target never answered; 126: the Dockerfile did not build; 124: stopped at the time budget
     if args.cmd == "report":
         print(save_report(args.box.resolve()))
     elif args.cmd == "clean":
-        compose(args.box.resolve(), "down", "--remove-orphans", "--rmi", "local", "--timeout", "2", timeout=120)
+        box = args.box.resolve()
+        compose(box, "down", "--remove-orphans", "--rmi", "local", "--timeout", "2", timeout=120)
+        tag = json.loads((box / "settings.json").read_text()).get("built_image") if (box / "settings.json").exists() else None
+        if tag:  # the image a Dockerfile target built is not compose's, so `down --rmi` leaves it
+            subprocess.run(["docker", "rmi", "-f", tag], capture_output=True)
     return 0
 
 
