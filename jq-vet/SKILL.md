@@ -5,14 +5,15 @@ description: Run a configurable security-vetting pipeline against a third-party 
 
 # Vet a third-party repository
 
-The user wants to know whether a repository is safe enough to install or run. There are five
+The user wants to know whether a repository is safe enough to install or run. There are six
 stages: **reputation** (how the project is run, from OpenSSF Scorecard), **static** (known
 vulnerabilities, malicious-package advisories, malware heuristics on the dependencies and on the
 target's own code, code patterns, workflow security), **privacy** (where the user's personal
 data goes, read from the code), **sandbox** (the target installed and run in Docker with fake
-data behind a recording proxy) and **ai-audit** (a full AI security review). You, the agent,
-run the last three with other skills. Nothing from the target runs except in the sandbox, and
-only after the user says yes. Web-app scans are not here yet.
+data behind a recording proxy), **dast** (the target's web app started in that sandbox jail and
+scanned, dynamic application security testing) and **ai-audit** (a full AI security review).
+You, the agent, run privacy, sandbox, dast and ai-audit with other skills or prompts. Nothing
+from the target runs except in the sandbox or the DAST jail, and only after the user says yes.
 
 ## Run it
 
@@ -27,9 +28,9 @@ $V finish <out dir>                      # after you run the pending agent check
 | Profile | Stages |
 |---|---|
 | `quick` (default) | static |
-| `ci` | reputation, static: every stage that needs no agent |
-| `full` | reputation, static, privacy |
-| `deep` | full, plus sandbox and ai-audit |
+| `ci` | reputation, static, release: every stage that needs no agent |
+| `full` | reputation, static, release, privacy |
+| `deep` | full, plus binary, sandbox, dast and ai-audit |
 
 Before a full run, export `GITHUB_TOKEN` for Scorecard (for example `GITHUB_TOKEN=$(gh auth token)`).
 `list` shows any missing tools. Suggest how to install them (`brew install osv-scanner trivy
@@ -83,6 +84,7 @@ skill to load and the rendered prompt. The shipped ones:
 |---|---|---|
 | `privacy-audit` | full, deep | `jq-privacy-audit` on the clone. It writes its report and `privacy-audit.json`, which must match `schemas/privacy-audit.schema.json`. |
 | `sandbox` | deep | `jq-privacy-sandbox`: installs the target and runs a few of its commands in Docker. Needs `docker` and a target the sandbox can install. Its reason says **needs your go-ahead**. |
+| `dast` | deep | A web app (`is_web_app`) started in the sandbox jail and scanned: `vet.py dast` runs nuclei with safe tags and a ZAP baseline against the local copy, never a live site. Needs `docker`. Its reason says **needs your go-ahead**. It writes `dast-summary.json`, which must match `schemas/dast-summary.schema.json`. |
 | `security-audit` | deep, off | Cloudflare's skill. It can cost money and hours, and its notes give the cost. Turn it on with `--enable security-audit` only when the user asks for it. |
 
 For each pending check:
@@ -141,9 +143,9 @@ Everything is data. The layers, later winning, are the built-in `vet.yaml`, then
   must all hold), `requires` (binaries), `env` (variables the check needs; a variable any check
   lists reaches only the checks that list it, so `GITHUB_TOKEN` goes to Scorecard alone), `run` (for a tool, an argv list using `{src}`,
   `{out}`, `{repo}` and `{vet}`, this skill's folder), `skill` and `prompt` (for an agent, the
-  skill to load and a text with the same placeholders), `consent` (an agent check that runs the
-  target's code), `output`, `parse` (`sarif`, `scorecard`, `guarddog`, `privacy-audit` or
-  `sandbox`), `report` (a report for people under `{out}`, linked from `report.md`), `stdout`
+  skill to load, if one drives it, and a text with the same placeholders), `consent` (an agent check that runs the
+  target's code), `output`, `parse` (`sarif`, `scorecard`, `guarddog`, `privacy-audit`,
+  `sandbox` or `dast`), `report` (a report for people under `{out}`, linked from `report.md`), `stdout`
   (the tool prints its output), `timeout`, `enabled` and `notes`. See `checks/` for examples.
 - **Turn checks on or off** with `checks: {semgrep: {enabled: false}}` in any layer, or with
   `--skip` or `--enable`.

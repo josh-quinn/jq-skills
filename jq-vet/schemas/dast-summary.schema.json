@@ -1,0 +1,45 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "jq-vet dast result",
+  "description": "What the dast agent check writes to {out}/dast-summary.json: how the target was started, what scanned it, and one normalized finding per problem. The scanners' own output stays in raw/; this summary is what jq-vet grades.",
+  "type": "object",
+  "required": ["start", "scanners", "urls_crawled", "findings", "coverage_gaps"],
+  "properties": {
+    "start": {
+      "type": "object",
+      "description": "How the target was started inside the sandbox jail.",
+      "required": ["mode", "port", "seed_url"],
+      "properties": {
+        "mode": {"type": "string", "enum": ["release-binary", "dockerfile", "compose", "source"]},
+        "port": {"type": "integer", "description": "The port the target answered on."},
+        "seed_url": {"type": "string", "description": "The URL the scanners started from, inside the jail."}
+      }
+    },
+    "scanners": {
+      "type": "array",
+      "description": "The scanner stages that actually ran (nuclei, zap-baseline, zap-api, zap-active, ai-pentest).",
+      "items": {"type": "string"}
+    },
+    "urls_crawled": {"type": "integer", "description": "How many distinct URLs the scanners reached."},
+    "findings": {
+      "type": "array",
+      "description": "One entry per problem, whichever scanner found it, normalized here so the tools' formats stay out of vet.py.",
+      "items": {
+        "type": "object",
+        "required": ["tool", "id", "severity", "url", "message"],
+        "properties": {
+          "tool": {"type": "string", "description": "Who found it: nuclei, zap-baseline, ..."},
+          "id": {"type": "string", "description": "The tool's rule or template id."},
+          "severity": {"type": "string", "enum": ["critical", "high", "medium", "low", "info"]},
+          "url": {"type": "string", "description": "The URL (and parameter, if any) the finding is about."},
+          "message": {"type": "string"}
+        }
+      }
+    },
+    "coverage_gaps": {
+      "type": "array",
+      "description": "What the scan could not cover (a timeout, a scanner that failed, a route it never reached). Any entry makes the check a coverage gap.",
+      "items": {"type": "string"}
+    }
+  }
+}

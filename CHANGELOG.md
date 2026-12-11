@@ -29,6 +29,13 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Versions follow [SemVer
   `ci` profile runs every stage that needs no agent. `--fail-on` exits 3 on a verdict that bad or
   worse. `vet.py sandbox` runs a pending sandbox check without an agent. A variable a check lists
   under `env` now reaches only that check.
+- `jq-vet` DAST, unit 1: new facts `is_web_app`, `has_compose`, `has_dockerfile` and `has_openapi`
+  (file-name globs, the step 6 design's list), a `dast` stage in the `deep` profile, and the
+  consent-gated `dast` agent check (`when: is_web_app`, needs `docker`). `parse: dast` reads
+  `dast-summary.json` against `schemas/dast-summary.schema.json` and grades its findings with the
+  policy: a vulnerability is a decision, never a block, and a coverage gap is `CANT_TELL`. Nothing
+  of the target runs yet; the scan command and its jail come in the next units. An agent check no
+  longer has to name a `skill`: the prompt alone can drive it.
 
 ### Fixed
 

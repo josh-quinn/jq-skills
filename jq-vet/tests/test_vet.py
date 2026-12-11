@@ -723,7 +723,6 @@ def test_finish_on_a_folder_without_results_is_a_clear_error(tmp_path, capsys):
 
 
 @pytest.mark.parametrize("fragment, needle", [
-    ({k: v for k, v in agent().items() if k != "skill"}, "skill"),
     ({k: v for k, v in agent().items() if k != "prompt"}, "prompt"),
     (agent(prompt="Audit {nowhere}"), "nowhere"),
     ({k: v for k, v in tool("x").items() if k != "run"}, "run"),
@@ -750,13 +749,112 @@ def test_security_audit_ships_off_and_only_in_the_deep_profile(tmp_path, src, is
     assert (vet.SKILL_DIR / "templates" / "THREAT-MODEL.md").is_file()
 
 
+# --- dast ----------------------------------------------------------------------------
+
+
+DAST_CLEAN = {"start": {"mode": "compose", "port": 3000, "seed_url": "http://target:3000"},
+              "scanners": ["nuclei"], "urls_crawled": 3, "findings": [], "coverage_gaps": []}
+
+
+def dast_finding(tool: str, rule: str, severity: str) -> dict:
+    return {"tool": tool, "id": rule, "severity": severity, "url": "http://target:3000/login",
+            "message": f"{rule} at /login"}
+
+
+def dast_with(**changes) -> dict:
+    return {**DAST_CLEAN, **changes}
+
+
+def test_dast_applies_to_a_web_app_and_the_deep_profile_holds_it_with_the_sandbox(tmp_path, src, isolated, capsys):
+    stub(isolated, "docker", "exit 0")
+    write(src, "manage.py", "")
+    step = {p["check"]: p for p in dry_plan(tmp_path, src, capsys, "--profile", "deep")["plan"]}["dast"]
+    assert step["status"] == "PENDING"
+    assert vet.CONSENT_TEXT in step["reason"] and "vet.py dast" not in step["reason"]
+    assert "vet.py finish" in step["reason"]
+    assert "dast" in vet.load_config([]).profiles["deep"]
+    assert "dast" not in vet.load_config([]).profiles["full"]
+
+
+def test_dast_is_not_applicable_to_a_compose_file_without_a_web_app(tmp_path, src, isolated, capsys):
+    stub(isolated, "docker", "exit 0")
+    write(src, "compose.yaml", "services: {}")
+    plan = dry_plan(tmp_path, src, capsys, "--profile", "deep")["plan"]
+    step = next(p for p in plan if p["check"] == "dast")
+    assert (step["status"], step["reason"]) == ("NA", "needs is_web_app")
+
+
+def test_dast_is_skipped_as_not_in_the_profile_under_full(tmp_path, src, isolated, capsys):
+    stub(isolated, "docker", "exit 0")
+    write(src, "manage.py", "")
+    step = {p["check"]: p for p in dry_plan(tmp_path, src, capsys, "--profile", "full")["plan"]}["dast"]
+    assert (step["status"], step["reason"]) == ("SKIPPED", "not in profile full")
+
+
+def test_dast_without_docker_is_skipped_as_a_gap(tmp_path, src, isolated):
+    write(src, "manage.py", "")
+    out = tmp_path / "out"
+    snapshot(src)
+    assert vet.main(["run", str(src), "--out", str(out), "--only", "dast", "--profile", "deep"]) == 0
+    results = json.loads((out / "results.json").read_text())
+    r = by_check(results)["dast"]
+    assert (r["status"], r["reason"], r["gap"]) == ("SKIPPED", "docker not installed", True)
+    assert results["verdict"] == "CANT_TELL"
+
+
+@pytest.mark.parametrize("doc, status, verdict", [
+    (DAST_CLEAN, "PASS", "NO_ISSUES_FOUND"),
+    (dast_with(findings=[dast_finding("nuclei", "ssl-issuer", "info"), dast_finding("zap-baseline", "x-frame-options", "medium")]),
+     "FINDINGS", "NO_ISSUES_FOUND"),  # a medium is below the default decide rule
+    (dast_with(findings=[dast_finding("zap-baseline", "sqli", "high")]), "FINDINGS", "NEEDS_DECISION"),
+    (dast_with(findings=[dast_finding("nuclei", "cve-2026-1", "critical")]), "FINDINGS", "NEEDS_DECISION"),
+    (dast_with(coverage_gaps=["the spider stopped after 3 URLs"]), "PASS", "CANT_TELL"),
+    (dast_with(scanners=[]), "PASS", "CANT_TELL"),  # nothing scanned is not a pass
+])
+def test_a_dast_summary_grades_the_run(tmp_path, src, isolated, doc, status, verdict):
+    r, _ = finished(tmp_path, src, isolated, "dast", "dast-summary.json", doc, files={"manage.py": ""})
+    assert (r["status"], r["verdict"]) == (status, verdict)
+    assert r["gap"] is (verdict == "CANT_TELL" and status == "PASS")
+
+
+def test_dast_findings_keep_their_severity_url_and_tool(tmp_path, src, isolated):
+    doc = dast_with(findings=[dast_finding("nuclei", "missing-hsts", "low"), dast_finding("zap-baseline", "sqli", "high")])
+    r, _ = finished(tmp_path, src, isolated, "dast", "dast-summary.json", doc, files={"manage.py": ""})
+    got = {f["rule"]: (f["severity"], f["location"], f["tags"]) for f in r["findings"]}
+    assert got["missing-hsts"] == ("low", "http://target:3000/login", ["nuclei"])
+    assert got["sqli"] == ("high", "http://target:3000/login", ["zap-baseline"])  # a bug in the app, not malware
+
+
+@pytest.mark.parametrize("doc, needle", [
+    ("not json", "dast-summary.json"),
+    ({k: v for k, v in DAST_CLEAN.items() if k != "start"}, "start"),
+    (dast_with(start={"mode": "compose", "port": "3000", "seed_url": "http://t:3000"}), "port"),
+    (dast_with(urls_crawled="many"), "urls_crawled"),
+    (dast_with(findings=[dast_finding("nuclei", "x", "dire")]), "dire"),
+    (dast_with(findings=[{"id": "x", "severity": "high"}]), "tool"),
+])
+def test_a_malformed_dast_summary_is_an_error(tmp_path, src, isolated, doc, needle):
+    r, _ = finished(tmp_path, src, isolated, "dast", "dast-summary.json", doc, files={"manage.py": ""})
+    assert (r["status"], r["gap"]) == ("ERROR", True)
+    assert needle in r["reason"]
+
+
+def test_dast_ships_on_as_a_consent_check_in_the_deep_profile(tmp_path, src, isolated, capsys):
+    check = vet.load_config([]).checks["dast"]
+    assert (check.enabled, check.consent, check.stage, check.when, check.requires) == (
+        True, True, "dast", ("is_web_app",), ("docker",))
+    assert check.output == "dast-summary.json" and check.parse == "dast" and check.report == "dast-report.md"
+    assert "vet.py dast {out}" in check.prompt
+
+
 # --- privacy audit and sandbox --------------------------------------------------------
 
 
-def finished(tmp_path, src, isolated, check_id: str, output: str, doc) -> tuple[dict, Path]:
+def finished(tmp_path, src, isolated, check_id: str, output: str, doc, files: dict[str, str] | None = None) -> tuple[dict, Path]:
     """Run one shipped agent check in the deep profile, write what the agent would, then finish."""
     stub(isolated, "docker", "exit 0")
-    write(src, "package.json", "{}")
+    for rel, text in (files or {"package.json": "{}"}).items():
+        write(src, rel, text)
     out = tmp_path / "out"
     snapshot(src)
     assert vet.main(["run", str(src), "--out", str(out), "--only", check_id, "--profile", "deep"]) == 0
@@ -1129,7 +1227,7 @@ def test_list_shows_every_shipped_check_and_whether_its_tools_are_installed(caps
     for check in ("scorecard", "osv-scanner", "semgrep", "trivy-fs", "zizmor", "gitleaks",
                   "guarddog-npm", "guarddog-pypi", "guarddog-go",
                   "guarddog-npm-code", "guarddog-pypi-code", "guarddog-go-code", "security-audit",
-                  "privacy-audit", "sandbox"):
+                  "privacy-audit", "sandbox", "dast"):
         assert check in out
     gitleaks = next(line for line in out.splitlines() if line.startswith("gitleaks"))
     assert "off" in gitleaks

@@ -369,7 +369,7 @@ CHECK_FIELDS: dict[str, type] = {"id": str, "stage": str, "kind": str, "when": l
                                  "run": list, "skill": str, "prompt": str, "output": str, "parse": str,
                                  "timeout": int, "enabled": bool, "stdout": bool, "consent": bool, "report": str,
                                  "notes": str}
-KIND_FIELDS = {Kind.TOOL: ("run",), Kind.AGENT: ("skill", "prompt")}
+KIND_FIELDS = {Kind.TOOL: ("run",), Kind.AGENT: ("prompt",)}
 CONSENT_TEXT = "needs your go-ahead: runs the target's code in Docker"
 
 
@@ -744,7 +744,8 @@ def run_check(check: Check, ctx: Mapping[str, str], raw: Path, src: Path, cfg: C
 
 def pending_reason(check: Check, out: Path | str) -> str:
     ask = f"{CONSENT_TEXT}; " if check.consent else ""
-    return f"{ask}run by agent via skill {check.skill}; then `vet.py finish {out}`"
+    how = f"via skill {check.skill}" if check.skill else "following its prompt"
+    return f"{ask}run by agent {how}; then `vet.py finish {out}`"
 
 
 def agent_check(check: Check, ctx: Mapping[str, str], raw: Path, src: Path, cfg: Config) -> CheckResult:
@@ -868,14 +869,16 @@ def parse_guarddog(path: Path, check_id: str, src: Path) -> Parsed:
     return Parsed(findings)
 
 
-SCHEMA_TYPES = {"object": dict, "array": list, "string": str}
+SCHEMA_TYPES = {"object": dict, "array": list, "string": str, "integer": int}
 
 
 def conform(value, schema: dict, where: str) -> None:
     """Check agent output against the part of JSON Schema that schemas/ uses (type, enum,
     required, properties, items). Raises ValueError naming the first bad field."""
-    if "type" in schema and not isinstance(value, SCHEMA_TYPES[schema["type"]]):
-        raise ValueError(f"{where}: expected {schema['type']}, got {type(value).__name__}")
+    if "type" in schema:
+        kind = SCHEMA_TYPES[schema["type"]]
+        if not isinstance(value, kind) or (kind is int and isinstance(value, bool)):
+            raise ValueError(f"{where}: expected {schema['type']}, got {type(value).__name__}")
     if "enum" in schema and value not in schema["enum"]:
         raise ValueError(f"{where}: '{value}' is not one of: {', '.join(schema['enum'])}")
     for key in schema.get("required", ()):
@@ -968,9 +971,34 @@ def parse_sandbox(path: Path, check_id: str, src: Path) -> Parsed:
     return Parsed(findings)
 
 
+DAST_SEVERITY = {s.value: s for s in Severity}
+
+
+def parse_dast(path: Path, check_id: str, src: Path) -> Parsed:
+    """The dast agent check's dast-summary.json, checked against schemas/dast-summary.schema.json.
+    The summary holds one normalized finding per problem, whichever scanner found it, so the
+    scanners' own formats stay the DAST run's business. A finding's `tool` names who found it
+    (nuclei, zap-baseline, ...) and is kept as its tag. When the scanner outputs get parsed
+    (units 3-4), that happens here: one reader per tool, dispatched on the finding's tool."""
+    doc = json.loads(path.read_text(encoding="utf-8"))
+    conform(doc, json.loads((SKILL_DIR / "schemas" / "dast-summary.schema.json").read_text(encoding="utf-8")), path.name)
+    start = doc["start"]
+    findings = [Finding(check_id, f["id"], DAST_SEVERITY[f["severity"]], f["message"], f["url"], (f["tool"],))
+                for f in doc["findings"]]
+    findings.append(Finding(check_id, "dast-coverage", Severity.INFO,
+                            f"DAST started the target with {start['mode']} on port {start['port']} at {start['seed_url']}; "
+                            f"scanners: {', '.join(doc['scanners']) or 'none'}; {doc['urls_crawled']} URLs crawled", ""))
+    gaps = list(doc["coverage_gaps"])
+    if not doc["scanners"]:
+        gaps.append("no scanner ran, so nothing was tested")
+    if not doc["urls_crawled"]:
+        gaps.append("the crawler reached no URL")
+    return Parsed(findings, tuple(gaps))
+
+
 PARSERS: dict[str, Callable[[Path, str, Path], Parsed]] = {
     "sarif": parse_sarif, "scorecard": parse_scorecard, "guarddog": parse_guarddog,
-    "privacy-audit": parse_privacy_audit, "sandbox": parse_sandbox}
+    "privacy-audit": parse_privacy_audit, "sandbox": parse_sandbox, "dast": parse_dast}
 
 
 # --- verdict and report -----------------------------------------------------------------
@@ -1302,7 +1330,7 @@ def cmd_list(args) -> int:
     print("Profiles: " + "; ".join(f"{name} = {', '.join(stages)}" for name, stages in cfg.profiles.items()))
     width = max(len(cid) for cid in cfg.checks)
     for c in cfg.checks.values():
-        tools = ", ".join([*([f"agent with skill {c.skill}"] if c.kind is Kind.AGENT else []),
+        tools = ", ".join([*(["agent" + (f" with skill {c.skill}" if c.skill else "")] if c.kind is Kind.AGENT else []),
                            *(["asks your go-ahead"] if c.consent else []),
                            *(f"{b} {'installed' if shutil.which(b) else 'MISSING'}" for b in c.requires)]) or "-"
         needs = " ".join([*(f"when={w}" for w in c.when), *(f"env={e}" for e in c.env)])
