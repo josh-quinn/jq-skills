@@ -37,10 +37,9 @@ services:
       tcpdump -i any -n -U -s 512 -w /logs/capture.pcap 'not port 8080' 2>/logs/tcpdump.err"
     cap_add: [NET_RAW, NET_ADMIN]
     volumes: ["./logs:/logs"]
-    networks: [jail]
+    networks: ${watch_networks}
   target:
-    build: {context: ., dockerfile: Dockerfile}
-    image: privacy-sandbox-target:1
+    ${target_image}
     # Set for a --binary target: the platform its ELF header names, emulated if the host differs.
     ${platform}
     depends_on:
@@ -51,12 +50,13 @@ services:
     cap_add: [CHOWN, DAC_OVERRIDE, FOWNER, SETUID, SETGID]
     security_opt: ["no-new-privileges:true"]
     pids_limit: 512
-    mem_limit: 2g
+    mem_limit: ${mem_limit}
     env_file: [./sandbox/target.env]
     volumes:
-      - "${target}:/target:ro"
+      ${target_volume}
       - "./ca:/ca:ro"
       - "./sandbox:/sandbox:ro"
       - "./home:/root"
       - "./logs:/logs"
-    command: ["sh", "/sandbox/run.sh"]
+    ${target_command}
+${build}${scanner}

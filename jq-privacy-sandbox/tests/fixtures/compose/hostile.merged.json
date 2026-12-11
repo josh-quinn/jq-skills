@@ -1,0 +1,112 @@
+{
+  "name": "jqvet-1",
+  "networks": {
+    "jail": {
+      "name": "sandbox_jail",
+      "ipam": {},
+      "external": true
+    }
+  },
+  "services": {
+    "app": {
+      "cap_add": [
+        "CHOWN",
+        "DAC_OVERRIDE",
+        "FOWNER",
+        "SETUID",
+        "SETGID",
+        "NET_BIND_SERVICE"
+      ],
+      "cap_drop": [
+        "ALL"
+      ],
+      "command": null,
+      "dns": [
+        "127.0.0.1"
+      ],
+      "entrypoint": null,
+      "environment": {
+        "FROM_HOME": "/scrubbed",
+        "HOME": "/root",
+        "HTTP_PROXY": "http://proxy:8080",
+        "TOKEN": ""
+      },
+      "image": "nginx:alpine",
+      "mem_limit": "2147483648",
+      "networks": {
+        "jail": null
+      },
+      "pids_limit": 512,
+      "security_opt": [
+        "no-new-privileges:true"
+      ],
+      "volumes": [
+        {
+          "type": "bind",
+          "source": "/box/ca",
+          "target": "/ca",
+          "read_only": true,
+          "bind": {}
+        },
+        {
+          "type": "bind",
+          "source": "/box/home",
+          "target": "/root",
+          "bind": {}
+        }
+      ]
+    },
+    "db": {
+      "cap_add": [
+        "CHOWN",
+        "DAC_OVERRIDE",
+        "FOWNER",
+        "SETUID",
+        "SETGID"
+      ],
+      "cap_drop": [
+        "ALL"
+      ],
+      "command": null,
+      "depends_on": {
+        "app": {
+          "condition": "service_started",
+          "restart": true,
+          "required": true
+        }
+      },
+      "dns": [
+        "127.0.0.1"
+      ],
+      "entrypoint": null,
+      "environment": {
+        "HOME": "/root",
+        "HTTP_PROXY": "http://proxy:8080"
+      },
+      "image": "redis:7-alpine",
+      "mem_limit": "2147483648",
+      "networks": {
+        "jail": null
+      },
+      "pids_limit": 512,
+      "security_opt": [
+        "no-new-privileges:true"
+      ],
+      "volumes": [
+        {
+          "type": "bind",
+          "source": "/box/ca",
+          "target": "/ca",
+          "read_only": true,
+          "bind": {}
+        },
+        {
+          "type": "bind",
+          "source": "/box/home",
+          "target": "/root",
+          "bind": {}
+        }
+      ]
+    }
+  }
+}

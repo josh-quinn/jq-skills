@@ -1,0 +1,11 @@
+# Insecure output handling in LLM code (OWASP LLM02): a model's reply that reaches eval, exec, a
+# shell or `new Function`. Our own small ruleset, not a registry one, so it needs no download
+# beyond semgrep itself and its results do not change under us.
+stage: static
+kind: tool
+requires: [uvx]
+run: [uvx, -q, semgrep@1.189.0, scan, --metrics=off, --disable-version-check, --quiet,
+      --config, "{vet}/rules/semgrep-llm.yaml", "--sarif-output={out}/semgrep-llm.sarif", "{src}"]
+output: semgrep-llm.sarif
+parse: sarif
+notes: semgrep 1.189.0 via uvx, with jq-vet/rules/semgrep-llm.yaml. Taint rules from an LLM client call to a code or shell sink.
