@@ -331,6 +331,33 @@ def test_the_scanner_runs_the_scan_script_and_gets_extra_volumes(tmp_path):
     assert "/host/tpl:/templates:ro" in scanner["volumes"]
 
 
+@pytest.mark.parametrize("extra, scanner_timeout", [
+    ((), 2 * 120 + 180),
+    (("--scan-timeout", "60"), 60),
+])
+def test_the_scanner_gets_its_own_time_budget(tmp_path, monkeypatch, extra, scanner_timeout):
+    box = prepare_web(tmp_path, "--start", "true", "--port", "8000", *extra)
+    assert json.loads((box / "settings.json").read_text())["scan_timeout"] == (60 if extra else None)
+    monkeypatch.setattr(sandbox, "wait_for_target", lambda probe, deadline: probe() == "200")
+    monkeypatch.setattr(sandbox, "target_status", lambda b, url: "200")
+    timeouts = []
+
+    def fake(cmd, cwd=None, timeout=None, stdout=None, stderr=None):
+        timeouts.append((cmd[cmd.index("compose") + 3:], timeout))
+        return sandbox.subprocess.CompletedProcess(cmd, 0)
+    monkeypatch.setattr(sandbox.subprocess, "run", fake)
+    assert sandbox.run(box) == 0
+    scanner = next(t for call, t in timeouts if "--exit-code-from" in call)
+    started = next(t for call, t in timeouts if call[:2] == ["up", "-d"])
+    assert (scanner, started) == (scanner_timeout, 2 * 120 + 180)
+
+
+def test_a_scan_timeout_outside_web_mode_is_refused(tmp_path):
+    with pytest.raises(SystemExit) as e:
+        prepare(tmp_path, "--scan-timeout", "60")
+    assert "--web" in str(e.value)
+
+
 def test_the_probe_falls_back_to_wget_when_the_scanner_image_has_no_curl():
     """The nuclei image has no curl; the default curl image has no wget problem. The wait loop
     must work with either."""

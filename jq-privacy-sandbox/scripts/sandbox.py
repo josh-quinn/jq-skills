@@ -15,7 +15,8 @@ carries a canary. A watcher logs any attempt to go around the proxy.
 Web mode (--web) is for a server target: it stays up while a scanner container on the same
 network probes it, so the proxy and the canaries see everything the target sends out while
 it serves requests. The scanner sends a marker canary on every request; a target that
-passes a request on shows up as that marker reaching another host.
+passes a request on shows up as that marker reaching another host. --scan-timeout bounds the
+scanner's own run (a DAST scan sets it); the target and the install keep --timeout.
 
 Run it with PyYAML available, e.g.:
     uv run --no-project --with pyyaml python -I sandbox.py <command> --help
@@ -264,7 +265,7 @@ sleep {args.linger}
     (box / "settings.json").write_text(json.dumps({
         "target": image or str(binary or target), "package": args.package, "kind": kind, "mode": args.mode, "allow": allow,
         "profile": profile, "own": own, "install": install, "run": run, "timeout": args.timeout, "web": web,
-        "image": bool(image), "mem_limit": args.mem_limit,
+        "image": bool(image), "mem_limit": args.mem_limit, "scan_timeout": args.scan_timeout,
     }, indent=2))
     return box
 
@@ -273,6 +274,8 @@ def web_settings(args, binary: Path | None) -> dict | None:
     """The web mode's settings: target start command, port and seed URL. None outside web mode.
     The port comes from --port, else from the port in --url, else from the settings file."""
     if not getattr(args, "web", False):
+        if getattr(args, "scan_timeout", None):
+            privacy.die("--scan-timeout is for web mode (--web): it bounds the scanner that probes the target")
         return None
     if args.run:
         privacy.die("--web starts the target with --start; --run is for a command that finishes")
@@ -340,7 +343,9 @@ def run(box: Path) -> int:
             return started
         if not wait_for_target(lambda: target_status(box, web["seed_url"]), deadline=web_wait_seconds(settings)):
             return EXIT_TARGET_DID_NOT_ANSWER
-        return compose(box, "up", "--exit-code-from", SCANNER, SCANNER, timeout=budget)
+        # The scanner's own budget (a DAST scan sets one); the compose default still bounds it.
+        return compose(box, "up", "--exit-code-from", SCANNER, SCANNER,
+                       timeout=int(settings.get("scan_timeout") or budget))
     finally:
         save_service_logs(box, (*SERVICES, SCANNER) if web else SERVICES)
         compose(box, "down", "--remove-orphans", "--timeout", "2", timeout=120)
@@ -640,6 +645,8 @@ def cli_args(argv):
                    help="web mode: the scanner service's image (default: a pinned curl)")
     p.add_argument("--scanner-mount", action="append", default=[], metavar="HOST:CONTAINER[:ro]",
                    help="web mode: an extra volume for the scanner service (repeatable)")
+    p.add_argument("--scan-timeout", type=int,
+                   help="web mode: seconds the scanner may run before Docker stops it (default: 2*timeout+180)")
     p.add_argument("--mcp", help="stdio MCP server command to drive, e.g. 'node dist/index.js'")
     p.add_argument("--calls", help="MCP calls: list (default), auto, or a JSON file of [{name, arguments}]")
     p.add_argument("--mode", choices=MODES, default="registries",
