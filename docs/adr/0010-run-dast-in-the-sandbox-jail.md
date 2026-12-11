@@ -13,7 +13,7 @@ sandbox already provides (Docker, a jail network with no route out, a logging pr
 canaries). [ADR 0005](0005-block-jq-vet-only-on-signs-of-hostility.md) says only hostility
 blocks and a vulnerability needs a decision. The `dast` stage and check came in unit 1, the
 jail's web mode (a long-lived target behind a scanner container, a marker canary) in unit 2,
-and unit 3 makes the scan actually run.
+unit 3 makes the scan actually run, and unit 6 adds ZAP's active scan behind `--active`.
 
 ## Decision
 
@@ -33,6 +33,22 @@ check's.
   `misconfig` tags. `fuzz`, `dos`, `intrusive`, `brute-force` and `oast` never run. `--active`
   adds `vuln`, `xss`, `sqli`, `ssti`, `redirect` and `lfi`, and still excludes those intrusive
   tags. The tag lists are named data in `scripts/vet.py`, not a shell string.
+- **The active scan is opt-in and policy-bound.** Without `--active` ZAP runs the baseline
+  (spider and passive scan, never an attack). `--active` runs the full scan (spider, active
+  scan, passive scan). The active rules that run commands or code, crash the target, flood it
+  or mutate parameters are turned off by id in `policies/zap-active-policy.conf`, read by
+  zap-full-scan `-c`; a test pins the ids so a future edit cannot silently drop one. The SQL
+  injection rules stay on: they send select-shaped payloads only. Widening the policy is a
+  data change, reviewed like the tag lists.
+- **One wall clock.** The whole scan (nuclei, then ZAP) has a 60-minute budget enforced in the
+  scan script: each scanner gets the time left, and ZAP's active scan is capped at it
+  (`scanner.maxScanDurationInMins`) so it stops itself and still writes its reports. A scan
+  stopped at the deadline, or an active scan stopped at the cap, is a coverage gap that keeps
+  what was written, never a pass.
+- **Request/response evidence stays in raw/.** ZAP's `-J` report has no request or response in
+  it. With `--active`, a ZAP hook writes the plus report and jq-vet keeps the request and
+  response of each high alert as one file per alert under `raw/zap-evidence/`; the summary and
+  the report name the file, never its content.
 - **Pinned templates, no updates in the jail.** The scanner image is pinned by digest. The
   templates are pinned by version and sha256, seeded once on the host into
   `<data_dir>/vet/nuclei-templates/`, mounted read-only, and never updated by the scan: the

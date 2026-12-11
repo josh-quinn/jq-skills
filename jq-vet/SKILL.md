@@ -87,7 +87,7 @@ skill to load and the rendered prompt. The shipped ones:
 |---|---|---|
 | `privacy-audit` | full, deep | `jq-privacy-audit` on the clone. It writes its report and `privacy-audit.json`, which must match `schemas/privacy-audit.schema.json`. |
 | `sandbox` | deep | `jq-privacy-sandbox`: installs the target and runs a few of its commands in Docker. Needs `docker` and a target the sandbox can install. Its reason says **needs your go-ahead**. |
-| `dast` | deep | A web app (`is_web_app`) started in the sandbox jail and scanned: `vet.py dast` runs nuclei with safe tags against the local copy, never a live site. Needs `docker`. Its reason says **needs your go-ahead**. It writes `dast-summary.json`, which must match `schemas/dast-summary.schema.json`, and `dast-report.md`. |
+| `dast` | deep | A web app (`is_web_app`) started in the sandbox jail and scanned: `vet.py dast` runs nuclei with safe tags against the local copy, never a live site, then ZAP's baseline (`--active` adds vulnerability templates and ZAP's active scan under a pinned policy). Needs `docker`. Its reason says **needs your go-ahead**. It writes `dast-summary.json`, which must match `schemas/dast-summary.schema.json`, and `dast-report.md`. |
 | `security-audit` | deep, off | Cloudflare's skill. It can cost money and hours, and its notes give the cost. Turn it on with `--enable security-audit` only when the user asks for it. |
 
 For each pending check:
@@ -115,9 +115,12 @@ the release's Linux binary when the run downloaded one. `--url` sets the seed UR
 that ships as an image runs with `--target-image <image>` instead (it starts itself). Then two
 scanners run against the seed URL in one container: nuclei with safe tags (`tech`, `detect`,
 `exposure`, `misconfig`), which never runs `fuzz`, `dos`, `intrusive`, `brute-force` or `oast`
-templates (`--active` adds `vuln`, `xss`, `sqli`, `ssti`, `redirect` and `lfi`), and the ZAP
-baseline (a spider, then the passive scan, never an attack). Both are pinned by image digest,
-and nuclei's templates by version and sha256: they are downloaded once on the host into
+templates (`--active` adds `vuln`, `xss`, `sqli`, `ssti`, `redirect` and `lfi`), and ZAP: the
+baseline (a spider, then the passive scan, never an attack), or with `--active` the full scan
+(the spider, ZAP's active scan and the passive scan) under the pinned policy
+`policies/zap-active-policy.conf`, which turns off the active rules that run commands or code,
+crash the target, flood it, or mutate parameters. Both are pinned by image digest, and
+nuclei's templates by version and sha256: they are downloaded once on the host into
 `<data_dir>/vet/nuclei-templates/` and mounted read-only, so the jail needs no route out and
 nothing updates inside it. ZAP runs with its add-on updates off for the same reason, and with
 a bounded JVM heap so it cannot size itself from the host's memory. The scanners' own output
@@ -126,6 +129,17 @@ goes to `raw/` (nuclei's JSONL and SARIF, ZAP's JSON) and is parsed into `dast-s
 target that never answered is an `ERROR`, never a pass. One scanner failing or hitting the
 time budget is a coverage gap that keeps the other's findings, and the summary names it; only
 when neither ran is the check an `ERROR`.
+
+The whole scan runs inside one wall clock (60 minutes): each scanner gets the time that is
+left, and ZAP's active scan is capped at it, so it stops itself and still writes its reports.
+A scan stopped at the deadline, or an active scan stopped at the cap, is a coverage gap that
+keeps what was written, never a pass.
+
+ZAP's `-J` report carries no request or response in it, so with `--active` a ZAP hook also
+writes the plus report: the request and response of each high alert are kept as one file per
+alert under `raw/zap-evidence/`, and `dast-report.md` names that file for each high alert. The
+report and the summary carry the file name, never the content.
+
 
 Both scanners send the sandbox's marker on every request (nuclei as a header, ZAP through
 its replacer add-on), so a request the target forwards out is attributable to the scan.

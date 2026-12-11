@@ -899,6 +899,8 @@ def test_dast_ships_on_as_a_consent_check_in_the_deep_profile(tmp_path, src, iso
 
 NUCLEI_FIXTURE = FIXTURES / "nuclei.jsonl"
 ZAP_FIXTURE = FIXTURES / "zap.json"
+ZAP_ACTIVE_FIXTURE = FIXTURES / "zap-active.json"
+ZAP_PLUS_FIXTURE = FIXTURES / "zap-plus.json"
 
 
 def test_the_nuclei_reader_normalizes_its_jsonl_into_the_summarys_findings():
@@ -933,6 +935,80 @@ def test_the_zap_reader_normalizes_its_json_report_into_the_summarys_findings():
     assert got[("2", "http://target:3000/rest/admin/application-configuration")]["severity"] == "low"
     assert got[("10109", "http://target:3000/")]["severity"] == "info"
     assert len(findings) == len(got)  # one entry per alert, variant and URL
+
+
+def test_the_zap_reader_reads_an_active_report_too_and_names_its_stage():
+    """The full scan writes the same -J shape as the baseline, so one reader serves both; the
+    stage name says which scan found it."""
+    findings = vet.read_zap(ZAP_ACTIVE_FIXTURE, tool="zap-active")
+    sqli = [f for f in findings if f["id"] == "40018"]
+    assert sqli and {f["severity"] for f in sqli} == {"high"} and {f["tool"] for f in sqli} == {"zap-active"}
+    assert any(f["id"] == "10038-1" and f["severity"] == "medium" for f in findings)
+
+
+def test_the_zap_evidence_report_is_kept_per_high_alert(tmp_path):
+    """The plus report is the only ZAP report with request and response in it. One file per high
+    instance, named back, and none for a medium alert."""
+    dest = tmp_path / "zap-evidence"
+    evidence = vet.read_zap_evidence(ZAP_PLUS_FIXTURE, dest)
+    search = ("40018", "http://target:3000/rest/products/search?q=%27%28")
+    assert {rule for rule, _ in evidence} == {"40018", "10028", "20019-1"}  # every high alert, no medium
+    assert len(evidence) == 4  # two SQL injection instances, one each for the two redirects
+    assert evidence[search] == "zap-evidence/40018-1.http"
+    text = (tmp_path / evidence[search]).read_text()
+    assert "GET http://target:3000/rest/products/search?q=%27%28" in text
+    assert "--- response ---" in text and "SQLITE_ERROR" in text  # the proof, in raw/ only
+
+
+def load_hook(tmp_path, seed: str = "http://target:3000/"):
+    """The generated ZAP hook, written and loaded from a file the way ZAP loads it."""
+    import importlib.util
+    path = tmp_path / "zap-hook.py"
+    path.write_text(vet.zap_hook(seed))
+    spec = importlib.util.spec_from_file_location("zap_hook", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_the_zap_hook_prints_the_skipped_reasons_and_writes_the_evidence_report(tmp_path):
+    import types
+    module = load_hook(tmp_path)
+    calls = []
+
+    class Reports:
+        def generate(self, **kwargs):
+            calls.append(("generate", kwargs))
+
+    class Ascan:
+        scans = ["0", "7"]
+
+        def scan_progress(self, scan_id):
+            calls.append(("progress", scan_id))
+            return "Progress: 100%\nSkipped, exceeded max scan time."
+
+    module.zap_pre_shutdown(types.SimpleNamespace(reports=Reports(), ascan=Ascan()))
+    assert calls == [("progress", "7"), ("generate", {
+        "title": "jq-vet active scan", "template": "traditional-json-plus", "reportdir": "/zap/wrk",
+        "reportfilename": "zap-plus.json", "sites": "http://target:3000/"})]
+
+
+def test_the_zap_hook_never_fails_the_scan(tmp_path, capsys):
+    import types
+    module = load_hook(tmp_path)
+
+    class Broken:
+        scans = "0, 7"
+
+        def scan_progress(self, scan_id):
+            raise RuntimeError("no api")
+
+        def generate(self, **kwargs):
+            raise RuntimeError("no api")
+
+    module.zap_pre_shutdown(types.SimpleNamespace(ascan=Broken(), reports=Broken()))
+    printed = capsys.readouterr().out
+    assert "== zap progress failed: no api" in printed and "== zap evidence report failed: no api" in printed
 
 
 @pytest.mark.parametrize("risk, severity", [
@@ -981,6 +1057,59 @@ def test_the_scan_script_runs_nuclei_then_zap_offline_with_the_marker():
     assert "replacer.full_list(0).replacement=$marker" in script
     # each scanner's exit is its own line, so one failing never hides the other
     assert "== nuclei exit $?" in script and "== zap exit $code" in script
+
+
+def test_the_active_scan_script_runs_the_zap_full_scan_with_the_policy_and_the_hook():
+    script = vet.dast_scan("http://target:3000/", "marker-abc", active=True, budget=1800)
+    assert "zap-full-scan.py" in script and "zap-baseline.py" not in script
+    assert f"-c /sandbox/{vet.ZAP_POLICY.name}" in script
+    assert "--hook /sandbox/zap-hook.py" in script
+    assert "-config scanner.maxScanDurationInMins=$cap" in script
+    assert "cp /zap/wrk/zap-plus.json /logs/zap-plus.json" in script
+    assert "-tags tech,detect,exposure,misconfig,vuln,xss,sqli,ssti,redirect,lfi" in script
+    assert "-etags fuzz,dos,intrusive,brute-force,oast" in script
+
+
+def test_the_scan_script_keeps_both_scanners_inside_one_wall_clock():
+    for active in (False, True):
+        script = vet.dast_scan("http://target:3000/", "m", active=active, budget=1800)
+        assert "deadline=$(( $(date +%s) + 1800 ))" in script
+        assert script.count('timeout "$rem"') + script.count("timeout $(( cap * 60 + 120 ))") == 2
+    assert vet.DAST_BUDGET_SECONDS == 3600  # the brief's 60-minute budget
+
+
+def test_the_baseline_scan_needs_no_policy_hook_or_evidence():
+    script = vet.dast_scan("http://target:3000/", "m", active=False)
+    assert vet.ZAP_POLICY.name not in script and "zap-hook" not in script and "zap-plus" not in script
+
+
+# The active rules jq-vet turns off, by id. The SQL injection rules are deliberately not here:
+# ZAP 2.17.1's SQL rules send select-shaped payloads only (boolean, union, order-by, error,
+# time), never a data mutation, and SQLi is a class the active scan exists for.
+ZAP_DESTRUCTIVE = {"30001", "40044",  # crash, DoS
+                   "90020", "90037", "90019", "40009", "90017", "10048", "20018", "40043", "40045", "40048",  # commands, code
+                   "30002", "20015",  # format string, heartbleed
+                   "40008"}  # parameter tampering
+
+
+def test_the_active_policy_turns_off_the_destructive_rules():
+    """The policy is data. This pins it: a future edit that drops a rule fails here instead of
+    silently re-enabling a rule that can run commands or crash the target."""
+    lines = [line for line in vet.ZAP_POLICY.read_text().splitlines() if line.strip() and not line.startswith("#")]
+    rules = {}
+    for line in lines:
+        rule, level, name = line.split("\t")
+        assert level == "IGNORE" and name.startswith("(") and name.endswith(")")
+        rules[rule] = level
+    assert rules == {rule: "IGNORE" for rule in ZAP_DESTRUCTIVE}
+
+
+def test_a_zap_active_scan_stopped_at_the_wall_clock_cap_is_a_gap_never_a_pass():
+    log = "== zap cap 3m\n== zap progress: Skipped, exceeded max scan time.\n== zap ran 197s\n== zap exit 0\n"
+    gap = vet.zap_budget_gap(log)
+    assert gap and "wall-clock cap" in gap and "197s" in gap and "kept" in gap
+    assert vet.zap_budget_gap("== zap cap 30m\n== zap ran 1200s\n== zap exit 0\n") is None  # finished early
+    assert vet.zap_budget_gap("") is None
 
 
 def test_the_dast_summary_carries_the_sandbox_canaries_compacted():
@@ -1133,7 +1262,7 @@ def test_vet_dast_starts_the_web_sandbox_runs_both_scanners_and_finishes(
     assert (out / "sandbox/sandbox-1/sandbox/nuclei").is_file()
     summary = json.loads((out / "raw/dast-summary.json").read_text())
     assert summary["start"] == {"mode": "source", "port": 8000, "seed_url": "http://target:8000/"}
-    assert summary["scanners"] == ["nuclei", "zap"] and summary["coverage_gaps"] == []
+    assert summary["scanners"] == ["nuclei", "zap-baseline"] and summary["coverage_gaps"] == []
     tools = {f["tool"] for f in summary["findings"]}
     assert tools == {"nuclei", "zap-baseline"}
     assert summary["urls_crawled"] == len({"http://target:8000/", *(f["url"] for f in summary["findings"])})
@@ -1199,10 +1328,50 @@ def test_vet_dast_keeps_the_nuclei_findings_when_zap_fails(tmp_path, src, isolat
     fake_sandbox(web_summary(), nuclei=NUCLEI_FIXTURE.read_text(), scanner_log="== nuclei exit 0\n== zap exit 3\n")
     assert vet.main(["dast", str(out), "--start", "true", "--port", "8000"]) == 0
     summary = json.loads((out / "raw/dast-summary.json").read_text())
-    assert summary["scanners"] == ["nuclei"] and summary["coverage_gaps"] == ["zap exited 3", "zap wrote no output"]
+    assert summary["scanners"] == ["nuclei"] and summary["coverage_gaps"] == ["zap-baseline exited 3",
+                                                                          "zap-baseline wrote no output"]
     assert {f["tool"] for f in summary["findings"]} == {"nuclei"}
     r = by_check(json.loads((out / "results.json").read_text()))["dast"]
     assert (r["status"], r["gap"]) == ("FINDINGS", True)
+
+
+def test_vet_dast_active_runs_the_full_scan_with_the_policy_the_budget_and_the_evidence(
+        tmp_path, src, isolated, fake_sandbox, fake_templates, fake_nuclei):
+    """The active scan: full scan under the pinned policy, the run's wall clock passed down, the
+    evidence report read into raw/ and named per high alert, and a cap hit recorded as a gap."""
+    out = pending_dast_run(tmp_path, src, isolated)
+    fake_sandbox(web_summary(), nuclei=NUCLEI_FIXTURE.read_text(), zap=ZAP_ACTIVE_FIXTURE.read_text(),
+                 zap_plus=ZAP_PLUS_FIXTURE.read_text(),
+                 scanner_log="== nuclei exit 0\n== zap cap 1m\n== zap progress: Skipped, exceeded max scan time.\n"
+                             "== zap ran 65s\n== zap exit 0\n")
+    assert vet.main(["dast", str(out), "--start", "true", "--port", "8000", "--active"]) == 0
+    prepare = fake_sandbox()[0]
+    assert prepare[prepare.index("--scan-timeout") + 1] == str(vet.DAST_BUDGET_SECONDS + vet.DAST_BUDGET_GRACE_SECONDS)
+    scan = (out / "sandbox/sandbox-1/sandbox/scan.sh").read_text()
+    assert "zap-full-scan.py" in scan
+    assert (out / "sandbox/sandbox-1/sandbox" / vet.ZAP_POLICY.name).read_text() == vet.ZAP_POLICY.read_text()
+    assert "zap_pre_shutdown" in (out / "sandbox/sandbox-1/sandbox/zap-hook.py").read_text()
+    summary = json.loads((out / "raw/dast-summary.json").read_text())
+    assert summary["scanners"] == ["nuclei", "zap-active"]
+    assert any("wall-clock cap" in g for g in summary["coverage_gaps"])
+    high = [f for f in summary["findings"] if f["tool"] == "zap-active" and f["severity"] == "high"]
+    assert high and all(f.get("evidence") for f in high)
+    assert all((out / "raw" / f["evidence"]).is_file() for f in high)
+    report = (out / "raw/dast-report.md").read_text()
+    assert all(f"evidence: raw/{f['evidence']}" in report for f in high)
+    assert "ZAP active scan" in report
+    r = by_check(json.loads((out / "results.json").read_text()))["dast"]
+    assert (r["status"], r["gap"]) == ("FINDINGS", True)  # the cap is a gap, never a pass
+
+
+def test_vet_dast_active_without_an_evidence_report_is_a_gap(
+        tmp_path, src, isolated, fake_sandbox, fake_templates, fake_nuclei):
+    out = pending_dast_run(tmp_path, src, isolated)
+    fake_sandbox(web_summary(), zap=ZAP_ACTIVE_FIXTURE.read_text())
+    assert vet.main(["dast", str(out), "--start", "true", "--port", "8000", "--active"]) == 0
+    summary = json.loads((out / "raw/dast-summary.json").read_text())
+    assert "ZAP wrote no evidence report, so its high alerts have no request/response evidence" in summary["coverage_gaps"]
+    assert not any(f.get("evidence") for f in summary["findings"])
 
 
 def test_vet_dast_refuses_a_run_whose_dast_check_is_not_pending(tmp_path, src, isolated, capsys):

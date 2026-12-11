@@ -62,6 +62,8 @@ elif cmd == "run":
         (box / "logs" / "nuclei.jsonl").write_text(here.with_suffix(".nuclei.jsonl").read_text())
     if here.with_suffix(".zap.json").exists():
         (box / "logs" / "zap.json").write_text(here.with_suffix(".zap.json").read_text())
+    if here.with_suffix(".zap-plus.json").exists():
+        (box / "logs" / "zap-plus.json").write_text(here.with_suffix(".zap-plus.json").read_text())
     if here.with_suffix(".scanner.log").exists():
         (box / "logs" / "scanner.log").write_text(here.with_suffix(".scanner.log").read_text())
     sys.exit(int(here.with_suffix(".exit").read_text()) if here.with_suffix(".exit").exists() else 0)
@@ -77,15 +79,17 @@ def fake_sandbox(tmp_path, monkeypatch):
     monkeypatch.setattr(vet, "SANDBOX_SCRIPT", script)
 
     def calls(summary: dict | None = None, nuclei: str | None = None, zap: str | None = None,
-              scanner_log: str | None = None, run_exit: int | None = None) -> list[list[str]]:
+              zap_plus: str | None = None, scanner_log: str | None = None,
+              run_exit: int | None = None) -> list[list[str]]:
         fake = tmp_path / "fake"
         if summary is not None:
             (fake / "sandbox.json").write_text(json.dumps(summary))
-        for ext, text in (("nuclei.jsonl", nuclei), ("zap.json", zap)):
+        for ext, text in (("nuclei.jsonl", nuclei), ("zap.json", zap), ("zap-plus.json", zap_plus)):
             if text is not None:
                 (fake / f"sandbox.{ext}").write_text(text)
         if scanner_log is None:  # by default each scanner that wrote output also exited 0
-            scanner_log = "".join(f"== {name} exit 0\n" for name, out in (("nuclei", nuclei), ("zap", zap)) if out is not None)
+            scanner_log = "".join(f"== {name} exit 0\n" for name, out in (("nuclei", nuclei), ("zap", zap or zap_plus))
+                                  if out is not None)
         (fake / "sandbox.scanner.log").write_text(scanner_log)
         if run_exit is not None:
             (fake / "sandbox.exit").write_text(str(run_exit))

@@ -36,7 +36,8 @@
           "id": {"type": "string", "description": "The tool's rule or template id."},
           "severity": {"type": "string", "enum": ["critical", "high", "medium", "low", "info"]},
           "url": {"type": "string", "description": "The URL (and parameter, if any) the finding is about."},
-          "message": {"type": "string"}
+          "message": {"type": "string"},
+          "evidence": {"type": "string", "description": "For a high alert with request/response evidence: the file under raw/ that holds it (ZAP's plus report instance). The summary names it, never its content."}
         }
       }
     },

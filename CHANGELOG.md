@@ -85,6 +85,17 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Versions follow [SemVer
   used (a silent probe read as no answer, so a target that answered was reported as never
   having answered), and `sandbox.py run` exits with the run's code (125: the target never
   answered, 124: stopped at the time budget) so a caller can tell the two apart.
+- `jq-privacy-sandbox`: `prepare --web --scan-timeout N` bounds the scanner's own run
+  (default: `2*timeout+180`, unchanged); a DAST scan sets it from its wall clock.
+- `jq-vet` DAST, unit 6: `--active` runs ZAP's full scan (spider, active scan, passive scan)
+  instead of the baseline, under `policies/zap-active-policy.conf`: the active rules that run
+  commands or code, crash the target, flood it or mutate parameters are off by id, and a test
+  pins the ids. The whole scan runs inside one 60-minute wall clock; ZAP's active scan is
+  capped at the time left, and a deadline or cap hit is a coverage gap, never a pass. ZAP's
+  `-J` report has no request or response, so a hook writes the plus report and each high
+  alert's request and response is kept, one file per alert, under `raw/zap-evidence/`, named
+  by `dast-report.md`. The scanner stage is now named in the summary (`zap-baseline`,
+  `zap-active`).
 
 ### Fixed
 
