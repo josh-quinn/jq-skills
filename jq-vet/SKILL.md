@@ -111,7 +111,12 @@ For each pending check:
 an agent, like `sandbox`: it is the go-ahead to run the target's code in Docker, so ask first
 (ADR 0008, [ADR 0010](../docs/adr/0010-run-dast-in-the-sandbox-jail.md)). It starts the run's
 clone in the jail (web mode: the proxy and canaries watch it) with `--start` and `--port`, or
-the release's Linux binary when the run downloaded one. `--url` sets the seed URL. A target
+the release's Linux binary when the run downloaded one. With no `--start`, no binary and a
+Dockerfile in the clone, it builds the Dockerfile in the sandbox instead (jailed, capped, no
+host secrets) and scans the image it built; the port then defaults to the Dockerfile's
+`EXPOSE`. The image is also scanned for known-vulnerable packages with trivy (`trivy-image`
+in the summary, SARIF in `raw/trivy-image.sarif`), and a missing trivy is a coverage gap.
+`--url` sets the seed URL. A target
 that ships as an image runs with `--target-image <image>` instead (it starts itself). Then two
 scanners run against the seed URL in one container: nuclei with safe tags (`tech`, `detect`,
 `exposure`, `misconfig`), which never runs `fuzz`, `dos`, `intrusive`, `brute-force` or `oast`

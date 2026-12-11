@@ -96,6 +96,20 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Versions follow [SemVer
   alert's request and response is kept, one file per alert, under `raw/zap-evidence/`, named
   by `dast-report.md`. The scanner stage is now named in the summary (`zap-baseline`,
   `zap-active`).
+- `jq-vet` DAST, unit 7: a target with a Dockerfile and no release binary or `--start` is
+  started from its Dockerfile. `sandbox.py prepare --dockerfile <dir>` builds it in a
+  container of the jail with `--network none` (the only network mode the default BuildKit
+  driver jails: a RUN step otherwise gets the docker daemon's own network, not the sandbox's),
+  a memory cap (`--build-mem`), the timeout, proxy build args, no `--secret`, no `--ssh`, an
+  empty docker config, and the copy of the target as the only context. The target runs the
+  built image, `start.mode` is `dockerfile`, the web port defaults to the Dockerfile's
+  `EXPOSE`, and a build that fails is exit 126, an `ERROR` in DAST, never a pass. The built
+  image is scanned with the host's trivy (`trivy image`, SARIF in `raw/trivy-image.sarif`);
+  its findings are `trivy-image` findings in `dast-summary.json`, and a missing trivy is a
+  coverage gap. `sandbox.py clean` removes the built image. Fixtures:
+  `jq-vet/tests/fixtures/dockerfile-curl` (a RUN that must fail) and `dockerfile-app`
+  (installs at start, through the proxy)
+  ([ADR 0011](docs/adr/0011-build-a-dockerfile-target-under-the-sandboxs-limits.md)).
 
 ### Fixed
 

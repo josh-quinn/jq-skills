@@ -49,6 +49,8 @@ SANDBOX_CHECK = "sandbox"
 DAST_CHECK = "dast"
 # sandbox.py run in web mode: the target never answered, so nothing was scanned.
 EXIT_TARGET_DID_NOT_ANSWER = 125
+# sandbox.py run in web mode: the target's Dockerfile did not build, so nothing was started.
+EXIT_BUILD_FAILED = 126
 # The DAST scanners and their templates. The image digests pin the scanners (the ZAP baseline
 # container runs both: nuclei is copied out of its own pinned image on the host, because the ZAP
 # image has none); the templates archive is pinned by version and sha256 and seeded on the host,
@@ -1350,6 +1352,8 @@ def dast_outcome(run_code: int, scanner_log: str, outputs: Mapping[str, bool],
     ZAP scan in the gaps (zap-baseline, zap-active)."""
     if run_code == EXIT_TARGET_DID_NOT_ANSWER:
         return "the target never answered, so nothing was scanned", [], []
+    if run_code == EXIT_BUILD_FAILED:
+        return "the target's Dockerfile did not build, so nothing was scanned", [], []
     timed_out = run_code == 124
     gaps = ["the run was stopped at the sandbox time budget"] if timed_out else []
     exits = scanner_exits(scanner_log)
@@ -1396,11 +1400,37 @@ def zap_budget_gap(log: str) -> str | None:
             + " (exceeded max scan time); the findings it wrote before that are kept")
 
 
+TRIVY_IMAGE_SARIF = "trivy-image.sarif"
+
+
+def image_findings(sarif: Path, src: Path) -> list[dict]:
+    """The built image's trivy SARIF as dast-summary findings, read by the same SARIF reader as
+    trivy-fs and tagged trivy-image. The location is a path inside the image, not in src."""
+    return [{"tool": "trivy-image", "id": f.rule, "severity": f.severity.value,
+             "url": f.location or "", "message": f.message}
+            for f in parse_sarif(sarif, DAST_CHECK, src).findings]
+
+
+def scan_image(tag: str, out: Path, src: Path) -> tuple[list[dict], str | None]:
+    """Known-vulnerable packages in the image a Dockerfile target built, with the host's trivy
+    (SARIF kept in raw/). Returns (findings, coverage gap). A missing trivy or a failed scan is a
+    gap, never a pass: the image ran, but it was not scanned."""
+    if shutil.which("trivy") is None:
+        return [], "trivy is not installed, so the built image was not scanned for known vulnerabilities"
+    dest = out / "raw" / TRIVY_IMAGE_SARIF
+    done = subprocess.run(["trivy", "image", "--quiet", "--scanners", "vuln", "--format", "sarif",
+                           "--output", str(dest), tag], capture_output=True, text=True)
+    if done.returncode:
+        return [], f"trivy image exited {done.returncode}: {tail(done.stderr)}".strip()
+    try:
+        return image_findings(dest, src), None
+    except (ValueError, KeyError, TypeError, OSError) as e:
+        return [], f"trivy's SARIF could not be read: {type(e).__name__}"
+
+
 # The sandbox summary's canary types as dast-summary.json names them: a planted credential or
 # file, or the scanner's marker.
 CANARY_KINDS = {"marker": "marker", "credential": "credential", "data": "file"}
-
-
 def dast_canaries(sandbox: dict) -> list[dict]:
     """The sandbox summary's canary sightings, compacted for dast-summary.json: one entry per
     canary, host and outcome, its type renamed to a kind. The sandbox already decided what is
@@ -1782,8 +1812,14 @@ def cmd_dast(args) -> int:
     check = cfg.checks[DAST_CHECK]
     templates = seed_templates(cfg.data_dir / "vet" / "nuclei-templates" / NUCLEI_TEMPLATES_VERSION)
     binary = (doc.get("release") or {}).get("linux_binary")
+    # Start modes, most specific first: an explicit image or --start, a release Linux binary,
+    # else a Dockerfile if the repo has one (the sandbox builds it and runs the image).
+    dockerfile = (doc["source"] if not (args.target_image or binary or args.start)
+                  and (doc.get("facts") or {}).get("has_dockerfile") else None)
     if args.target_image:
         what = ["--target-image", args.target_image]
+    elif dockerfile:
+        what = ["--dockerfile", dockerfile]
     else:
         what = ["--binary", binary] if binary else ["--target", doc["source"]]
     prepared = sandbox_py("prepare", "--work", str(out / "sandbox"), *what, "--web",
@@ -1814,6 +1850,10 @@ def cmd_dast(args) -> int:
         for name in ("nuclei.jsonl", "nuclei.sarif", "zap.json", "zap-plus.json"):
             if (box / "logs" / name).is_file():
                 shutil.copy(box / "logs" / name, out / "raw" / name)
+        # The image a Dockerfile target built is on the sandbox's daemon: scan it before clean
+        # removes it.
+        built = json.loads((box / "settings.json").read_text()).get("built_image")
+        image_findings_, image_gap = scan_image(built, out, Path(doc["source"])) if built else ([], None)
     finally:
         sandbox_py("clean", str(box))
     nuclei_output, zap_output = box / "logs" / "nuclei.jsonl", box / "logs" / "zap.json"
@@ -1847,8 +1887,14 @@ def cmd_dast(args) -> int:
     for f in findings:
         if f["severity"] == "high" and (f["id"], f["url"]) in evidence:
             f["evidence"] = evidence[(f["id"], f["url"])]
+    findings += image_findings_
+    if image_gap:
+        gaps.append(image_gap)
+    elif built:
+        scanned = [*scanned, "trivy-image"]
     urls = {web["seed_url"], *(f["url"] for f in findings if f["url"])}
-    summary = {"start": {"mode": "release-binary" if binary else "image" if args.target_image else "source",
+    summary = {"start": {"mode": "dockerfile" if dockerfile else "release-binary" if binary else
+                                  "image" if args.target_image else "source",
                          "port": web["port"], "seed_url": web["seed_url"]},
                "scanners": scanned,
                "urls_crawled": len(urls) if scanned else 0,

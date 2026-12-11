@@ -1399,6 +1399,77 @@ def test_vet_dast_scans_a_target_that_ships_as_an_image(tmp_path, src, isolated,
     assert json.loads((out / "raw/dast-summary.json").read_text())["start"]["mode"] == "image"
 
 
+TRIVY_IMAGE_SARIF = json.dumps({"version": "2.1.0", "runs": [{"tool": {"driver": {"name": "trivy", "rules": [
+    {"id": "CVE-2026-0001", "properties": {"security-severity": "9.8"}}]}}, "results": [
+    {"ruleId": "CVE-2026-0001", "message": {"text": "libssl 1.1.1k: openssl: heap overflow"},
+     "locations": [{"physicalLocation": {"artifactLocation": {"uri": "usr/lib/libssl.so"}}}]}]}]})
+
+
+def test_vet_dast_builds_a_dockerfile_target_and_scans_the_image_it_built(
+        tmp_path, src, isolated, fake_sandbox, fake_templates, fake_nuclei):
+    """No release binary and no --start: the Dockerfile is the start, the sandbox builds it, and
+    trivy scans the image the build produced."""
+    stub(isolated, "trivy", 'out=""; while [ $# -gt 0 ]; do [ "$1" = "--output" ] && out="$2"; shift; done; '
+                            f"printf '%s' '{TRIVY_IMAGE_SARIF}' > \"$out\"")
+    write(src, "Dockerfile", "FROM node:22\nEXPOSE 3000\n")
+    write(src, "index.html", "<html></html>")
+    snapshot(src)
+    stub(isolated, "docker", "exit 0")
+    out = tmp_path / "out"
+    assert vet.main(["run", str(src), "--out", str(out), "--only", "dast", "--profile", "deep"]) == 0
+    fake_sandbox(web_summary(), nuclei=NUCLEI_FIXTURE.read_text(), zap=ZAP_FIXTURE.read_text())
+    assert vet.main(["dast", str(out)]) == 0
+    prepare = fake_sandbox()[0]
+    assert prepare[prepare.index("--dockerfile") + 1] == str(out / "source")
+    assert "--target" not in prepare and "--start" not in prepare and "--port" not in prepare  # EXPOSE is the port
+    summary = json.loads((out / "raw/dast-summary.json").read_text())
+    assert summary["start"]["mode"] == "dockerfile"
+    assert "trivy-image" in summary["scanners"]
+    image = [f for f in summary["findings"] if f["tool"] == "trivy-image"]
+    assert image and image[0]["id"] == "CVE-2026-0001" and image[0]["severity"] == "critical"
+    assert (out / "raw/trivy-image.sarif").is_file()
+    assert [c[0] for c in fake_sandbox()] == ["prepare", "run", "clean"]
+
+
+def test_vet_dast_without_trivy_scans_no_image_and_says_so(
+        tmp_path, src, isolated, fake_sandbox, fake_templates, fake_nuclei):
+    write(src, "Dockerfile", "FROM node:22\nEXPOSE 3000\n")
+    write(src, "index.html", "<html></html>")
+    snapshot(src)
+    out = tmp_path / "out"
+    stub(isolated, "docker", "exit 0")
+    assert vet.main(["run", str(src), "--out", str(out), "--only", "dast", "--profile", "deep"]) == 0
+    fake_sandbox(web_summary(), nuclei=NUCLEI_FIXTURE.read_text(), zap=ZAP_FIXTURE.read_text())
+    assert vet.main(["dast", str(out)]) == 0
+    summary = json.loads((out / "raw/dast-summary.json").read_text())
+    assert any("trivy" in g and "not installed" in g for g in summary["coverage_gaps"])
+    r = by_check(json.loads((out / "results.json").read_text()))["dast"]
+    assert r["gap"] is True  # the image ran unscanned: a coverage gap, never a pass
+
+
+def test_vet_dast_an_explicit_start_wins_over_the_dockerfile(
+        tmp_path, src, isolated, fake_sandbox, fake_templates, fake_nuclei):
+    write(src, "Dockerfile", "FROM node:22\n")
+    out = pending_dast_run(tmp_path, src, isolated)
+    fake_sandbox(web_summary(), nuclei=NUCLEI_FIXTURE.read_text(), zap=ZAP_FIXTURE.read_text())
+    assert vet.main(["dast", str(out), "--start", "python -m http.server 8000", "--port", "8000"]) == 0
+    prepare = fake_sandbox()[0]
+    assert "--dockerfile" not in prepare and prepare[prepare.index("--start") + 1] == "python -m http.server 8000"
+    assert json.loads((out / "raw/dast-summary.json").read_text())["start"]["mode"] == "source"
+
+
+def test_vet_dast_a_dockerfile_that_does_not_build_is_an_error_not_a_pass(
+        tmp_path, src, isolated, fake_sandbox, fake_templates, fake_nuclei):
+    write(src, "Dockerfile", "FROM node:22\n")
+    out = pending_dast_run(tmp_path, src, isolated)
+    fake_sandbox(web_summary(), scanner_log="", run_exit=vet.EXIT_BUILD_FAILED)
+    assert vet.main(["dast", str(out)]) == vet.EXIT_SANDBOX_ERROR
+    summary = json.loads((out / "raw/dast-summary.json").read_text())
+    assert "did not build" in summary["error"]
+    r = by_check(json.loads((out / "results.json").read_text()))["dast"]
+    assert (r["status"], r["gap"]) == ("ERROR", True)
+
+
 def test_the_dast_prompt_says_how_to_start_the_target_and_where_the_scan_writes(tmp_path, src, isolated):
     stub(isolated, "docker", "exit 0")
     write(src, "manage.py", "")

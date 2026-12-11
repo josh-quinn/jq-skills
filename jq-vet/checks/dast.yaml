@@ -19,7 +19,10 @@ prompt: |
      running, say so and stop.
   2. Work out how the target serves and on which port, from {src} itself (a package.json
      script, manage.py, a Procfile, a server entry point, a Dockerfile). Then run
-     `vet.py dast {out} --start "<the command that starts it>" --port <port>`. If the target
+     `vet.py dast {out} --start "<the command that starts it>" --port <port>`. If the repo has
+     a Dockerfile and you have no start command, run `vet.py dast {out}` without --start: it
+     builds the Dockerfile in the sandbox and scans the image it built (the port comes from
+     the Dockerfile's EXPOSE when you give none). If the target
      ships as a container image, `--target-image <image>` runs that image instead (it starts
      itself, so no --start). It starts the target in the jail, runs nuclei against
      http://target:<port>/ with safe tags only and then the ZAP baseline (spider and passive
