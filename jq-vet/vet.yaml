@@ -63,8 +63,8 @@ facts:
   has_python_code: ["**/*.py", "**/pyproject.toml", "**/setup.cfg"]
   has_go_code: ["**/*.go"]
   # What jq-privacy-sandbox can install from a source folder: it looks at the root only
-  # (npm install for package.json, pip install for pyproject.toml or setup.py).
-  sandbox_installable: [package.json, pyproject.toml, setup.py]
+  # (npm install for package.json, pip install for pyproject.toml or setup.py, go build for go.mod).
+  sandbox_installable: [package.json, pyproject.toml, setup.py, go.mod]
   has_actions:
     - ".github/workflows/*.yml"
     - ".github/workflows/*.yaml"

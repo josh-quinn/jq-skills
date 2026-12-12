@@ -231,7 +231,7 @@ else:
 def tagged(tmp_path, src, isolated, monkeypatch):
     """src with origin github.com/owner/tool, tag v1.0 on its first commit and a later commit at
     HEAD, and a stub gh serving the release assets in tmp_path/assets. Returns v1.0's SHA."""
-    write(src, "go.mod", "module tool")
+    write(src, "Cargo.toml", "[package]\nname = 'tool'\n")
     sha = snapshot(src)
     subprocess.run([*GIT, "-C", str(src), "tag", "v1.0"], check=True)
     write(src, "package.json", "{}")  # only at HEAD: a run at the tag must not see it
@@ -369,7 +369,7 @@ def test_the_sandbox_runs_the_linux_release_binary_when_the_source_has_nothing_t
     assert vet.main(["run", str(src), "--dry-run", "--json", "--profile", "deep", "--only", "sandbox",
                      "--release", "v1.0", "--asset", "checksums.txt"]) == 0
     [step] = [p for p in json.loads(capsys.readouterr().out)["plan"] if p["check"] == "sandbox"]
-    assert step["reason"] == "needs sandbox_installable or has_linux_binary"  # go.mod at the tag, no binary chosen
+    assert step["reason"] == "needs sandbox_installable or has_linux_binary"  # Cargo.toml at the tag, no binary chosen
 
 
 def test_vet_sandbox_prepares_the_release_binary_in_place_of_the_source(tmp_path, src, tagged, isolated, fake_sandbox):

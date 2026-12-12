@@ -48,7 +48,14 @@ sys.path.insert(0, str(HERE.parent.parent / "jq-privacy-common" / "scripts"))
 import compose_sanitize  # noqa: E402
 import privacy  # noqa: E402
 
-REGISTRIES = ["registry.npmjs.org", "registry.yarnpkg.com", "pypi.org", "files.pythonhosted.org"]
+REGISTRIES = [
+    "registry.npmjs.org",
+    "registry.yarnpkg.com",
+    "pypi.org",
+    "files.pythonhosted.org",
+    "proxy.golang.org",
+    "sum.golang.org",
+]
 MODES = ("block", "registries", "trusted")
 SERVICES = ("proxy", "watch", "target")  # the containers every sandbox has (compose.yaml.tmpl)
 SCANNER = "scanner"  # web mode adds it: the container that probes the target
@@ -95,6 +102,8 @@ def detect(target: Path) -> str:
         return "node"
     if (target / "pyproject.toml").exists() or (target / "setup.py").exists():
         return "python"
+    if (target / "go.mod").exists():
+        return "go"
     return "generic"
 
 
@@ -106,7 +115,8 @@ def default_install(kind: str, package: str | None) -> str:
         if eco == "pypi":
             return f"pip install --no-cache-dir {shlex.quote(spec)}"
         privacy.die(f"--package takes npm:<name> or pypi:<name>, not {package!r}")
-    return {"node": "npm install --no-audit --no-fund", "python": "pip install --no-cache-dir .", "generic": "true",
+    return {"node": "npm install --no-audit --no-fund", "python": "pip install --no-cache-dir .",
+            "go": "go build ./...", "generic": "true",
             "binary": "true", "image": "true", "dockerfile": "true", "compose": "true"}[kind]
 
 
@@ -856,7 +866,7 @@ def cli_args(argv):
                                          "sandbox, and the target runs the image it built")
     src.add_argument("--compose", help="a compose file: its services are resolved, checked and started in the jail "
                                       "(the folder it is in is the target); needs --web")
-    p.add_argument("--kind", choices=("node", "python", "generic"))
+    p.add_argument("--kind", choices=("node", "python", "go", "generic"))
     p.add_argument("--install", help="install command (default: by kind)")
     p.add_argument("--run", help="command that exercises the tool, run after install")
     p.add_argument("--web", action="store_true",

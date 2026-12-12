@@ -1760,8 +1760,8 @@ def test_privacy_runs_in_full_and_deep_and_the_sandbox_only_in_deep(tmp_path, sr
 
 
 @pytest.mark.parametrize("files, applies", [
-    (["package.json"], True), (["pyproject.toml"], True), (["setup.py"], True),
-    (["tools/package.json"], False),  # the sandbox installs from the target's root only
+    (["package.json"], True), (["pyproject.toml"], True), (["setup.py"], True), (["go.mod"], True),
+    (["tools/package.json"], False), (["tools/go.mod"], False),  # the sandbox installs from the target's root only
     (["main.go"], False),
 ])
 def test_the_sandbox_applies_to_what_it_can_install(tmp_path, src, isolated, capsys, files, applies):

@@ -248,6 +248,37 @@ def test_block_mode_forwards_nothing(tmp_path):
     assert json.loads((box / "settings.json").read_text())["allow"] == []
 
 
+def test_go_module_detection_and_default_install(tmp_path):
+    target = tmp_path / "go-app"
+    target.mkdir()
+    (target / "go.mod").write_text("module example.com/app\n\ngo 1.24\n")
+    assert sandbox.detect(target) == "go"
+    assert sandbox.default_install("go", None) == "go build ./..."
+
+
+def test_registries_allow_list_includes_go_proxy_and_sum_db(tmp_path):
+    import privacy
+    policy = privacy.Policy(privacy.load_config(), "work", own=[], source="default")
+    allow = sandbox.allow_list("registries", policy, [])
+    assert "proxy.golang.org" in allow and "sum.golang.org" in allow
+
+
+def test_prepare_go_module_sets_kind_install_and_install_script(tmp_path):
+    target = tmp_path / "go-app"
+    target.mkdir()
+    (target / "go.mod").write_text("module example.com/app\n\ngo 1.24\n")
+    box = sandbox.prepare(sandbox.cli_args(["prepare", "--work", str(tmp_path / "work"), "--target", str(target)]))
+    settings = json.loads((box / "settings.json").read_text())
+    assert settings["kind"] == "go"
+    assert settings["install"] == "go build ./..."
+    assert (box / "sandbox/install.sh").read_text().strip() == "go build ./..."
+
+
+def test_dockerfile_pins_golang_image_by_digest():
+    dockerfile = (ROOT / "assets" / "Dockerfile").read_text()
+    assert re.search(r"^FROM golang:\S+@sha256:[0-9a-f]{64}\b", dockerfile, re.MULTILINE)
+
+
 # --- a Dockerfile as the target --------------------------------------------------
 
 
