@@ -80,6 +80,9 @@ Start a run (the sandbox runs the target's code on the runner; turning it on is 
   gh workflow run vet.yml -R $repo -f target=https://github.com/<owner>/<name>
   gh workflow run vet.yml -R $repo -f target=<url> -f profile=quick -f fail_on=NEEDS_DECISION
   gh workflow run vet.yml -R $repo -f target=<url> -f sandbox=true -f sandbox_run='<command>'
+For the AI checks (ai_privacy, ai_pentest), add your Claude subscription token once:
+  claude setup-token                                   # on your machine; copy the token
+  gh secret set CLAUDE_CODE_OAUTH_TOKEN -R $repo        # and paste it
 Watch it and download the report:
   gh run watch -R $repo "\$(gh run list -R $repo -w vet.yml -L 1 --json databaseId -q '.[0].databaseId')"
   gh run download -R $repo <run id> -n jq-vet-report -D <folder>

@@ -19,3 +19,4 @@ becomes "Superseded by NNNN".
 | [0012](0012-start-a-compose-target-only-through-a-sanitized-override.md) | Start a compose target only through a sanitized override | Accepted |
 | [0013](0013-build-a-dockerfile-target-on-the-jail-through-a-relaying-proxy.md) | Build a Dockerfile target on the jail, through a proxy that relays allowed hosts | Accepted |
 | [0014](0014-run-the-ai-pentester-through-the-driving-agent-not-strix.md) | Run the AI pentester through the driving agent, not Strix | Accepted |
+| [0015](0015-run-the-ai-checks-in-ci-with-a-headless-claude-code-under-permission-rules.md) | Run the AI checks in CI with a headless Claude Code under permission rules | Accepted |

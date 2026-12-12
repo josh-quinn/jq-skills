@@ -1,5 +1,0 @@
-# Config layer the CI workflow adds when it is started with sandbox on: the ci and quick
-# profiles gain the sandbox stage, so the sandbox check is pending for `vet.py sandbox`.
-profiles:
-  ci: [reputation, static, release, sandbox]
-  quick: [static, sandbox]

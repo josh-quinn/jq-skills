@@ -6,12 +6,23 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Versions follow [SemVer
 
 ### Added
 
+- `jq-vet` CI: the workflow takes `ai_privacy` and `ai_pentest` and runs those agent checks with a
+  headless Claude Code on the runner ([ADR 0015](docs/adr/0015-run-the-ai-checks-in-ci-with-a-headless-claude-code-under-permission-rules.md)).
+  The credential is a `CLAUDE_CODE_OAUTH_TOKEN` repository secret (made with `claude setup-token`),
+  referenced by those two steps only. Claude Code is installed from a lockfile at one version;
+  `ci/run-agent.sh` runs the agent under `dontAsk` permission rules that name what it may read, write
+  and run, with two helper scripts (`ci/privacy.sh`, `ci/pentest-round.sh`) that never hold the token.
+  New: `vet.py prompt <run> <check> --ci` prints a pending check's prompt with the unattended-run
+  rules in front. Proved against the real CLI on a planted leaky package (three blockers found, no
+  denied calls) and on the XSS fixture (one verified finding, graded from the jail's own response);
+  not yet run on a GitHub runner. The job timeout is 150 minutes when `dast` or `ai_pentest` is on
+  (a DAST scan alone has a 65 minute budget), otherwise 60.
 - `jq-vet` CI: the workflow takes `dast` (with `dast_active`, `dast_start`, `dast_port`) and runs
   `vet.py dast` on the runner's Docker, the same unattended way it already runs `vet.py sandbox`.
-  No API key or agent is needed (nuclei and ZAP are scanners). `ci/dast.yaml` adds the dast
-  stage to the `ci` and `quick` profiles; `sandbox` and `dast` together are refused up front,
-  because each layer replaces those profiles' stage lists and one would silently drop the other.
-  The `ai-pentest` check stays agent-only: it needs a model to drive its rounds.
+  No API key or agent is needed (nuclei and ZAP are scanners).
+  The new `vet.py run --stage STAGES` adds stages to a profile, so the workflow turns the sandbox
+  and DAST stages on one by one and they combine in a single run (a config layer cannot do that:
+  it replaces a profile's whole stage list, which is why the `ci/sandbox.yaml` layer is gone).
 - `jq-vet` DAST: a `xss-reflected` fixture app (`jq-vet/tests/fixtures/dast/`) with a real
   server-side reflected XSS, proving ZAP's 40012 (reflected XSS) and 40026 (DOM XSS) rules
   and the active-scan policy work: run for real in the sandbox jail, both fired high with
@@ -167,6 +178,10 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Versions follow [SemVer
 
 ### Fixed
 
+- `jq-vet` agent prompts: `{out}` is a run's `raw/` folder, but `vet.py dast`, `pentest`, `sandbox`
+  and `finish` take the run folder above it, and the dast and ai-pentest prompts passed them
+  `{out}`. A prompt now uses the new `{run}` placeholder for those commands, and a test renders every
+  prompt against a real run.
 - `jq-privacy-sandbox` saves each container's output to `logs/<service>.log` before teardown and
   shows it in the report, so a sandbox that fails to start says why.
 - `jq-privacy-sandbox` no longer reports "Nothing unexpected was seen" when the install never

@@ -99,7 +99,9 @@ ZAP_MARKER_RULE = "replacer.full_list(0)"
 TOOL = "vet"
 # vet: this skill's folder; release: the downloaded assets; binary: the release's Linux x86-64
 # executable, or "none"; python: the interpreter running vet.py, for scripts in {vet}/scripts.
-PLACEHOLDERS = frozenset({"src", "out", "repo", "vet", "release", "binary", "python"})
+# {out} is the run's raw/ folder (where a check writes its output); {run} is the run folder above
+# it, the one `vet.py dast`, `pentest`, `sandbox` and `finish` take.
+PLACEHOLDERS = frozenset({"src", "out", "run", "repo", "vet", "release", "binary", "python"})
 TARGET_FACTS = frozenset({"github_repo", "has_release", "has_release_binary", "has_linux_binary"})
 SKIP_DIRS = (".git", "node_modules")
 ADDITIVE_KEYS = ("suppress", "classify", "check_dirs")
@@ -1743,13 +1745,27 @@ def write_run(out: Path, run: dict, target: Target, results: list[CheckResult], 
     return verdict
 
 
+def with_extra_stages(cfg: Config, stages: tuple[str, ...], extra: list[str]) -> tuple[str, ...]:
+    """The profile's stages plus the ones `--stage` names. A stage must be one some profile has,
+    and the added ones keep the order the `deep` profile gives them, so the report reads the
+    same however they were typed. Which checks run is still each check's own `enabled`."""
+    known = [s for ss in cfg.profiles.values() for s in ss]
+    for stage in extra:
+        if stage not in known:
+            raise ConfigError(f"--stage: unknown stage '{stage}' (stages: {', '.join(dict.fromkeys(known))})")
+    order = list(cfg.profiles.get("deep", ()))
+    added = sorted((s for s in dict.fromkeys(extra) if s not in stages),
+                   key=lambda s: order.index(s) if s in order else len(order))
+    return (*stages, *added)
+
+
 def cmd_run(args) -> int:
     cfg = load_config(args.config)
     checks = select(cfg.checks, ids(args.only), ids(args.skip), ids(args.enable))
     profile = args.profile or cfg.default_profile
     if profile not in cfg.profiles:
         raise ConfigError(f"--profile: unknown profile '{profile}' (profiles: {', '.join(cfg.profiles)})")
-    stages = cfg.profiles[profile]
+    stages = with_extra_stages(cfg, cfg.profiles[profile], ids(args.stage))
     if args.asset and not args.release:
         raise ConfigError("--asset needs --release")
     if args.release and args.release.startswith("-"):
@@ -1797,7 +1813,7 @@ def cmd_run(args) -> int:
     raw.mkdir(parents=True, exist_ok=True)
     started = datetime.now(UTC).isoformat(timespec="seconds")
     target, rel, facts, steps = prepare(out)
-    ctx = {"src": str(target.src), "out": str(raw), "repo": target.repo or "", "vet": str(SKILL_DIR),
+    ctx = {"src": str(target.src), "out": str(raw), "run": str(out), "repo": target.repo or "", "vet": str(SKILL_DIR),
            "release": rel["dir"] if rel else "", "binary": (rel and rel["linux_binary"]) or "none", "python": sys.executable}
     results = []
     for check, skip in steps:
@@ -2099,6 +2115,24 @@ def cmd_pentest(args) -> int:
     return 0
 
 
+def cmd_prompt(args) -> int:
+    """Print a pending agent check's rendered prompt, for an agent that is not the one driving the
+    run (CI hands it to a headless Claude Code). With --ci the unattended-mode rules go in front."""
+    out = Path(args.out).expanduser().resolve()
+    doc = read_run(out)
+    result = next((r for r in doc["results"] if r["check"] == args.check), None)
+    if not result:
+        raise RunDirError(f"{out}: the {args.check} check is not in this run")
+    if not result.get("prompt"):
+        raise RunDirError(f"{out}: {args.check} is not an agent check, so it has no prompt")
+    if result["status"] != Status.PENDING.value:
+        raise RunDirError(f"{out}: the {args.check} check is not pending ({result['status']}, {result['reason']})")
+    if args.ci:
+        print((SKILL_DIR / "templates" / "CI-AGENT.md").read_text(encoding="utf-8").rstrip() + "\n")
+    print(result["prompt"].rstrip())
+    return 0
+
+
 def cmd_finish(args) -> int:
     """Read the outputs of PENDING agent checks that now exist, and recompute the verdict with the
     run's own config layers. Safe to repeat."""
@@ -2141,6 +2175,8 @@ def main(argv: list[str] | None = None) -> int:
     for flag, text in (("--only", "run only these checks"), ("--skip", "turn these checks off"),
                        ("--enable", "turn these checks on")):
         run.add_argument(flag, action="append", default=[], metavar="IDS", help=f"{text} (comma-separated, repeatable)")
+    run.add_argument("--stage", action="append", default=[], metavar="STAGES",
+                     help="add these stages to the profile (comma-separated, repeatable), e.g. --stage sandbox,dast")
     run.add_argument("--release", metavar="TAG", help="GitHub targets: vet the source at this release tag (or `latest`) "
                      "and download its assets, never run, for the release stage")
     run.add_argument("--asset", action="append", default=[], metavar="GLOB",
@@ -2174,6 +2210,10 @@ def main(argv: list[str] | None = None) -> int:
     dast.add_argument("--target-image", metavar="IMAGE",
                       help="run this container image as the target instead of the run's clone (it starts itself)")
     dast.add_argument("--json", action="store_true", help="print JSON instead of the short summary")
+    prm = sub.add_parser("prompt", help="print a pending agent check's prompt (--ci: with the unattended-run rules first)")
+    prm.add_argument("out", help="the folder a run wrote (holds results.json)")
+    prm.add_argument("check", help="the id of a pending agent check")
+    prm.add_argument("--ci", action="store_true", help="put the rules for an unattended run in front of the prompt")
     pen = sub.add_parser("pentest", help="run one probe round of a run's pending ai-pentest check in the sandbox jail "
                                           "(this is the go-ahead to run the target's code in Docker)")
     pen.add_argument("out", help="the folder a run wrote (holds results.json)")
@@ -2190,7 +2230,7 @@ def main(argv: list[str] | None = None) -> int:
     args = p.parse_args(argv)
     try:
         return {"run": cmd_run, "list": cmd_list, "finish": cmd_finish, "sandbox": cmd_sandbox, "dast": cmd_dast,
-                "pentest": cmd_pentest}[args.cmd](args)
+                "pentest": cmd_pentest, "prompt": cmd_prompt}[args.cmd](args)
     except (ConfigError, FetchError, RunDirError, SandboxError, DastError) as e:
         print(f"vet: {e}", file=sys.stderr)
         return 2

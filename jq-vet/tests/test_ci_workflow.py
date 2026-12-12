@@ -32,7 +32,8 @@ def test_only_a_person_can_start_it():
     assert {k: (v["type"], v.get("default")) for k, v in inputs.items()} == {
         "target": ("string", None), "profile": ("choice", "ci"), "sandbox": ("boolean", False),
         "sandbox_run": ("string", ""), "dast": ("boolean", False), "dast_active": ("boolean", False),
-        "dast_start": ("string", ""), "dast_port": ("string", ""), "fail_on": ("choice", "DO_NOT_USE")}
+        "dast_start": ("string", ""), "dast_port": ("string", ""), "ai_privacy": ("boolean", False),
+        "ai_pentest": ("boolean", False), "fail_on": ("choice", "DO_NOT_USE")}
     assert inputs["target"]["required"] is True
     assert inputs["profile"]["options"] == ["ci", "quick"]
     assert inputs["fail_on"]["options"] == [v.value for v in vet.Verdict]
@@ -117,8 +118,20 @@ def test_the_github_token_reaches_only_the_step_that_runs_scorecard():
 
 
 def test_the_job_times_out_and_runs_once_per_target_at_a_time():
-    assert all(isinstance(job["timeout-minutes"], int) for job in JOBS.values())
+    for job in JOBS.values():
+        limit = job["timeout-minutes"]
+        assert isinstance(limit, int) or "inputs." in limit  # a number, or one the inputs choose
     assert "inputs.target" in WORKFLOW["concurrency"]["group"]
+
+
+def test_the_job_may_run_longer_only_when_a_scan_or_pentest_was_asked_for():
+    # DAST has its own 60 minute budget plus a 5 minute grace, and a pentest's rounds come after it:
+    # a 60 minute job would be cut off in the middle of the scan.
+    limit = next(iter(JOBS.values()))["timeout-minutes"]
+    assert "inputs.dast" in limit and "inputs.ai_pentest" in limit and "60" in limit
+    budget_minutes = (vet.DAST_BUDGET_SECONDS + vet.DAST_BUDGET_GRACE_SECONDS) // 60
+    longer = int(re.search(r"&&\s*(\d+)\s*\|\|", limit).group(1))
+    assert longer > budget_minutes + 25  # the scan, a pentest agent (25 min cap) and the rest of the job
 
 
 def test_the_artifact_and_summary_are_the_report_never_the_cloned_source():
@@ -133,57 +146,89 @@ def test_the_artifact_and_summary_are_the_report_never_the_cloned_source():
 
 def test_the_sandbox_runs_only_when_the_person_starting_the_job_turns_it_on():
     assert step_running('"$VET_PY" sandbox')["if"] == "inputs.sandbox"
-    assert "ci/sandbox.yaml" in step_running('"$VET_PY" run')["run"]
+    assert "--stage sandbox" in step_running('"$VET_PY" run')["run"]
 
 
 def test_the_dast_scan_runs_only_when_the_person_starting_the_job_turns_it_on():
     assert step_running('"$VET_PY" dast')["if"] == "inputs.dast"
-    assert "ci/dast.yaml" in step_running('"$VET_PY" run')["run"]
+    assert "--stage dast" in step_running('"$VET_PY" run')["run"]
 
 
-def test_sandbox_and_dast_together_are_refused_before_anything_runs():
-    # Each adds its own stage by replacing the ci/quick profile's stage list (vet.py's config
-    # layers are not additive for a list value), so stacking both --config files would silently
-    # drop one. Refuse the combination instead of running it wrong.
-    guard = next(s for s in STEPS if "SANDBOX" in s.get("env", {}) and "DAST" in s.get("env", {})
-                and "exit 1" in s.get("run", ""))
-    assert STEPS.index(guard) < STEPS.index(step_running('"$VET_PY" run'))
-    proc = subprocess.run(["bash", "-c", guard["run"]], env={"SANDBOX": "true", "DAST": "true", "PATH": "/usr/bin:/bin"},
-                          capture_output=True, text=True)
-    assert proc.returncode != 0 and proc.stdout.startswith("::error::") and "sandbox" in proc.stdout and "dast" in proc.stdout
-    for sandbox, dast in (("true", "false"), ("false", "true"), ("false", "false")):
-        ok = subprocess.run(["bash", "-c", guard["run"]], env={"SANDBOX": sandbox, "DAST": dast, "PATH": "/usr/bin:/bin"},
-                            capture_output=True, text=True)
-        assert ok.returncode == 0
+def test_each_optional_stage_is_added_only_when_its_input_is_on():
+    script = step_running('"$VET_PY" run')["run"]
+    for flag, var in (("--stage sandbox", "SANDBOX"), ("--stage privacy", "AI_PRIVACY")):
+        [line] = [ln for ln in script.splitlines() if flag in ln]
+        assert f'"${var}" = "true"' in line  # one line each, so one input can never switch on another's stage
+    # the pentest needs the dast stage and the ai-pentest check, and no dast scan unless that was asked for
+    assert 'if [ "$AI_PENTEST" = "true" ]; then' in script and "--enable ai-pentest" in script
+    assert 'if [ "$DAST" != "true" ]; then args+=(--skip dast); fi' in script
+    assert '"$DAST" = "true"' in script and "--stage dast" in script
 
 
-def write_committed_target(tmp_path, monkeypatch, *files: tuple[str, str]) -> Path:
-    monkeypatch.setenv("TOOLS_CONFIG", str(tmp_path / "jq-tools"))
-    monkeypatch.setenv("PATH", f"{tmp_path}:/usr/bin:/bin")
-    (tmp_path / "docker").write_text("#!/bin/sh\n")
-    (tmp_path / "docker").chmod(0o755)
-    src = tmp_path / "target"
-    src.mkdir()
-    for name, text in files:
-        (src / name).write_text(text)
-    git = ["git", "-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false", "-C", str(src)]
-    subprocess.run([*git, "init", "-q"], check=True)
-    subprocess.run([*git, "add", "-A"], check=True)
-    subprocess.run([*git, "commit", "-qm", "x"], check=True)
-    return src
+def test_sandbox_and_dast_can_be_turned_on_in_the_same_run():
+    inputs = WORKFLOW[True]["workflow_dispatch"]["inputs"]
+    assert "sandbox" in inputs and "dast" in inputs
+    assert not any("cannot run in the same job" in s.get("run", "") for s in STEPS)
 
 
-@pytest.mark.parametrize("profile", ["ci", "quick"])
-def test_the_sandbox_layer_leaves_only_the_sandbox_for_vet_py_sandbox(tmp_path, monkeypatch, capsys, profile):
-    src = write_committed_target(tmp_path, monkeypatch, ("package.json", "{}"))
-    assert vet.main(["run", str(src), "--dry-run", "--json", "--profile", profile, "--config", str(CI / "sandbox.yaml")]) == 0
-    plan = json.loads(capsys.readouterr().out)["plan"]
-    assert [p["check"] for p in plan if p["status"] == "PENDING"] == ["sandbox"]
+# --- the AI checks (Claude Code) ----------------------------------------------------------
 
 
-@pytest.mark.parametrize("profile", ["ci", "quick"])
-def test_the_dast_layer_leaves_only_dast_for_vet_py_dast(tmp_path, monkeypatch, capsys, profile):
-    src = write_committed_target(tmp_path, monkeypatch, ("index.html", "<html></html>"))
-    assert vet.main(["run", str(src), "--dry-run", "--json", "--profile", profile, "--config", str(CI / "dast.yaml")]) == 0
-    plan = json.loads(capsys.readouterr().out)["plan"]
-    assert [p["check"] for p in plan if p["status"] == "PENDING"] == ["dast"]
+def agent_steps() -> list[dict]:
+    return [s for s in STEPS if "run-agent.sh" in s.get("run", "")]
+
+
+def test_two_steps_run_the_agent_each_only_when_its_input_is_on():
+    privacy = step_running("run-agent.sh privacy-audit")
+    pentest = step_running("run-agent.sh ai-pentest")
+    assert privacy["if"] == "inputs.ai_privacy" and pentest["if"] == "inputs.ai_pentest"
+    assert len(agent_steps()) == 2
+
+
+def test_the_claude_credential_reaches_only_the_agent_steps_and_never_the_workflow_or_a_script():
+    ref = re.compile(r"secrets\.CLAUDE_CODE_OAUTH_TOKEN")
+    holders = [s for s in STEPS if any(ref.search(str(v)) for v in (s.get("env") or {}).values())]
+    assert holders == agent_steps()
+    assert not ref.search(json.dumps({k: v for k, v in WORKFLOW.items() if k != "jobs"}))
+    assert not any(ref.search(s.get("run", "")) for s in STEPS)
+    expression = "${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}"  # noqa: S105 - a workflow expression, not a credential
+    assert all(s["env"]["CLAUDE_CODE_OAUTH_TOKEN"] == expression for s in agent_steps())
+
+
+def test_no_other_secret_or_token_is_given_to_an_agent_step():
+    for step in agent_steps():
+        assert set(step["env"]) == {"CLAUDE_CODE_OAUTH_TOKEN", "JQ_VET_RUN", "JQ_SKILLS", "CLAUDE", "PYYAML"}, step["name"]
+        assert "github.token" not in json.dumps(step) and "GITHUB_TOKEN" not in json.dumps(step)
+
+
+def test_claude_code_is_installed_from_the_lockfile_at_one_version_with_scripts_off_then_the_one_script_run_by_hand():
+    install = step_running("npm ci")
+    assert install["if"] == "inputs.ai_privacy || inputs.ai_pentest"
+    script = install["run"]
+    assert "cd jq-skills/jq-vet/ci/claude-code" in script and "npm ci --ignore-scripts" in script
+    assert "node node_modules/@anthropic-ai/claude-code/install.cjs" in script
+    assert "npm install" not in script.replace("npm ci", "") and "curl" not in script and "@latest" not in script
+    pkg = json.loads((CI / "claude-code" / "package.json").read_text())
+    lock = json.loads((CI / "claude-code" / "package-lock.json").read_text())
+    [(name, version)] = pkg["dependencies"].items()
+    assert name == "@anthropic-ai/claude-code" and re.fullmatch(r"\d+\.\d+\.\d+", version)  # exact, no range
+    locked = lock["packages"]
+    assert locked[f"node_modules/{name}"]["version"] == version
+    assert all("integrity" in v for k, v in locked.items() if k)  # every package, platform binaries included
+    assert "npm ci" in WORKFLOW_TEXT and WORKFLOW_TEXT.index("npm ci") < WORKFLOW_TEXT.index("run-agent.sh")
+
+
+def test_the_agent_steps_name_the_pinned_binary_and_the_run_folder_the_workflow_made():
+    for step in agent_steps():
+        assert step["env"]["JQ_VET_RUN"] == "${{ runner.temp }}/vet"
+        assert step["env"]["CLAUDE"] == "${{ github.workspace }}/jq-skills/jq-vet/ci/claude-code/node_modules/.bin/claude"
+
+
+def test_the_agent_steps_come_after_the_run_and_the_scans_and_before_the_report_is_written():
+    order = [s.get("name", "") for s in STEPS]
+    run = STEPS.index(step_running('"$VET_PY" run'))
+    for step in agent_steps():
+        assert STEPS.index(step) > run
+    dast = STEPS.index(step_running('"$VET_PY" dast'))
+    assert STEPS.index(step_running("run-agent.sh ai-pentest")) > dast  # a pentest after the scanners it adds to
+    assert max(STEPS.index(s) for s in agent_steps()) < order.index(next(n for n in order if "job summary" in n))

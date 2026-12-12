@@ -214,8 +214,8 @@ ADR 0008, and `tests/test_ci_workflow.py` fails when the template breaks one.
    target must be an `https://` URL of a repository on github.com, gitlab.com or codeberg.org.
    The inputs are `profile` (`ci`, the default, or `quick`), `fail_on` (default `DO_NOT_USE`),
    `sandbox` (default false) and `sandbox_run`, and `dast` (default false) with `dast_active`,
-   `dast_start` and `dast_port`. `sandbox` and `dast` cannot be combined in one run: start one
-   run for each.
+   `dast_start` and `dast_port`, and `ai_privacy` and `ai_pentest` (both default false). Each
+   optional stage is added with `vet.py run --stage`, so they combine in one run.
 3. Download the report: `gh run download -R <owner>/<name> <run id> -n jq-vet-report`. Read it
    as described under "Read the result".
 
@@ -235,8 +235,30 @@ starts without any more input; for one with neither, give `dast_start` (the comm
 it as a server) and `dast_port`. A target that is not a web app (`is_web_app`), or one that
 never answers, fails the step (the report is still shown and uploaded). It needs no API key and
 no agent: nuclei and ZAP are scanners, and the person who starts the run with `dast` on gives
-the go-ahead. The `ai-pentest` check is not part of this: it needs a model to drive its probe
-rounds, so it runs only through a coding agent (ADR 0014).
+the go-ahead. `dast` runs no model; the AI checks below do.
+
+With `ai_privacy` or `ai_pentest` on, a headless Claude Code runs that agent check on the runner
+(ADR 0015). Set it up once, in the runs repository:
+
+1. On your machine, with Claude Code logged in to your subscription, run `claude setup-token` and
+   copy the token it prints.
+2. `gh secret set CLAUDE_CODE_OAUTH_TOKEN -R <owner>/<name>` and paste it. The job stops with this
+   instruction if the secret is missing.
+
+`ai_privacy` adds the privacy stage: the agent reads the target's code with the `jq-privacy-audit`
+skill and writes `privacy-audit.json`; nothing from the target runs. `ai_pentest` adds the dast stage
+and the `ai-pentest` check (and skips the scan itself unless `dast` is on too): the agent writes
+probe scripts and runs them one round at a time inside the sandbox jail, and a finding counts only
+with a saved evidence file and a replay command (ADR 0014). Turning `ai_pentest` on is your go-ahead
+to run the target's code on the runner. The agent runs under `dontAsk` permission rules that name
+what it may read, write and run (`ci/run-agent.sh`), has no network tool and no general shell, and the
+job summary counts every denied call by tool name. The job is capped at 150 minutes when `dast` or
+`ai_pentest` is on, otherwise 60, and the agent at 25 minutes.
+
+What this does not cover: the token is a long-lived credential tied to your account, held by a process
+that reads hostile text, and an injected agent can still write a wrong report. Prefer a private
+runs repository, and consider putting the secret in a GitHub Environment with a required reviewer.
+The `security-audit` check (Cloudflare's skill, hours long) is not available in CI.
 
 ## Change what runs
 

@@ -27,7 +27,7 @@ on:
         required: false
         default: ""
       dast:
-        description: "Also start the target in the sandbox jail and scan it with nuclei and ZAP (not with sandbox). Turning this on is your go-ahead to run its code on the runner."
+        description: "Also start the target in the sandbox jail and scan it with nuclei and ZAP. Turning this on is your go-ahead to run its code on the runner."
         type: boolean
         default: false
       dast_active:
@@ -44,6 +44,14 @@ on:
         type: string
         required: false
         default: ""
+      ai_privacy:
+        description: "Also have Claude Code audit the target's code for where your data goes. Needs the CLAUDE_CODE_OAUTH_TOKEN secret. It only reads the code; nothing from the target runs."
+        type: boolean
+        default: false
+      ai_pentest:
+        description: "Also have Claude Code pentest the target inside the sandbox jail, a probe round at a time. Needs the CLAUDE_CODE_OAUTH_TOKEN secret. Turning this on is your go-ahead to run the target's code on the runner."
+        type: boolean
+        default: false
       fail_on:
         description: "Fail the job when the verdict is this or worse"
         type: choice
@@ -78,7 +86,8 @@ jobs:
   vet:
     name: vet the target
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    # A DAST scan has its own 60 minute budget (and 5 of grace) and a pentest agent may take 25 more.
+    timeout-minutes: ${{ (inputs.dast || inputs.ai_pentest) && 150 || 60 }}
     permissions:
       contents: read
     steps:
@@ -89,16 +98,6 @@ jobs:
         run: |
           if [[ ! "$TARGET" =~ ^https://(github\.com|gitlab\.com|codeberg\.org)/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+(\.git)?/?$ ]]; then
             echo "::error::target must be https://github.com/<owner>/<name> (or gitlab.com, codeberg.org)"
-            exit 1
-          fi
-
-      - name: Refuse sandbox and dast in the same run
-        env:
-          SANDBOX: ${{ inputs.sandbox }}
-          DAST: ${{ inputs.dast }}
-        run: |
-          if [ "$SANDBOX" = "true" ] && [ "$DAST" = "true" ]; then
-            echo "::error::sandbox and dast cannot run in the same job yet: start one run for each"
             exit 1
           fi
 
@@ -141,15 +140,18 @@ jobs:
           PROFILE: ${{ inputs.profile }}
           SANDBOX: ${{ inputs.sandbox }}
           DAST: ${{ inputs.dast }}
+          AI_PRIVACY: ${{ inputs.ai_privacy }}
+          AI_PENTEST: ${{ inputs.ai_pentest }}
           # vet.py hands a token a check declares to that check only: here, scorecard.
           GITHUB_TOKEN: ${{ github.token }}
         run: |
           args=(--profile "$PROFILE" --out "$RUNNER_TEMP/vet")
-          if [ "$SANDBOX" = "true" ]; then
-            args+=(--config jq-skills/jq-vet/ci/sandbox.yaml)
-          fi
-          if [ "$DAST" = "true" ]; then
-            args+=(--config jq-skills/jq-vet/ci/dast.yaml)
+          if [ "$SANDBOX" = "true" ]; then args+=(--stage sandbox); fi
+          if [ "$DAST" = "true" ]; then args+=(--stage dast); fi
+          if [ "$AI_PRIVACY" = "true" ]; then args+=(--stage privacy); fi
+          if [ "$AI_PENTEST" = "true" ]; then
+            args+=(--stage dast --enable ai-pentest)
+            if [ "$DAST" != "true" ]; then args+=(--skip dast); fi
           fi
           uv run --no-project --python 3.12 --with "$PYYAML" python -I "$VET_PY" run "$TARGET" "${args[@]}"
 
@@ -176,6 +178,37 @@ jobs:
           if [ -n "$DAST_START" ]; then args+=(--start "$DAST_START"); fi
           if [ -n "$DAST_PORT" ]; then args+=(--port "$DAST_PORT"); fi
           uv run --no-project --python 3.12 --with "$PYYAML" python -I "$VET_PY" dast "$RUNNER_TEMP/vet" "${args[@]}"
+
+      - name: Install Claude Code at the pinned version
+        if: inputs.ai_privacy || inputs.ai_pentest
+        run: |
+          set -euo pipefail
+          cd jq-skills/jq-vet/ci/claude-code
+          # From the lockfile, which holds an integrity hash for the package and each platform
+          # binary. Scripts stay off; the one the package needs links the binary in, so run by hand.
+          npm ci --ignore-scripts --no-audit --no-fund
+          node node_modules/@anthropic-ai/claude-code/install.cjs
+          ./node_modules/.bin/claude --version
+
+      - name: AI privacy audit (Claude Code reads the code, runs nothing from it)
+        if: inputs.ai_privacy
+        env:
+          CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          JQ_VET_RUN: ${{ runner.temp }}/vet
+          JQ_SKILLS: ${{ github.workspace }}/jq-skills
+          CLAUDE: ${{ github.workspace }}/jq-skills/jq-vet/ci/claude-code/node_modules/.bin/claude
+          PYYAML: ${{ env.PYYAML }}
+        run: bash jq-skills/jq-vet/ci/run-agent.sh privacy-audit
+
+      - name: AI pentest (Claude Code probes the target inside the sandbox jail)
+        if: inputs.ai_pentest
+        env:
+          CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          JQ_VET_RUN: ${{ runner.temp }}/vet
+          JQ_SKILLS: ${{ github.workspace }}/jq-skills
+          CLAUDE: ${{ github.workspace }}/jq-skills/jq-vet/ci/claude-code/node_modules/.bin/claude
+          PYYAML: ${{ env.PYYAML }}
+        run: bash jq-skills/jq-vet/ci/run-agent.sh ai-pentest
 
       - name: Show the report as the job summary
         if: always()
