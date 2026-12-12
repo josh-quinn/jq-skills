@@ -18,6 +18,11 @@ on:
         type: choice
         options: [ci, quick]
         default: ci
+      only:
+        description: "Run only these check IDs, comma-separated (empty: all checks in profile; e.g. dast or sandbox)"
+        type: string
+        required: false
+        default: ""
       sandbox:
         description: "Also install and run the target in the Docker sandbox. Turning this on is your go-ahead to run its code on the runner."
         type: boolean
@@ -176,6 +181,7 @@ jobs:
         env:
           TARGET: ${{ inputs.target }}
           PROFILE: ${{ inputs.profile }}
+          ONLY: ${{ inputs.only }}
           SANDBOX: ${{ inputs.sandbox }}
           DAST: ${{ inputs.dast }}
           AI_PRIVACY: ${{ inputs.ai_privacy }}
@@ -184,6 +190,7 @@ jobs:
           GITHUB_TOKEN: ${{ github.token }}
         run: |
           args=(--profile "$PROFILE" --out "$RUNNER_TEMP/vet")
+          if [ -n "$ONLY" ]; then args+=(--only "$ONLY"); fi
           if [ "$SANDBOX" = "true" ]; then args+=(--stage sandbox); fi
           if [ "$DAST" = "true" ]; then args+=(--stage dast); fi
           if [ "$AI_PRIVACY" = "true" ]; then args+=(--stage privacy); fi

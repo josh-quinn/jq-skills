@@ -30,8 +30,8 @@ def test_only_a_person_can_start_it():
     assert list(WORKFLOW[True]) == ["workflow_dispatch"]  # YAML reads the key `on` as true
     inputs = WORKFLOW[True]["workflow_dispatch"]["inputs"]
     assert {k: (v["type"], v.get("default")) for k, v in inputs.items()} == {
-        "target": ("string", None), "profile": ("choice", "ci"), "sandbox": ("boolean", False),
-        "sandbox_install": ("string", ""),
+        "target": ("string", None), "profile": ("choice", "ci"), "only": ("string", ""),
+        "sandbox": ("boolean", False), "sandbox_install": ("string", ""),
         "sandbox_run": ("string", ""), "sandbox_timeout": ("string", ""),
         "dast": ("boolean", False), "dast_active": ("boolean", False),
         "dast_start": ("string", ""), "dast_port": ("string", ""),
@@ -346,6 +346,35 @@ def test_each_optional_stage_is_added_only_when_its_input_is_on():
     assert 'if [ "$AI_PENTEST" = "true" ]; then' in script and "--enable ai-pentest" in script
     assert 'if [ "$DAST" != "true" ]; then args+=(--skip dast); fi' in script
     assert '"$DAST" = "true"' in script and "--stage dast" in script
+
+
+def test_the_static_step_forwards_only_when_set_under_strict_bash(tmp_path):
+    static = step_running('"$VET_PY" run')
+    assert static["env"]["ONLY"] == "${{ inputs.only }}"
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    uv = bindir / "uv"
+    uv.write_text('#!/bin/sh\nprintf "%s\\n" "$@"\n', encoding="utf-8")
+    uv.chmod(0o755)
+    base = {
+        "PATH": f"{bindir}:/usr/bin:/bin", "RUNNER_TEMP": str(tmp_path),
+        "VET_PY": "vet.py", "PYYAML": "pyyaml==6.0.3",
+        "TARGET": "https://github.com/org/repo", "PROFILE": "ci", "ONLY": "",
+        "SANDBOX": "false", "DAST": "false", "AI_PRIVACY": "false", "AI_PENTEST": "false",
+        "GITHUB_TOKEN": "tok",
+    }
+    empty = subprocess.run(["bash", "-euo", "pipefail", "-c", static["run"]],
+                           env=base, capture_output=True, text=True, check=True)
+    assert empty.stdout.splitlines()[9:] == [
+        "run", "https://github.com/org/repo", "--profile", "ci", "--out", f"{tmp_path}/vet",
+    ]
+    only_dast = subprocess.run(["bash", "-euo", "pipefail", "-c", static["run"]], env={
+        **base, "ONLY": "dast", "DAST": "true",
+    }, capture_output=True, text=True, check=True)
+    assert only_dast.stdout.splitlines()[9:] == [
+        "run", "https://github.com/org/repo", "--profile", "ci", "--out", f"{tmp_path}/vet",
+        "--only", "dast", "--stage", "dast",
+    ]
 
 
 def test_sandbox_and_dast_can_be_turned_on_in_the_same_run():
