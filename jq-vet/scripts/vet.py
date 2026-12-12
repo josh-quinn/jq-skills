@@ -1621,7 +1621,8 @@ def dast_canaries(sandbox: dict) -> list[dict]:
     return list(seen.values())
 
 
-def dast_report(summary: dict, target: Target, templates: Path, active: bool) -> str:
+def dast_report(summary: dict, target: Target, templates: Path, active: bool,
+                logs: Mapping[str, str] | None = None) -> str:
     """The dast check's report for people: what started, what scanned, what was found, what the
     target sent out while it was scanned, and what the scan could not cover. A high alert with
     request/response evidence names the raw/ file that holds it."""
@@ -1659,6 +1660,13 @@ def dast_report(summary: dict, target: Target, templates: Path, active: bool) ->
         lines.append("None. No request carried a canary or the marker out of the jail.")
     lines += ["", "## Coverage gaps", ""]
     lines += [f"- {gap}" for gap in summary["coverage_gaps"]] or ["None: the scan covered what it ran."]
+    if summary.get("error") and logs:
+        shown = [(name, text.strip()) for name, text in logs.items()
+                 if isinstance(text, str) and text.strip() and text.strip() != "(no log)"]
+        if shown:
+            lines += ["", "## Target logs", ""]
+            for name, text in shown:
+                lines += [f"### `{name}`", "", "```text", text, "```"]
     lines.append("")
     return "\n".join(lines)
 
@@ -1991,6 +1999,7 @@ def cmd_sandbox(args) -> int:
     binary = (doc.get("release") or {}).get("linux_binary")
     what = ["--binary", binary] if binary else ["--target", doc["source"]]
     prepared = sandbox_py("prepare", "--work", str(out / "sandbox"), *what, "--mode", "registries",
+                          *(["--install", args.install] if getattr(args, "install", None) else []),
                           *(["--run", "\n".join(args.run)] if args.run else []),
                           *(["--profile", args.profile] if args.profile else []))
     if prepared.returncode:
@@ -1998,7 +2007,7 @@ def cmd_sandbox(args) -> int:
     box = Path(json.loads(prepared.stdout)["sandbox"])
     try:
         ran = sandbox_py("run", str(box))
-        print(tail(ran.stdout + ran.stderr), file=sys.stderr)
+        print_sandbox_output(ran)
         summary = box / "sandbox-summary.json"
         if not summary.is_file():
             raise SandboxError(f"sandbox.py run wrote no sandbox-summary.json in {box} (exit {ran.returncode})")
@@ -2030,6 +2039,39 @@ def web_target(args, doc: dict, cfg: Config, binary: str | None) -> tuple[list[s
     else:
         what = ["--binary", binary] if binary else ["--target", doc["source"]]
     return what, compose, dockerfile
+
+
+DAST_LOG_FILES = frozenset({"target.log", "install.log", "build.log", "proxy.log", "scanner.log", "dind.log"})
+
+
+def print_sandbox_output(ran: subprocess.CompletedProcess) -> None:
+    """Print tails of sandbox stdout and stderr separately so container-down stderr never eclipses the report."""
+    for stream in (ran.stdout, ran.stderr):
+        text = tail(stream)
+        if text:
+            print(text, file=sys.stderr)
+
+
+def copy_dast_logs(box: Path, raw_dir: Path) -> None:
+    """Copy sandbox-report.md and non-empty container logs into raw/ before `clean` removes the box."""
+    report = box / "sandbox-report.md"
+    if not report.is_symlink() and report.is_file():
+        shutil.copy(report, raw_dir / "dast-sandbox-report.md")
+    logs_dir = box / "logs"
+    if not logs_dir.is_dir():
+        return
+    kept = [
+        entry for entry in sorted(logs_dir.iterdir())
+        if not entry.is_symlink() and entry.is_file()
+        and (entry.name in DAST_LOG_FILES or (entry.name.startswith("compose-") and entry.name.endswith(".log")))
+        and entry.stat().st_size > 0
+    ]
+    if not kept:
+        return
+    dest = raw_dir / "dast-logs"
+    dest.mkdir(exist_ok=True)
+    for entry in kept:
+        shutil.copy(entry, dest / entry.name)
 
 
 def compose_prepare_args(args) -> list[str]:
@@ -2099,13 +2141,14 @@ def cmd_dast(args) -> int:
         (box / "sandbox" / "zap-hook.py").write_text(zap_hook(web["seed_url"]))
     try:
         ran = sandbox_py("run", str(box))
-        print(tail(ran.stdout + ran.stderr), file=sys.stderr)
+        print_sandbox_output(ran)
         sandbox = json.loads((box / "sandbox-summary.json").read_text()) if (box / "sandbox-summary.json").is_file() else {}
         for name in ("nuclei.jsonl", "nuclei.sarif", "zap.json", "zap-plus.json"):
             if (box / "logs" / name).is_file():
                 shutil.copy(box / "logs" / name, out / "raw" / name)
         if (box / "logs" / "auth.log").is_file():
             shutil.copy(box / "logs" / "auth.log", out / "raw" / "dast-auth.log")
+        copy_dast_logs(box, out / "raw")
         # The image a Dockerfile target built is on the sandbox's daemon: scan it before clean
         # removes it.
         built = settings.get("built_image")
@@ -2166,7 +2209,9 @@ def cmd_dast(args) -> int:
     target = Target(spec=doc["target"], src=Path(doc["source"]), sha=doc["sha"], repo=doc["repo"],
                     tag=(doc.get("release") or {}).get("tag"))
     (out / "raw" / check.output).write_text(json.dumps(summary, indent=2) + "\n")
-    (out / "raw" / check.report).write_text(dast_report(summary, target, templates, args.active))
+    (out / "raw" / check.report).write_text(
+        dast_report(summary, target, templates, args.active, logs=sandbox.get("logs"))
+    )
     code = cmd_finish(args)
     status = next(r["status"] for r in read_run(out)["results"] if r["check"] == DAST_CHECK)
     return EXIT_SANDBOX_ERROR if status == Status.ERROR.value else code
@@ -2389,6 +2434,8 @@ def main(argv: list[str] | None = None) -> int:
     box = sub.add_parser("sandbox", help="run a run's pending sandbox check without an agent (this is the go-ahead "
                                          "to run the target's code in Docker), then finish the run")
     box.add_argument("out", help="the folder a run wrote (holds results.json)")
+    box.add_argument("--install", metavar="CMD",
+                     help="override the install command run in the sandbox (default: inferred by language)")
     box.add_argument("--run", action="append", default=[], metavar="CMD",
                      help="a command to run in the sandbox after the install (repeatable; default: install only)")
     box.add_argument("--profile", choices=("work", "personal"), help="privacy profile for grading the hosts")

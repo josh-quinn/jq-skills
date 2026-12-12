@@ -617,6 +617,9 @@ def sanitize(source: Path, compose_file: Path, box: Path, project: str, jail_net
         if problems := host_problems(doc, roots, strip_host_mounts=strip_host_mounts, dind=dind):
             raise ComposeError("the target's compose file is refused: " + "; ".join(problems))
         effective_env = dict(container_env or {})
+        no_proxy = ",".join(["localhost", "127.0.0.1", "::1", *sorted(services(doc)), *(["dind"] if dind else [])])
+        effective_env["NO_PROXY"] = no_proxy
+        effective_env["no_proxy"] = no_proxy
         if dind:
             effective_env["DOCKER_HOST"] = "tcp://dind:2375"
         (box / TARGET_FILE).write_text(

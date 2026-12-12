@@ -31,6 +31,7 @@ def test_only_a_person_can_start_it():
     inputs = WORKFLOW[True]["workflow_dispatch"]["inputs"]
     assert {k: (v["type"], v.get("default")) for k, v in inputs.items()} == {
         "target": ("string", None), "profile": ("choice", "ci"), "sandbox": ("boolean", False),
+        "sandbox_install": ("string", ""),
         "sandbox_run": ("string", ""), "dast": ("boolean", False), "dast_active": ("boolean", False),
         "dast_start": ("string", ""), "dast_port": ("string", ""),
         "dast_env": ("string", ""), "dast_compose_profile": ("string", ""), "dast_service": ("string", ""),
@@ -191,6 +192,7 @@ def test_the_artifact_and_summary_are_the_report_never_the_cloned_source():
     assert uploads["jq-vet-dynamic"]["with"]["path"] == "${{ runner.temp }}/stage/raw"
     dyn_stage = next(s["run"] for s in JOBS["dynamic"]["steps"] if "Stage dynamic" in s.get("name", ""))
     for item in ("sandbox-summary.json", "sandbox-report.md", "dast-summary.json", "dast-report.md",
+                 "dast-sandbox-report.md", "dast-logs",
                  "dast-auth.log", "nuclei.jsonl", "nuclei.sarif", "zap.json", "zap-plus.json",
                  "trivy-image.sarif", "zap-evidence"):
         assert item in dyn_stage
@@ -245,7 +247,35 @@ def test_the_sandbox_runs_only_when_the_person_starting_the_job_turns_it_on():
     box = step_running('"$VET_PY" sandbox', dyn_steps)
     assert box["if"] == "inputs.sandbox"
     assert dyn_steps.index(step_running('"$VET_PY" hydrate', dyn_steps)) < dyn_steps.index(box)
+    assert box["env"] == {
+        "SANDBOX_INSTALL": "${{ inputs.sandbox_install }}",
+        "SANDBOX_RUN": "${{ inputs.sandbox_run }}",
+    }
+    assert "--install" in box["run"]
     assert "--stage sandbox" in step_running('"$VET_PY" run')["run"]
+
+
+def test_the_sandbox_step_forwards_install_and_run_under_strict_bash(tmp_path):
+    box = step_running('"$VET_PY" sandbox', JOBS["dynamic"]["steps"])
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    uv = bindir / "uv"
+    uv.write_text('#!/bin/sh\nprintf "%s\\n" "$@"\n', encoding="utf-8")
+    uv.chmod(0o755)
+    base = {"PATH": f"{bindir}:/usr/bin:/bin", "RUNNER_TEMP": str(tmp_path),
+            "VET_PY": "vet.py", "PYYAML": "pyyaml==6.0.3",
+            "SANDBOX_INSTALL": "", "SANDBOX_RUN": ""}
+    empty = subprocess.run(["bash", "-euo", "pipefail", "-c", box["run"]],
+                           env=base, capture_output=True, text=True, check=True)
+    assert empty.stdout.splitlines()[9:] == ["sandbox", f"{tmp_path}/vet", "--profile", "work"]
+
+    full = subprocess.run(["bash", "-euo", "pipefail", "-c", box["run"]], env={
+        **base, "SANDBOX_INSTALL": "go build ./cmd/api", "SANDBOX_RUN": "api --version\napi --help\n",
+    }, capture_output=True, text=True, check=True)
+    assert full.stdout.splitlines()[9:] == [
+        "sandbox", f"{tmp_path}/vet", "--profile", "work",
+        "--install", "go build ./cmd/api", "--run", "api --version", "--run", "api --help",
+    ]
 
 
 def test_the_dast_scan_runs_only_when_the_person_starting_the_job_turns_it_on():

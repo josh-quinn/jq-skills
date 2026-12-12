@@ -145,6 +145,7 @@ def test_prepare_plants_canaries_and_writes_compose(tmp_path):
     assert canaries["env:SLACK_BOT_TOKEN"].startswith("xoxb-")
     env = (box / "sandbox/target.env").read_text()
     assert "HTTPS_PROXY=http://proxy:8080" in env and canaries["env:OPENAI_API_KEY"] in env
+    assert "NO_PROXY=localhost,127.0.0.1,::1\n" in env and "no_proxy=localhost,127.0.0.1,::1\n" in env
     compose = (box / "compose.yaml").read_text()
     assert "internal: true" in compose and re.search(r"\bregistry\.npmjs\.org\b", compose)
     assert str(tmp_path / "tool") in compose
@@ -791,8 +792,10 @@ def run_probe(tmp_path, monkeypatch, curl: str | None, wget: str | None) -> str:
     ("printf 200", None, "200"),   # curl answered: the status must reach the wait loop
     ("printf 000", None, "000"),   # curl could not connect: still printed, so it is not silence
     (None, "exit 0", "200"),       # no curl: wget succeeded
+    (None, "printf '  HTTP/1.1 401 Unauthorized\\n' >&2; exit 1", "401"),  # no curl: wget got HTTP 401
+    (None, "printf '  HTTP/1.1 404 Not Found\\n' >&2; exit 1", "404"),     # no curl: wget got HTTP 404
     (None, "exit 1", "000"),       # no curl, wget failed
-], ids=["curl-ok", "curl-no-connection", "wget-ok", "wget-fails"])
+], ids=["curl-ok", "curl-no-connection", "wget-ok", "wget-401", "wget-404", "wget-fails"])
 def test_the_probe_always_prints_the_status(tmp_path, monkeypatch, curl, wget, status):
     """A probe that prints nothing reads as no answer, whatever the scanner image has."""
     assert run_probe(tmp_path, monkeypatch, curl, wget) == status

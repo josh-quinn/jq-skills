@@ -1321,6 +1321,40 @@ def test_vet_dast_a_target_that_never_answered_is_an_error_not_a_pass(tmp_path, 
     assert [c[0] for c in fake_sandbox()] == ["prepare", "run", "clean"]
 
 
+def test_vet_dast_preserves_container_logs_and_prints_stdout_and_stderr(
+        tmp_path, src, isolated, fake_sandbox, fake_templates, fake_nuclei, capsys):
+    out = pending_dast_run(tmp_path, src, isolated)
+    fake_sandbox(
+        web_summary(logs={"install.log": "(no log)", "compose-platform.log": "FATAL: database crashed\npanic: boom"}),
+        scanner_log="", run_exit=vet.EXIT_TARGET_DID_NOT_ANSWER,
+    )
+    outside = tmp_path / "secret.txt"
+    outside.write_text("do-not-copy")
+    inject = (
+        '    (box / "logs" / "compose-platform.log").write_text("FATAL: database crashed\\npanic: boom")\n'
+        '    (box / "logs" / "proxy.log").write_text("proxy ready")\n'
+        '    (box / "logs" / "install.log").write_text("")\n'
+        f'    (box / "logs" / "secret.log").symlink_to(pathlib.Path({str(outside)!r}))\n'
+        '    print("# Sandbox run summary line")\n'
+        '    for i in range(25): print(f"Container stopping {i}", file=sys.stderr)\n'
+    )
+    script_text = vet.SANDBOX_SCRIPT.read_text()
+    vet.SANDBOX_SCRIPT.write_text(script_text.replace('    sys.exit(', inject + '    sys.exit('))
+    assert vet.main(["dast", str(out), "--start", "true", "--port", "8000"]) == vet.EXIT_SANDBOX_ERROR
+    err = capsys.readouterr().err
+    assert "# Sandbox run summary line" in err
+    assert "Container stopping 24" in err
+    assert (out / "raw/dast-sandbox-report.md").read_text() == "# Sandbox run"
+    assert (out / "raw/dast-logs/compose-platform.log").read_text() == "FATAL: database crashed\npanic: boom"
+    assert (out / "raw/dast-logs/proxy.log").read_text() == "proxy ready"
+    assert not (out / "raw/dast-logs/install.log").exists()
+    assert not (out / "raw/dast-logs/secret.log").exists()
+    report = (out / "raw/dast-report.md").read_text()
+    assert "## Target logs" in report
+    assert "compose-platform.log" in report and "FATAL: database crashed" in report
+    assert "install.log" not in report
+
+
 def test_vet_dast_a_zap_run_stopped_at_the_time_budget_is_a_gap_never_a_pass(
         tmp_path, src, isolated, fake_sandbox, fake_templates, fake_nuclei):
     out = pending_dast_run(tmp_path, src, isolated)
@@ -1756,7 +1790,16 @@ def test_vet_sandbox_installs_only_when_no_command_is_given(tmp_path, src, isola
     out = pending_sandbox_run(tmp_path, src, isolated)
     fake_sandbox(SANDBOX_CLEAN)
     assert vet.main(["sandbox", str(out)]) == 0
-    assert "--run" not in fake_sandbox()[0]
+    prepare = fake_sandbox()[0]
+    assert "--run" not in prepare and "--install" not in prepare
+
+
+def test_vet_sandbox_forwards_custom_install_command(tmp_path, src, isolated, fake_sandbox):
+    out = pending_sandbox_run(tmp_path, src, isolated)
+    fake_sandbox(SANDBOX_CLEAN)
+    assert vet.main(["sandbox", str(out), "--install", "go build ./cmd/api"]) == 0
+    prepare = fake_sandbox()[0]
+    assert prepare[prepare.index("--install") + 1] == "go build ./cmd/api"
 
 
 @pytest.mark.parametrize("fail_on", [[], ["--fail-on", "CANT_TELL"]])

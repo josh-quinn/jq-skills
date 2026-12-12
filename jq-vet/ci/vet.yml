@@ -22,6 +22,11 @@ on:
         description: "Also install and run the target in the Docker sandbox. Turning this on is your go-ahead to run its code on the runner."
         type: boolean
         default: false
+      sandbox_install:
+        description: "Override the install/build command run inside the sandbox (empty: inferred from language)"
+        type: string
+        required: false
+        default: ""
       sandbox_run:
         description: "Commands to run in the sandbox after the install, one per line (empty: install only)"
         type: string
@@ -243,9 +248,11 @@ jobs:
       - name: Run the target in the Docker sandbox
         if: inputs.sandbox
         env:
+          SANDBOX_INSTALL: ${{ inputs.sandbox_install }}
           SANDBOX_RUN: ${{ inputs.sandbox_run }}
         run: |
           runs=()
+          if [ -n "$SANDBOX_INSTALL" ]; then runs+=(--install "$SANDBOX_INSTALL"); fi
           while IFS= read -r cmd; do
             if [ -n "$cmd" ]; then runs+=(--run "$cmd"); fi
           done <<< "$SANDBOX_RUN"
@@ -294,7 +301,7 @@ jobs:
           stage="$RUNNER_TEMP/stage/raw"
           rm -rf "$stage"
           mkdir -p "$stage"
-          for item in sandbox-summary.json sandbox-report.md dast-summary.json dast-report.md dast-auth.log nuclei.jsonl nuclei.sarif zap.json zap-plus.json trivy-image.sarif zap-evidence; do
+          for item in sandbox-summary.json sandbox-report.md dast-summary.json dast-report.md dast-sandbox-report.md dast-logs dast-auth.log nuclei.jsonl nuclei.sarif zap.json zap-plus.json trivy-image.sarif zap-evidence; do
             if [ -e "$RUNNER_TEMP/vet/raw/$item" ]; then cp -R "$RUNNER_TEMP/vet/raw/$item" "$stage/"; fi
           done
 

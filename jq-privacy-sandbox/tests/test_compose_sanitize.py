@@ -598,6 +598,8 @@ def test_loopforge_compose_with_dind_strips_docker_sock_and_injects_docker_host(
     override_text = (box / c.OVERRIDE_FILE).read_text()
     assert 'DOCKER_HOST: "tcp://dind:2375"' in override_text
     assert "/var/run/docker.sock" not in override_text
+    assert 'NO_PROXY: "localhost,127.0.0.1,::1,artifact-migration,mysql,platform,dind"' in override_text
+    assert 'no_proxy: "localhost,127.0.0.1,::1,artifact-migration,mysql,platform,dind"' in override_text
 
 
 def test_sanitize_explicit_extra_env_skips_synthesis_and_passes_through(tmp_path, monkeypatch):
@@ -615,3 +617,6 @@ def test_sanitize_explicit_extra_env_skips_synthesis_and_passes_through(tmp_path
     assert "LOOPFORGE_DB_PASSWORD" not in res["synthesized_vars"]
     target_doc = yaml.safe_load((box / c.TARGET_FILE).read_text())
     assert target_doc["services"]["mysql"]["environment"]["MYSQL_ROOT_PASSWORD"] == "explicit-password"  # noqa: S105
+    override_text = (box / c.OVERRIDE_FILE).read_text()
+    assert 'NO_PROXY: "localhost,127.0.0.1,::1,artifact-migration,mysql,platform"' in override_text
+    assert 'no_proxy: "localhost,127.0.0.1,::1,artifact-migration,mysql,platform"' in override_text
