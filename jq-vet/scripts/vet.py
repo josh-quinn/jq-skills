@@ -15,6 +15,7 @@ from __future__ import annotations
 import argparse
 import fnmatch
 import hashlib
+import inspect
 import io
 import json
 import os
@@ -1137,7 +1138,93 @@ def nuclei_tags(active: bool) -> tuple[tuple[str, ...], tuple[str, ...]]:
     return (NUCLEI_SAFE_TAGS + (NUCLEI_ACTIVE_TAGS if active else ()), NUCLEI_EXCLUDED_TAGS)
 
 
-def dast_scan(seed_url: str, marker: str, active: bool, budget: int = DAST_BUDGET_SECONDS) -> str:
+def parse_auth_headers(text: str) -> list[tuple[str, str]]:
+    """Parse `Name: Value` header lines from an auth script's stdout; reject invalid names or CR/LF."""
+    headers: list[tuple[str, str]] = []
+    for lineno, line in enumerate(text.split("\n"), start=1):
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        if ":" not in line:
+            raise ValueError(f"auth header line {lineno}: missing ':'")
+        raw_name, raw_value = line.split(":", 1)
+        name = raw_name.strip()
+        if "\r" in raw_name or not re.fullmatch(r"[A-Za-z0-9-]+", name):
+            raise ValueError(f"auth header line {lineno}: invalid header name {name!r}")
+        if "\r" in raw_value or "\n" in raw_value:
+            raise ValueError(f"auth header line {lineno} ({name}): CR/LF not allowed in value")
+        headers.append((name, raw_value.strip()))
+    return headers
+
+
+def zap_auth_properties(headers: list[tuple[str, str]], start_index: int = 1) -> str:
+    """Emit Java .properties entries for ZAP -configfile so replacer injects each auth header.
+    Starts at index 1 by default so replacer.full_list(0) (X-Sandbox-Marker) is never overwritten."""
+    def esc(val: str) -> str:
+        out = val.replace("\\", "\\\\").replace("=", "\\=").replace(":", "\\:")
+        if out.startswith(" "):
+            out = "\\" + out
+        return out
+
+    lines: list[str] = []
+    for idx, (name, value) in enumerate(headers, start=start_index):
+        prefix = f"replacer.full_list({idx})"
+        lines.extend([
+            f"{prefix}.description=dast-auth-{idx}",
+            f"{prefix}.enabled=true",
+            f"{prefix}.matchtype=REQ_HEADER",
+            f"{prefix}.matchstr={esc(name)}",
+            f"{prefix}.regex=false",
+            f"{prefix}.replacement={esc(value)}",
+        ])
+    return "\n".join(lines) + ("\n" if lines else "")
+
+
+def dast_auth_prep_script() -> str:
+    """Self-contained Python 3 script run inside the DAST scanner container to convert
+    /logs/auth-headers.txt into nuclei (-H flags JSON) and ZAP (-configfile properties) inputs,
+    printing only header names so secrets never reach scanner.log."""
+    return f"""\
+from __future__ import annotations
+
+import json
+import re
+import sys
+from pathlib import Path
+
+
+{inspect.getsource(parse_auth_headers)}
+
+{inspect.getsource(zap_auth_properties)}
+
+def main() -> int:
+    src = Path(sys.argv[1])
+    nuclei_out = Path(sys.argv[2])
+    zap_out = Path(sys.argv[3])
+    text = src.read_bytes().decode("utf-8", errors="replace") if src.is_file() else ""
+    try:
+        headers = parse_auth_headers(text)
+    except ValueError as e:
+        nuclei_out.write_text("[]", encoding="utf-8")
+        zap_out.write_text("", encoding="utf-8")
+        print(f"== auth parse error: {{e}}", file=sys.stderr)
+        print("== auth headers: ")
+        return 1
+    nuclei_args: list[str] = []
+    for name, value in headers:
+        nuclei_args.extend(["-H", f"{{name}}: {{value}}"])
+    nuclei_out.write_text(json.dumps(nuclei_args), encoding="utf-8")
+    zap_out.write_text(zap_auth_properties(headers), encoding="utf-8")
+    print("== auth headers: " + ", ".join(name for name, _ in headers))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+"""
+
+
+def dast_scan(seed_url: str, marker: str, active: bool, budget: int = DAST_BUDGET_SECONDS,
+              has_auth: bool = False) -> str:
     """scan.sh for the DAST scanner container: nuclei first, then ZAP, both against the jail and
     both inside one wall-clock budget. nuclei reads its templates from the read-only mount and
     checks for no updates (the jail has no route out), and sends the marker canary on every
@@ -1154,6 +1241,7 @@ def dast_scan(seed_url: str, marker: str, active: bool, budget: int = DAST_BUDGE
     zap_marker = " ".join(f"-config {ZAP_MARKER_RULE}.{key}={value}" for key, value in (
         ("description", "sandbox-marker"), ("enabled", "true"), ("matchtype", "REQ_HEADER"),
         ("matchstr", MARKER_HEADER), ("regex", "false"), ("replacement", "$marker")))
+    zap_auth_arg = " $zap_auth" if has_auth else ""
     zap = f"""\
 echo "== zap: $url (full scan: spider {ZAP_SPIDER_MINUTES} min, active scan, policy {ZAP_POLICY.name})"
 mkdir -p /zap/wrk
@@ -1164,7 +1252,7 @@ echo "== zap cap ${{cap}}m"
 zap_start=$(date +%s)
 timeout $(( cap * 60 + 120 )) python3 zap-full-scan.py -t "$url" -J zap.json -m {ZAP_SPIDER_MINUTES} -T {ZAP_PASSIVE_MINUTES} -I -j \\
   -c /sandbox/{ZAP_POLICY.name} --hook /sandbox/zap-hook.py \\
-  -z "-silent -Xmx{ZAP_HEAP} {zap_marker} -config scanner.maxScanDurationInMins=$cap"
+  -z "-silent -Xmx{ZAP_HEAP} {zap_marker}{zap_auth_arg} -config scanner.maxScanDurationInMins=$cap"
 """ if active else f"""\
 echo "== zap: $url (baseline: spider {ZAP_SPIDER_MINUTES} min, then passive scan)"
 mkdir -p /zap/wrk
@@ -1172,7 +1260,27 @@ cd /zap
 rem=$(remaining); [ "$rem" -ge 120 ] || rem=120
 zap_start=$(date +%s)
 timeout "$rem" python3 zap-baseline.py -t "$url" -J zap.json -m {ZAP_SPIDER_MINUTES} -T {ZAP_PASSIVE_MINUTES} -I -j \\
-  -z "-silent -Xmx{ZAP_HEAP} {zap_marker}"
+  -z "-silent -Xmx{ZAP_HEAP} {zap_marker}{zap_auth_arg}"
+"""
+    auth_block = f"""\
+TARGET="${{url%/}}"
+MARKER="$marker"
+probe() {{ curl -sS -m 30 -H "{MARKER_HEADER}: $MARKER" "$@"; }}
+timeout 120 sh /sandbox/auth.sh > /logs/auth-headers.txt 2> /logs/auth.log
+echo "== auth exit $?"
+python3 /sandbox/auth-prep.py /logs/auth-headers.txt /tmp/nuclei-headers.json /tmp/zap-auth.conf
+zap_auth=""
+[ -s /tmp/zap-auth.conf ] && zap_auth="-configfile /tmp/zap-auth.conf"
+""" if has_auth else ""
+    nuclei_cmd = f"""\
+timeout "$rem" python3 -c 'import json, pathlib, subprocess, sys
+p = pathlib.Path("/tmp/nuclei-headers.json")
+headers = json.loads(p.read_text()) if p.is_file() else []
+cmd = ["/sandbox/nuclei", "-target", sys.argv[1], "-t", "/templates", "-tags", "{','.join(tags)}", "-etags", "{','.join(excluded)}", "-duc", "-no-color", "-H", f"{MARKER_HEADER}: {{sys.argv[2]}}", "-jle", "/logs/nuclei.jsonl", "-se", "/logs/nuclei.sarif", *headers]
+sys.exit(subprocess.run(cmd).returncode)' "$url" "$marker"
+""" if has_auth else f"""\
+timeout "$rem" /sandbox/nuclei -target "$url" -t /templates -tags {','.join(tags)} -etags {','.join(excluded)} \\
+  -duc -no-color -H "{MARKER_HEADER}: $marker" -jle /logs/nuclei.jsonl -se /logs/nuclei.sarif
 """
     return f"""\
 # Written by jq-vet dast: nuclei, then ZAP ({"active" if active else "baseline"}), against the jailed target.
@@ -1181,11 +1289,9 @@ marker={shlex.quote(marker)}
 url={shlex.quote(seed_url)}
 deadline=$(( $(date +%s) + {budget} ))
 remaining() {{ echo $(( deadline - $(date +%s) )); }}
-echo "== nuclei: $url (tags {','.join(tags)}; excluded {','.join(excluded)})"
+{auth_block}echo "== nuclei: $url (tags {','.join(tags)}; excluded {','.join(excluded)})"
 rem=$(remaining); [ "$rem" -ge 30 ] || rem=30
-timeout "$rem" /sandbox/nuclei -target "$url" -t /templates -tags {','.join(tags)} -etags {','.join(excluded)} \\
-  -duc -no-color -H "{MARKER_HEADER}: $marker" -jle /logs/nuclei.jsonl -se /logs/nuclei.sarif
-echo "== nuclei exit $?"
+{nuclei_cmd}echo "== nuclei exit $?"
 {zap}code=$?
 echo "== zap ran $(( $(date +%s) - zap_start ))s"
 cp /zap/wrk/zap.json /logs/zap.json 2>/dev/null
@@ -1454,6 +1560,26 @@ def zap_budget_gap(log: str) -> str | None:
     return ("the ZAP active scan was stopped at the run's wall-clock cap"
             + (f" after {ran.group(1)}s" if ran else "")
             + " (exceeded max scan time); the findings it wrote before that are kept")
+
+
+AUTH_EXIT = re.compile(r"^== auth exit (\d+)$", re.MULTILINE)
+AUTH_HEADERS = re.compile(r"^== auth headers:(.*)$", re.MULTILINE)
+
+
+def auth_gap(scanner_text: str, has_auth: bool) -> str | None:
+    """The coverage gap when --auth-script failed or produced no valid headers, else None."""
+    if not has_auth:
+        return None
+    exit_m = AUTH_EXIT.search(scanner_text)
+    if not exit_m:
+        return "auth script did not finish (missing exit code); endpoints behind auth were scanned unauthenticated"
+    code = int(exit_m.group(1))
+    if code:
+        return f"auth script failed (exit {code}); endpoints behind auth were scanned unauthenticated"
+    headers_m = AUTH_HEADERS.search(scanner_text)
+    if not headers_m or not headers_m.group(1).strip():
+        return "auth script produced no valid HTTP headers; endpoints behind auth were scanned unauthenticated"
+    return None
 
 
 TRIVY_IMAGE_SARIF = "trivy-image.sarif"
@@ -1937,6 +2063,14 @@ def cmd_dast(args) -> int:
                           "(run with a profile that has the dast stage)")
     if not SANDBOX_SCRIPT.is_file():
         raise SandboxError(f"{SANDBOX_SCRIPT} not found: jq-privacy-sandbox must sit next to jq-vet")
+    auth_bytes: bytes | None = None
+    if args.auth_script is not None:
+        auth_path = args.auth_script.expanduser()
+        if not auth_path.is_file():
+            raise RunDirError(f"{auth_path}: auth script not found")
+        auth_bytes = auth_path.read_bytes()
+        if len(auth_bytes) > PENTEST_MAX_SCRIPT:
+            raise RunDirError(f"{auth_path}: an auth script is at most {PENTEST_MAX_SCRIPT} bytes")
     cfg = load_config([Path(c) for c in doc["config_files"]])
     check = cfg.checks[DAST_CHECK]
     templates = seed_templates(cfg.data_dir / "vet" / "nuclei-templates" / NUCLEI_TEMPLATES_VERSION)
@@ -1961,7 +2095,11 @@ def cmd_dast(args) -> int:
     # replaces it (the marker is the sandbox's, so it is only known after prepare). --active
     # also gets the pinned policy and the report hook, both data the scanner reads read-only.
     extract_nuclei(NUCLEI_IMAGE, box / "sandbox" / "nuclei")
-    (box / "sandbox" / "scan.sh").write_text(dast_scan(web["seed_url"], marker, args.active))
+    has_auth = auth_bytes is not None
+    if has_auth:
+        (box / "sandbox" / "auth.sh").write_bytes(auth_bytes)
+        (box / "sandbox" / "auth-prep.py").write_text(dast_auth_prep_script(), encoding="utf-8")
+    (box / "sandbox" / "scan.sh").write_text(dast_scan(web["seed_url"], marker, args.active, has_auth=has_auth))
     if args.active:
         shutil.copy(ZAP_POLICY, box / "sandbox" / ZAP_POLICY.name)
         (box / "sandbox" / "zap-hook.py").write_text(zap_hook(web["seed_url"]))
@@ -1972,6 +2110,8 @@ def cmd_dast(args) -> int:
         for name in ("nuclei.jsonl", "nuclei.sarif", "zap.json", "zap-plus.json"):
             if (box / "logs" / name).is_file():
                 shutil.copy(box / "logs" / name, out / "raw" / name)
+        if (box / "logs" / "auth.log").is_file():
+            shutil.copy(box / "logs" / "auth.log", out / "raw" / "dast-auth.log")
         # The image a Dockerfile target built is on the sandbox's daemon: scan it before clean
         # removes it.
         built = settings.get("built_image")
@@ -1987,6 +2127,8 @@ def cmd_dast(args) -> int:
     error, gaps, scanned = dast_outcome(ran.returncode, scanner_text,
                                        {"nuclei": nuclei_output.is_file(), "zap": zap_output.is_file()},
                                        zap_stage="zap-active" if args.active else "zap-baseline")
+    if (gap := auth_gap(scanner_text, has_auth)):
+        gaps.append(gap)
     stripped_notes = [n for n in ((settings.get("compose") or {}).get("neutralized") or [])
                       if "stripped outside-clone mount" in n]
     if stripped_notes and not args.dind:
@@ -2227,6 +2369,8 @@ def main(argv: list[str] | None = None) -> int:
     dast.add_argument("--active", action="store_true",
                       help="attack as well as probe: vulnerability templates (never fuzz, dos or intrusive ones) and "
                            "ZAP's active scan under the pinned policy that turns off destructive rules")
+    dast.add_argument("--auth-script", type=Path, metavar="FILE",
+                      help="shell script run in the scanner container to log in and print HTTP headers on stdout")
     dast.add_argument("--target-image", metavar="IMAGE",
                       help="run this container image as the target instead of the run's clone (it starts itself)")
     dast.add_argument("--dind", action="store_true",
