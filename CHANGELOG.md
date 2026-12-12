@@ -6,6 +6,12 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Versions follow [SemVer
 
 ### Added
 
+- `jq-vet` CI: the workflow takes `dast` (with `dast_active`, `dast_start`, `dast_port`) and runs
+  `vet.py dast` on the runner's Docker, the same unattended way it already runs `vet.py sandbox`.
+  No API key or agent is needed (nuclei and ZAP are scanners). `ci/dast.yaml` adds the dast
+  stage to the `ci` and `quick` profiles; `sandbox` and `dast` together are refused up front,
+  because each layer replaces those profiles' stage lists and one would silently drop the other.
+  The `ai-pentest` check stays agent-only: it needs a model to drive its rounds.
 - `jq-vet` DAST: a `xss-reflected` fixture app (`jq-vet/tests/fixtures/dast/`) with a real
   server-side reflected XSS, proving ZAP's 40012 (reflected XSS) and 40026 (DOM XSS) rules
   and the active-scan policy work: run for real in the sandbox jail, both fired high with

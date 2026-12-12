@@ -213,7 +213,9 @@ ADR 0008, and `tests/test_ci_workflow.py` fails when the template breaks one.
 2. Start a run: `gh workflow run vet.yml -R <owner>/<name> -f target=<repository URL>`. The
    target must be an `https://` URL of a repository on github.com, gitlab.com or codeberg.org.
    The inputs are `profile` (`ci`, the default, or `quick`), `fail_on` (default `DO_NOT_USE`),
-   `sandbox` (default false) and `sandbox_run`.
+   `sandbox` (default false) and `sandbox_run`, and `dast` (default false) with `dast_active`,
+   `dast_start` and `dast_port`. `sandbox` and `dast` cannot be combined in one run: start one
+   run for each.
 3. Download the report: `gh run download -R <owner>/<name> <run id> -n jq-vet-report`. Read it
    as described under "Read the result".
 
@@ -224,6 +226,17 @@ then runs each line of `sandbox_run` (none means install only) and finishes the 
 sandbox did not run, the step fails (exit 4); the report is still shown and uploaded. No agent
 takes part. The person who starts the run with `sandbox` on gives the go-ahead. Outside CI, the
 sandbox stays an agent check: ask the user before every run, as described under "Agent checks".
+
+With `dast` on, the run adds the dast stage and then runs `vet.py dast <out dir>` on the runner,
+whose Docker the sandbox jail uses: the target starts in the jail and nuclei and ZAP scan it
+(`dast_active` adds ZAP's active scan under the pinned policy and nuclei's vulnerability
+templates; both stay clear of the destructive ones). A target with a Dockerfile or compose file
+starts without any more input; for one with neither, give `dast_start` (the command that starts
+it as a server) and `dast_port`. A target that is not a web app (`is_web_app`), or one that
+never answers, fails the step (the report is still shown and uploaded). It needs no API key and
+no agent: nuclei and ZAP are scanners, and the person who starts the run with `dast` on gives
+the go-ahead. The `ai-pentest` check is not part of this: it needs a model to drive its probe
+rounds, so it runs only through a coding agent (ADR 0014).
 
 ## Change what runs
 
