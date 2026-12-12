@@ -582,6 +582,10 @@ def run(box: Path) -> int:
             started = target_compose(box, settings, "up", "-d", timeout=budget)
             if started:
                 return started
+        # Pre-pull the scanner image under `budget` so a slow pull never times out a 30s readiness probe.
+        pulled = compose(box, "pull", "--policy", "missing", SCANNER, timeout=budget)
+        if pulled:
+            return pulled
         if not wait_for_target(lambda: target_status(box, web["seed_url"]), deadline=web_wait_seconds(settings)):
             return EXIT_TARGET_DID_NOT_ANSWER
         # The scanner's own budget (a DAST scan sets one); the compose default still bounds it.

@@ -830,7 +830,7 @@ def test_a_target_that_never_answered_is_an_error_not_a_pass(tmp_path, monkeypat
     monkeypatch.setattr(sandbox, "wait_for_target", lambda *a, **k: False)
     calls = fake_docker(monkeypatch, up=0)
     assert sandbox.run(box) == sandbox.EXIT_TARGET_DID_NOT_ANSWER
-    assert [c[0] for c in calls] == ["up", "logs", "logs", "logs", "logs", "down"]  # always torn down
+    assert [c[0] for c in calls] == ["up", "pull", "logs", "logs", "logs", "logs", "down"]  # always torn down
     (box / "logs/install.log").write_text("== install: true\n== exit 0\n")
     text = sandbox.format_report(sandbox.summarise(box))
     assert "**The target never answered, so nothing was scanned.**" in text
@@ -843,8 +843,26 @@ def test_a_web_run_waits_for_the_target_then_runs_the_scanner(tmp_path, monkeypa
     monkeypatch.setattr(sandbox, "target_status", lambda b, url: "200")
     calls = fake_docker(monkeypatch, up=0)
     assert sandbox.run(box) == 0
-    assert [c[0] for c in calls] == ["up", "up", "logs", "logs", "logs", "logs", "down"]
-    assert "scanner" in calls[1] and "--exit-code-from" in calls[1]
+    assert [c[0] for c in calls] == ["up", "pull", "up", "logs", "logs", "logs", "logs", "down"]
+    assert calls[1] == ["pull", "--policy", "missing", sandbox.SCANNER]
+    assert "scanner" in calls[2] and "--exit-code-from" in calls[2]
+
+
+def test_web_run_pulls_scanner_before_probing_and_stops_if_pull_fails(tmp_path, monkeypatch):
+    box = prepare_web(tmp_path, "--start", "true", "--port", "8000")
+    events: list[tuple] = []
+
+    def fake(cmd, cwd=None, timeout=None, stdout=None, stderr=None):
+        sub = cmd[cmd.index("compose") + 3:]
+        events.append(("docker", sub, timeout))
+        return sandbox.subprocess.CompletedProcess(cmd, 1 if sub[0] == "pull" else 0)
+
+    monkeypatch.setattr(sandbox.subprocess, "run", fake)
+    monkeypatch.setattr(sandbox, "wait_for_target", lambda *a, **k: events.append(("wait",)) or True)
+    assert sandbox.run(box) == 1
+    assert events[1] == ("docker", ["pull", "--policy", "missing", sandbox.SCANNER], 2 * 120 + 180)
+    assert all(e[0] != "wait" for e in events)
+    assert any(e[0] == "docker" and e[1][0] == "down" for e in events)
 
 
 def test_format_report_recognizes_dast_scanner_exit_lines(tmp_path):
