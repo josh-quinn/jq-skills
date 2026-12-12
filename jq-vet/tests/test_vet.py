@@ -903,7 +903,7 @@ def test_dast_ships_on_as_a_consent_check_in_the_deep_profile(tmp_path, src, iso
     assert (check.enabled, check.consent, check.stage, check.when, check.requires) == (
         True, True, "dast", ("is_web_app",), ("docker",))
     assert check.output == "dast-summary.json" and check.parse == "dast" and check.report == "dast-report.md"
-    assert "vet.py dast {out}" in check.prompt
+    assert "vet.py dast {run}" in check.prompt
 
 
 # --- dast: the nuclei scan -----------------------------------------------------
@@ -1537,7 +1537,7 @@ def test_the_dast_prompt_says_how_to_start_the_target_and_where_the_scan_writes(
     out = tmp_path / "out"
     assert vet.main(["run", str(src), "--out", str(out), "--only", "dast", "--profile", "deep"]) == 0
     report = (out / "report.md").read_text()
-    assert f"vet.py dast {out}/raw" in report
+    assert f"vet.py dast {out} " in report  # the run folder, not its raw/ outputs
     assert "--start" in report and "--port" in report
 
 

@@ -19,8 +19,8 @@ prompt: |
      running, say so and stop.
   2. Work out how the target serves and on which port, from {src} itself (a package.json
      script, manage.py, a Procfile, a server entry point, a Dockerfile, a compose file). Then
-     run `vet.py dast {out} --start "<the command that starts it>" --port <port>`. If the repo
-     has a compose file and you have no start command, run `vet.py dast {out}` without
+     run `vet.py dast {run} --start "<the command that starts it>" --port <port>`. If the repo
+     has a compose file and you have no start command, run `vet.py dast {run}` without
      --start: the sandbox resolves the compose file, refuses anything that names host state
      it cannot put back, puts the rest in the jail and starts the stack (the port comes from
      the compose file when you give none). If it has a Dockerfile instead, the same command

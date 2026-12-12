@@ -99,7 +99,9 @@ ZAP_MARKER_RULE = "replacer.full_list(0)"
 TOOL = "vet"
 # vet: this skill's folder; release: the downloaded assets; binary: the release's Linux x86-64
 # executable, or "none"; python: the interpreter running vet.py, for scripts in {vet}/scripts.
-PLACEHOLDERS = frozenset({"src", "out", "repo", "vet", "release", "binary", "python"})
+# {out} is the run's raw/ folder (where a check writes its output); {run} is the run folder above
+# it, the one `vet.py dast`, `pentest`, `sandbox` and `finish` take.
+PLACEHOLDERS = frozenset({"src", "out", "run", "repo", "vet", "release", "binary", "python"})
 TARGET_FACTS = frozenset({"github_repo", "has_release", "has_release_binary", "has_linux_binary"})
 SKIP_DIRS = (".git", "node_modules")
 ADDITIVE_KEYS = ("suppress", "classify", "check_dirs")
@@ -1797,7 +1799,7 @@ def cmd_run(args) -> int:
     raw.mkdir(parents=True, exist_ok=True)
     started = datetime.now(UTC).isoformat(timespec="seconds")
     target, rel, facts, steps = prepare(out)
-    ctx = {"src": str(target.src), "out": str(raw), "repo": target.repo or "", "vet": str(SKILL_DIR),
+    ctx = {"src": str(target.src), "out": str(raw), "run": str(out), "repo": target.repo or "", "vet": str(SKILL_DIR),
            "release": rel["dir"] if rel else "", "binary": (rel and rel["linux_binary"]) or "none", "python": sys.executable}
     results = []
     for check, skip in steps:
