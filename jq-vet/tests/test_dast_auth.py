@@ -46,9 +46,6 @@ def _fake_nuclei(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(vet, "extract_nuclei", extract)
 
 
-# --- parse_auth_headers -------------------------------------------------------
-
-
 def test_parse_auth_headers_parses_cookies_and_bearer_and_skips_blanks_and_comments():
     raw = "\n# login headers\n\n  Cookie : a=1; b=2  \n  # another comment\nAuthorization: Bearer eyJhbGciOiJIUzI1NiJ9.x.y\n"
     assert vet.parse_auth_headers(raw) == [
@@ -74,9 +71,6 @@ def test_parse_auth_headers_rejects_invalid_names_missing_colon_and_crlf(bad: st
         vet.parse_auth_headers(bad)
 
 
-# --- zap_auth_properties ------------------------------------------------------
-
-
 def test_zap_auth_properties_starts_at_index_1_and_escapes_properties_chars():
     props = vet.zap_auth_properties([
         ("Cookie", "a=1; b=2"),
@@ -95,9 +89,6 @@ def test_zap_auth_properties_starts_at_index_1_and_escapes_properties_chars():
 
 def test_zap_auth_properties_empty_returns_empty_string():
     assert vet.zap_auth_properties([]) == ""
-
-
-# --- dast_auth_prep_script ----------------------------------------------------
 
 
 def test_dast_auth_prep_script_writes_nuclei_and_zap_files_without_logging_secrets(tmp_path: Path):
@@ -153,9 +144,6 @@ def test_dast_auth_prep_script_rejects_malformed_headers_without_leaking_values(
     assert "s$ecret_val" not in proc.stdout and "s$ecret_val" not in proc.stderr
 
 
-# --- dast_scan ----------------------------------------------------------------
-
-
 def test_dast_scan_with_auth_runs_auth_prep_python_nuclei_and_zap_configfile():
     for active in (False, True):
         script = vet.dast_scan("http://target:3000/", "marker-abc", active=active, has_auth=True)
@@ -183,9 +171,6 @@ def test_dast_scan_without_auth_omits_all_auth_steps():
     assert "timeout \"$rem\" /sandbox/nuclei" in script
 
 
-# --- auth_gap -----------------------------------------------------------------
-
-
 def test_auth_gap_grades_auth_outcome():
     assert vet.auth_gap("", has_auth=False) is None
     assert vet.auth_gap("== auth exit 1\n", has_auth=False) is None
@@ -202,9 +187,6 @@ def test_auth_gap_grades_auth_outcome():
 
     gap_missing_headers = vet.auth_gap("== auth exit 0\n", has_auth=True)
     assert gap_missing_headers is not None and "header" in gap_missing_headers.lower()
-
-
-# --- cmd_dast with --auth-script ----------------------------------------------
 
 
 def test_cmd_dast_with_auth_script_stages_files_copies_auth_log_only_and_succeeds(

@@ -20,3 +20,4 @@ becomes "Superseded by NNNN".
 | [0013](0013-build-a-dockerfile-target-on-the-jail-through-a-relaying-proxy.md) | Build a Dockerfile target on the jail, through a proxy that relays allowed hosts | Accepted |
 | [0014](0014-run-the-ai-pentester-through-the-driving-agent-not-strix.md) | Run the AI pentester through the driving agent, not Strix | Accepted |
 | [0015](0015-run-the-ai-checks-in-ci-with-a-headless-claude-code-under-permission-rules.md) | Run the AI checks in CI with a headless Claude Code under permission rules | Accepted |
+| [0016](0016-isolate-ci-secrets-and-generalize-dast-setup.md) | Isolate CI secrets and generalize DAST setup | Accepted |

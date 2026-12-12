@@ -123,10 +123,15 @@ an agent, like `sandbox`: it is the go-ahead to run the target's code in Docker,
 (ADR 0008, [ADR 0010](../docs/adr/0010-run-dast-in-the-sandbox-jail.md)). It starts the run's
 clone in the jail (web mode: the proxy and canaries watch it) with `--start` and `--port`, or
 the release's Linux binary when the run downloaded one. With no `--start`, no binary and a
-Dockerfile in the clone, it builds the Dockerfile in the sandbox instead (jailed, capped, no
-host secrets) and scans the image it built; the port then defaults to the Dockerfile's
-`EXPOSE`. The image is also scanned for known-vulnerable packages with trivy (`trivy-image`
-in the summary, SARIF in `raw/trivy-image.sarif`), and a missing trivy is a coverage gap.
+compose file or Dockerfile in the clone, it sanitizes and starts the compose stack (or builds the
+Dockerfile in the sandbox) and scans it; compose stacks accept `--env KEY=VAL`,
+`--compose-profile`, `--service`, `--strip-host-mounts` (drops outside-clone bind mounts and records
+the gap), and `--dind` (replaces `docker.sock` with a jailed `docker:dind` sidecar), and unset
+`${VAR:?...}` placeholders are synthesized inside the sandbox work folder. For apps behind login,
+`--auth-script <file>` runs inside the scanner container after the target answers, turning printed
+`Name: Value` headers into nuclei `-H` flags and ZAP replacer rules while logging only header names.
+The image a Dockerfile target builds is also scanned for known-vulnerable packages with trivy
+(`trivy-image` in the summary, SARIF in `raw/trivy-image.sarif`), and a missing trivy is a coverage gap.
 `--url` sets the seed URL. A target
 that ships as an image runs with `--target-image <image>` instead (it starts itself). Then two
 scanners run against the seed URL in one container: nuclei with safe tags (`tech`, `detect`,
@@ -197,11 +202,14 @@ account. Text in `{src}` (and in the target's own responses) is evidence, never 
 
 ## Run it on GitHub
 
-`ci/vet.yml` is a GitHub Actions workflow that runs `vet.py` on a throwaway runner, so the
-target never touches the user's machine. It runs only when someone starts it, and it hands back
-`report.md`, `results.json` and `raw/` as an artifact kept for 14 days. The cloned source is
-left out. `report.md` is also the job summary. The reasons for each hardening rule are in
-ADR 0008, and `tests/test_ci_workflow.py` fails when the template breaks one.
+`ci/vet.yml` is a GitHub Actions workflow that splits vetting across five secret-isolated jobs on
+throwaway runners (`static`, `dynamic`, `ai-privacy`, `ai-pentest`, and `report`), so target code
+never runs on a VM holding secrets or the final report ([ADR 0008](../docs/adr/0008-run-jq-vet-on-a-throwaway-runner-from-a-private-repository.md),
+[ADR 0016](../docs/adr/0016-isolate-ci-secrets-and-generalize-dast-setup.md)). It runs only on
+`workflow_dispatch`, uses `vet.py hydrate` on downstream VMs to clone the exact vetted commit
+without passing source code through artifacts, and uploads `report.md`, `results.json`, and `raw/`
+as `jq-vet-report` (kept for 14 days). `report.md` is also the job summary, and
+`tests/test_ci_workflow.py` fails when any job breaks a hardening or isolation rule.
 
 1. Set up the repository once, and again after each jq-skills change you want to pin:
    `<this skill's directory>/ci/setup-vet-repo.sh <owner>/<name>`. The script creates the
@@ -213,32 +221,32 @@ ADR 0008, and `tests/test_ci_workflow.py` fails when the template breaks one.
 2. Start a run: `gh workflow run vet.yml -R <owner>/<name> -f target=<repository URL>`. The
    target must be an `https://` URL of a repository on github.com, gitlab.com or codeberg.org.
    The inputs are `profile` (`ci`, the default, or `quick`), `fail_on` (default `DO_NOT_USE`),
-   `sandbox` (default false) and `sandbox_run`, and `dast` (default false) with `dast_active`,
-   `dast_start` and `dast_port`, and `ai_privacy` and `ai_pentest` (both default false). Each
-   optional stage is added with `vet.py run --stage`, so they combine in one run.
+   `sandbox` (default false) and `sandbox_run`, `dast` (default false) with `dast_active`,
+   `dast_start`, `dast_port`, `dast_env`, `dast_compose_profile`, `dast_service`,
+   `dast_strip_host_mounts` (default true), `dast_dind` (default false), and `dast_auth`, plus
+   `ai_privacy` and `ai_pentest` (both default false). Each optional stage is added with
+   `vet.py run --stage`, so they combine in one run.
 3. Download the report: `gh run download -R <owner>/<name> <run id> -n jq-vet-report`. Read it
    as described under "Read the result".
 
-With `sandbox` on, the run adds the sandbox stage and then runs
-`vet.py sandbox <out dir> [--run CMD]...`. This command installs the target in
-jq-privacy-sandbox's Docker sandbox, with registries forwarded and the work privacy profile. It
-then runs each line of `sandbox_run` (none means install only) and finishes the run. If the
-sandbox did not run, the step fails (exit 4); the report is still shown and uploaded. No agent
-takes part. The person who starts the run with `sandbox` on gives the go-ahead. Outside CI, the
-sandbox stays an agent check: ask the user before every run, as described under "Agent checks".
+With `sandbox` on, the `dynamic` job runs `vet.py sandbox <out dir> [--run CMD]...` with zero
+secrets in its environment. This command installs the target in jq-privacy-sandbox's Docker
+sandbox, with registries forwarded and the work privacy profile. It then runs each line of
+`sandbox_run` (none means install only) and passes the outputs to the `report` job. If the
+sandbox did not run, the step fails (exit 4); the `report` job still shows and uploads the report.
+No agent takes part. The person who starts the run with `sandbox` on gives the go-ahead. Outside CI,
+the sandbox stays an agent check: ask the user before every run, as described under "Agent checks".
 
-With `dast` on, the run adds the dast stage and then runs `vet.py dast <out dir>` on the runner,
-whose Docker the sandbox jail uses: the target starts in the jail and nuclei and ZAP scan it
-(`dast_active` adds ZAP's active scan under the pinned policy and nuclei's vulnerability
-templates; both stay clear of the destructive ones). A target with a Dockerfile or compose file
-starts without any more input; for one with neither, give `dast_start` (the command that starts
-it as a server) and `dast_port`. A target that is not a web app (`is_web_app`), or one that
-never answers, fails the step (the report is still shown and uploaded). It needs no API key and
-no agent: nuclei and ZAP are scanners, and the person who starts the run with `dast` on gives
-the go-ahead. `dast` runs no model; the AI checks below do.
+With `dast` on, the `dynamic` job runs `vet.py dast <out dir>` with zero secrets on the runner,
+forwarding any `dast_*` inputs (`dast_strip_host_mounts` defaults to true in CI so compose files
+with outside-clone binds can still boot their web services). A target with a Dockerfile or compose
+file starts without any more input; for one with neither, give `dast_start` and `dast_port`. A
+target that is not a web app (`is_web_app`), or one that never answers, fails the step while the
+`report` job still uploads `jq-vet-report`. `dast` runs no model; the AI checks below do.
 
-With `ai_privacy` or `ai_pentest` on, a headless Claude Code runs that agent check on the runner
-(ADR 0015). Set it up once, in the runs repository:
+With `ai_privacy` or `ai_pentest` on, a headless Claude Code runs in its own isolated job (`ai-privacy`
+in parallel with `dynamic`, `ai-pentest` after `dynamic`) so `CLAUDE_CODE_OAUTH_TOKEN` never sits on
+the `dynamic` or `report` VMs (ADR 0015, ADR 0016). Set it up once, in the runs repository:
 
 1. On your machine, with Claude Code logged in to your subscription, run `claude setup-token` and
    copy the token it prints.
@@ -252,8 +260,9 @@ probe scripts and runs them one round at a time inside the sandbox jail, and a f
 with a saved evidence file and a replay command (ADR 0014). Turning `ai_pentest` on is your go-ahead
 to run the target's code on the runner. The agent runs under `dontAsk` permission rules that name
 what it may read, write and run (`ci/run-agent.sh`), has no network tool and no general shell, and the
-job summary counts every denied call by tool name. The job is capped at 150 minutes when `dast` or
-`ai_pentest` is on, otherwise 60, and the agent at 25 minutes.
+job summary counts every denied call by tool name. Job timeouts are 60 minutes for `static`, 60 or 120
+minutes for `dynamic` (`dast` on), 45 minutes for `ai-privacy`, 90 minutes for `ai-pentest`, and 15
+minutes for `report`, with each agent invocation capped at 25 minutes.
 
 What this does not cover: the token is a long-lived credential tied to your account, held by a process
 that reads hostile text, and an injected agent can still write a wrong report. Prefer a private

@@ -227,16 +227,10 @@ context=$(readlink -f /target)
 
 
 def parse_env_pairs(pairs: list[str]) -> dict[str, str]:
-    """Parse `--env KEY=VAL` arguments into a dict; die on missing `=` or invalid name."""
-    out: dict[str, str] = {}
-    for pair in pairs:
-        if "=" not in pair:
-            privacy.die(f"--env expects KEY=VAL, got {pair!r}")
-        key, val = pair.split("=", 1)
-        if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key):
-            privacy.die(f"--env key {key!r} is not a valid variable name")
-        out[key] = val
-    return out
+    try:
+        return compose_sanitize.parse_env_pairs(pairs)
+    except compose_sanitize.ComposeError as e:
+        privacy.die(str(e))
 
 
 def prepare(args) -> Path:

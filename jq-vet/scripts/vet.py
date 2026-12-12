@@ -1139,7 +1139,6 @@ def nuclei_tags(active: bool) -> tuple[tuple[str, ...], tuple[str, ...]]:
 
 
 def parse_auth_headers(text: str) -> list[tuple[str, str]]:
-    """Parse `Name: Value` header lines from an auth script's stdout; reject invalid names or CR/LF."""
     headers: list[tuple[str, str]] = []
     for lineno, line in enumerate(text.split("\n"), start=1):
         if not line.strip() or line.lstrip().startswith("#"):
@@ -1157,8 +1156,7 @@ def parse_auth_headers(text: str) -> list[tuple[str, str]]:
 
 
 def zap_auth_properties(headers: list[tuple[str, str]], start_index: int = 1) -> str:
-    """Emit Java .properties entries for ZAP -configfile so replacer injects each auth header.
-    Starts at index 1 by default so replacer.full_list(0) (X-Sandbox-Marker) is never overwritten."""
+    """Start at index 1 by default so replacer.full_list(0) (X-Sandbox-Marker) is never overwritten."""
     def esc(val: str) -> str:
         out = val.replace("\\", "\\\\").replace("=", "\\=").replace(":", "\\:")
         if out.startswith(" "):
@@ -1180,9 +1178,7 @@ def zap_auth_properties(headers: list[tuple[str, str]], start_index: int = 1) ->
 
 
 def dast_auth_prep_script() -> str:
-    """Self-contained Python 3 script run inside the DAST scanner container to convert
-    /logs/auth-headers.txt into nuclei (-H flags JSON) and ZAP (-configfile properties) inputs,
-    printing only header names so secrets never reach scanner.log."""
+    """Logs only header names to stdout so auth secrets never reach scanner.log."""
     return f"""\
 from __future__ import annotations
 
@@ -1567,7 +1563,6 @@ AUTH_HEADERS = re.compile(r"^== auth headers:(.*)$", re.MULTILINE)
 
 
 def auth_gap(scanner_text: str, has_auth: bool) -> str | None:
-    """The coverage gap when --auth-script failed or produced no valid headers, else None."""
     if not has_auth:
         return None
     exit_m = AUTH_EXIT.search(scanner_text)
@@ -2038,7 +2033,6 @@ def web_target(args, doc: dict, cfg: Config, binary: str | None) -> tuple[list[s
 
 
 def compose_prepare_args(args) -> list[str]:
-    """Compose/env flags forwarded from `vet.py dast` or `vet.py pentest` to `sandbox.py prepare`."""
     out = [arg for pair in getattr(args, "env", ()) for arg in ("--env", pair)]
     out += [arg for name in getattr(args, "compose_profile", ()) for arg in ("--compose-profile", name)]
     if getattr(args, "service", None):
@@ -2296,8 +2290,7 @@ def cmd_prompt(args) -> int:
 
 
 def cmd_hydrate(args) -> int:
-    """Clone the exact commit recorded in results.json into <out>/source on a new runner,
-    without hooks, fsmonitor, LFS smudge, or submodules."""
+    """Re-clone the vetted commit into <out>/source on a separate runner without trusting repo hooks."""
     out = Path(args.out).expanduser().resolve()
     doc = read_run(out)
     target_spec = doc.get("target")

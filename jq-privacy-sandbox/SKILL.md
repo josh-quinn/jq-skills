@@ -44,8 +44,9 @@ SB="uv run --no-project --with pyyaml python -I <this skill's directory>/scripts
    $SB prepare --work <work_dir> --target <source dir>    # or --package npm:<name>@<ver> / pypi:<name>==<ver>
                [--run "<command>"]                        # after install, e.g. "node dist/cli.js import ~/Documents/meeting-notes"
                [--web --start "<server command>" --port <n> [--url http://target:<n>/] [--scan <script>]
-                      [--scanner-image <image>] [--scanner-mount <host>:<container>[:ro]]
-               [--compose <compose file>]                 # web mode: the stack is the target
+                      [--scanner-image <image>] [--scanner-mount <host>:<container>[:ro]]]
+               [--compose <compose file> [--compose-profile <p>] [--service <name>] [--env KEY=VAL]
+                      [--strip-host-mounts] [--dind]]     # web mode: the stack is the target
                [--mcp "<server command>" --calls list|auto|calls.json]
                [--mode registries|block|trusted] [--own slack.com] [--allow host,...]
                [--timeout 120] [--linger 8] [--mem-limit 2g] [--build-mem 2g]
@@ -71,15 +72,18 @@ SB="uv run --no-project --with pyyaml python -I <this skill's directory>/scripts
    - `--compose <file>` starts a compose stack as the target (web mode only): the repo's own
      compose services, in the jail, in a project of its own (`jqvet-<n>`, never one of yours).
      The file is not trusted: it is interpolated with a scrubbed environment (a temporary
-     HOME, so `${HOME}` is never your home), resolved with `docker compose config`, and
-     checked. Mounts outside the compose file's folder, external networks and volumes,
-     volume drivers, secrets/env/label files outside it, and services that only build are
-     refused (the report names the service and the field). An override then puts every
-     service on the jail network with the sandbox's limits, no host ports, no host mounts
-     outside the folder, no extra capabilities and the sandbox's canaries and proxy, and the
-     merged config is checked again. What it dropped is listed in the report. The port comes
-     from `--port`, `--url` or the compose file's own expose/published ports; `run` starts
-     the stack, waits for it to answer, scans, then tears the stack down with `down -v`.
+     HOME, so `${HOME}` is never your home), with unset `${VAR:?...}` variables synthesized into
+     safe sandbox values (`--env KEY=VAL` overrides them), and resolved with `docker compose config`
+     (auto-enabling `profiles:` when needed, or pass `--compose-profile`). Mounts outside the compose
+     file's folder (unless `--strip-host-mounts` strips them, or `--dind` replaces `docker.sock` with
+     a jailed `docker:dind` sidecar), external networks and volumes, volume drivers,
+     secrets/env/label files outside it, and services that only build are refused (the report names
+     the service and the field). An override keeps target-defined project-scoped named volumes and
+     clone binds, and puts every service on the jail network with the sandbox's limits, no host ports,
+     no extra capabilities, and the sandbox's canaries and proxy; the merged config is checked again.
+     What it dropped is listed in the report. The port comes from `--service`, `--port`, `--url`,
+     or the compose file's first non-DB exposed/published port; `run` starts the stack, waits for it
+     to answer, scans, then tears the stack down with `down -v`.
    - `--web` is for a target that is a server, such as a web app being scanned: `--start`
      runs after the install and the target stays up, while a `scanner` container on the
      same jail network (no route out) probes `http://target:<port>/` and writes
@@ -89,11 +93,13 @@ SB="uv run --no-project --with pyyaml python -I <this skill's directory>/scripts
      the request on (high, your decision, never a block). The port comes from `--port`,
      `--url` or the `web_url` setting. `run` waits for the target to answer before
      scanning, gives up after `--timeout` plus a minute, and always tears down.
-   - `--mode registries` (default) lets the install reach npm and PyPI only. `block`
-     forwards nothing (use it when the code is already installed or copied in).
-     `trusted` also forwards the profile's trusted domains and `--own`; useful to see
-     what a tool does after its own service answers, but the fake tokens will be
-     rejected, so later code paths may not run.
+   - `--mode registries` (default) lets the install reach npm, PyPI, and the Go module proxy
+     (`proxy.golang.org`, `sum.golang.org`) only. `block` forwards nothing (use it when the code
+     is already installed or copied in). `trusted` also forwards the profile's trusted domains
+     and `--own`; useful to see what a tool does after its own service answers, but the fake tokens
+     will be rejected, so later code paths may not run. Target detection runs `npm install` for
+     root `package.json`, `pip install .` for `pyproject.toml`/`setup.py`, and `go build ./...`
+     for `go.mod`.
    - For an MCP server, `--calls list` only starts it and records its tools (names,
      descriptions, schemas in `logs/tools.json`: read them for hidden instructions).
      `--calls auto` calls every tool with canary text as arguments, which exercises the

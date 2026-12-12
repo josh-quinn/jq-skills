@@ -370,9 +370,6 @@ def test_a_field_that_survived_the_override_is_caught_by_the_second_check():
     assert c.check(merged, [Path("/box")], set(merged["services"])) == ["app: privileged is set"]
 
 
-# --- profiles, required env synthesis, DB-port skipping, stripping & dind ---
-
-
 def test_compose_profiles_returns_sorted_unique_profiles():
     raw = {
         "services": {
@@ -481,8 +478,6 @@ volumes:
 
 
 def fake_compose_config_for(monkeypatch):
-    """Simulate `docker compose config --no-env-resolution --format json` for YAML files and
-    JSON+override merges without invoking Docker."""
     import yaml
 
     def resolve_vol(spec, allowed_vols, base_dir):
@@ -579,7 +574,6 @@ def test_loopforge_compose_sanitizes_with_strip_profiles_and_synthesized_env(tmp
     assert res["synthesized_vars"] == ["AGENTFLOW_SESSION_SECRET", "LOOPFORGE_DATA_DIR", "LOOPFORGE_DB_PASSWORD"]
     data_dir = box.resolve() / "target-data" / "loopforge_data_dir"
     assert data_dir.is_dir()
-    # Values must never leak into neutralized notes
     joined_notes = "\n".join(res["neutralized"])
     assert "jqvet-fake-" not in joined_notes
     assert "platform: volumes stripped outside-clone mount /var/run/docker.sock -> /var/run/docker.sock" in res["neutralized"]

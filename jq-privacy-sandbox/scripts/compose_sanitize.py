@@ -154,8 +154,7 @@ def interpolate(text: str, env: dict[str, str]) -> str:
 
 
 def synthesize_required_vars(raw_text: str, env: dict[str, str], data_dir: Path) -> tuple[dict[str, str], list[str]]:
-    """Synthesize safe values for unset `${VAR:?...}` / `${VAR?...}` placeholders so
-    multi-service compose files resolve without host secrets or missing host paths."""
+    """Fill unset `${VAR:?...}` / `${VAR?...}` vars so compose resolves without host secrets or host paths."""
     synthesized: dict[str, str] = {}
     dirs: list[str] = []
     for m in COMPOSE_VAR.finditer(raw_text):
@@ -179,7 +178,6 @@ def synthesize_required_vars(raw_text: str, env: dict[str, str], data_dir: Path)
 
 
 def compose_profiles(doc: dict) -> list[str]:
-    """Sorted unique profile names declared across `services` in raw compose YAML."""
     found: set[str] = set()
     for cfg in ((doc or {}).get("services") or {}).values():
         if isinstance(cfg, dict) and isinstance(cfg.get("profiles"), list):
@@ -549,8 +547,7 @@ def port(cfg: dict) -> int | None:
 
 
 def pick_port(doc: dict, service: str | None = None) -> tuple[str, int] | None:
-    """The service and port the scanner starts from: `service`'s port if named, else the first
-    service in file order whose port is not a known DB/queue port, falling back to any port."""
+    """Prefer the first non-DB port when `service` is unset so DB sidecars are not scanned instead of the app."""
     svcs = services(doc)
     if service is not None:
         if service not in svcs:
