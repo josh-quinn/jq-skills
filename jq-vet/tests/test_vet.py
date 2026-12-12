@@ -1361,6 +1361,25 @@ def test_vet_dast_preserves_container_logs_and_prints_stdout_and_stderr(
     assert "install.log" not in report
 
 
+def test_vet_dast_and_sandbox_recreate_missing_raw_dir(tmp_path, src, isolated, fake_sandbox, fake_templates, fake_nuclei):
+    import shutil
+    dast_root, sbx_root = tmp_path / "dast", tmp_path / "sbx"
+    dast_root.mkdir()
+    sbx_root.mkdir()
+    dast_out = pending_dast_run(dast_root, src, isolated)
+    shutil.rmtree(dast_out / "raw")
+    fake_sandbox(web_summary(), nuclei=NUCLEI_FIXTURE.read_text(), zap=ZAP_FIXTURE.read_text())
+    assert vet.main(["dast", str(dast_out), "--start", "true", "--port", "8000"]) == 0
+    assert (dast_out / "raw/nuclei.jsonl").is_file()
+    assert (dast_out / "raw/dast-summary.json").is_file()
+
+    sbx_out = pending_sandbox_run(sbx_root, src, isolated)
+    shutil.rmtree(sbx_out / "raw")
+    fake_sandbox(SANDBOX_CLEAN)
+    assert vet.main(["sandbox", str(sbx_out)]) == 0
+    assert (sbx_out / "raw/sandbox-summary.json").is_file()
+
+
 def test_vet_dast_a_zap_run_stopped_at_the_time_budget_is_a_gap_never_a_pass(
         tmp_path, src, isolated, fake_sandbox, fake_templates, fake_nuclei):
     out = pending_dast_run(tmp_path, src, isolated)
@@ -2075,6 +2094,7 @@ def test_hydrate_clones_exact_sha_without_hooks_and_updates_source(tmp_path, src
     doc = json.loads((out / "results.json").read_text())
     doc["source"] = "/other/runner/vet/source"
     (out / "results.json").write_text(json.dumps(doc))
+    shutil.rmtree(out / "raw")
 
     hook_hit = tmp_path / "hook_ran"
     hook = src / ".git" / "hooks" / "post-checkout"
@@ -2082,6 +2102,7 @@ def test_hydrate_clones_exact_sha_without_hooks_and_updates_source(tmp_path, src
     hook.chmod(0o755)
 
     assert vet.main(["hydrate", str(out)]) == 0
+    assert (out / "raw").is_dir()
     assert (out / "source" / "app.py").read_text() == "print('v1')\n"
     assert not (out / "source" / "stale.txt").exists()
     assert not (out / "source" / "uncommitted.txt").exists()

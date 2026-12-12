@@ -2013,6 +2013,7 @@ def cmd_sandbox(args) -> int:
         summary = box / "sandbox-summary.json"
         if not summary.is_file():
             raise SandboxError(f"sandbox.py run wrote no sandbox-summary.json in {box} (exit {ran.returncode})")
+        (out / "raw").mkdir(parents=True, exist_ok=True)
         shutil.copy(summary, out / "raw" / check.output)
         if check.report and (box / "sandbox-report.md").is_file():
             shutil.copy(box / "sandbox-report.md", out / "raw" / check.report)
@@ -2145,6 +2146,7 @@ def cmd_dast(args) -> int:
         ran = sandbox_py("run", str(box))
         print_sandbox_output(ran)
         sandbox = json.loads((box / "sandbox-summary.json").read_text()) if (box / "sandbox-summary.json").is_file() else {}
+        (out / "raw").mkdir(parents=True, exist_ok=True)
         for name in ("nuclei.jsonl", "nuclei.sarif", "zap.json", "zap-plus.json"):
             if (box / "logs" / name).is_file():
                 shutil.copy(box / "logs" / name, out / "raw" / name)
@@ -2347,6 +2349,7 @@ def cmd_hydrate(args) -> int:
     if not isinstance(sha, str) or not re.fullmatch(r"[0-9a-f]{40,64}", sha):
         raise FetchError(f"{out}: results.json has no valid commit sha to hydrate")
     source, _ = locate(target_spec)
+    (out / "raw").mkdir(parents=True, exist_ok=True)
     dest = out / "source"
     if dest.is_symlink() or dest.is_file():
         dest.unlink()
