@@ -1,0 +1,8 @@
+{
+  "name": "jq-vet-ci-claude-code",
+  "private": true,
+  "description": "The one pinned dependency of the CI agent step: Claude Code, installed with `npm ci` from the lockfile next to this file.",
+  "dependencies": {
+    "@anthropic-ai/claude-code": "2.1.332"
+  }
+}
