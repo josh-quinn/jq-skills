@@ -2115,6 +2115,24 @@ def cmd_pentest(args) -> int:
     return 0
 
 
+def cmd_prompt(args) -> int:
+    """Print a pending agent check's rendered prompt, for an agent that is not the one driving the
+    run (CI hands it to a headless Claude Code). With --ci the unattended-mode rules go in front."""
+    out = Path(args.out).expanduser().resolve()
+    doc = read_run(out)
+    result = next((r for r in doc["results"] if r["check"] == args.check), None)
+    if not result:
+        raise RunDirError(f"{out}: the {args.check} check is not in this run")
+    if not result.get("prompt"):
+        raise RunDirError(f"{out}: {args.check} is not an agent check, so it has no prompt")
+    if result["status"] != Status.PENDING.value:
+        raise RunDirError(f"{out}: the {args.check} check is not pending ({result['status']}, {result['reason']})")
+    if args.ci:
+        print((SKILL_DIR / "templates" / "CI-AGENT.md").read_text(encoding="utf-8").rstrip() + "\n")
+    print(result["prompt"].rstrip())
+    return 0
+
+
 def cmd_finish(args) -> int:
     """Read the outputs of PENDING agent checks that now exist, and recompute the verdict with the
     run's own config layers. Safe to repeat."""
@@ -2192,6 +2210,10 @@ def main(argv: list[str] | None = None) -> int:
     dast.add_argument("--target-image", metavar="IMAGE",
                       help="run this container image as the target instead of the run's clone (it starts itself)")
     dast.add_argument("--json", action="store_true", help="print JSON instead of the short summary")
+    prm = sub.add_parser("prompt", help="print a pending agent check's prompt (--ci: with the unattended-run rules first)")
+    prm.add_argument("out", help="the folder a run wrote (holds results.json)")
+    prm.add_argument("check", help="the id of a pending agent check")
+    prm.add_argument("--ci", action="store_true", help="put the rules for an unattended run in front of the prompt")
     pen = sub.add_parser("pentest", help="run one probe round of a run's pending ai-pentest check in the sandbox jail "
                                           "(this is the go-ahead to run the target's code in Docker)")
     pen.add_argument("out", help="the folder a run wrote (holds results.json)")
@@ -2208,7 +2230,7 @@ def main(argv: list[str] | None = None) -> int:
     args = p.parse_args(argv)
     try:
         return {"run": cmd_run, "list": cmd_list, "finish": cmd_finish, "sandbox": cmd_sandbox, "dast": cmd_dast,
-                "pentest": cmd_pentest}[args.cmd](args)
+                "pentest": cmd_pentest, "prompt": cmd_prompt}[args.cmd](args)
     except (ConfigError, FetchError, RunDirError, SandboxError, DastError) as e:
         print(f"vet: {e}", file=sys.stderr)
         return 2
