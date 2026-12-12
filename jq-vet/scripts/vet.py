@@ -63,8 +63,8 @@ NUCLEI_TEMPLATES_VERSION = "10.5.4"
 NUCLEI_TEMPLATES_URL = f"https://github.com/projectdiscovery/nuclei-templates/archive/refs/tags/v{NUCLEI_TEMPLATES_VERSION}.tar.gz"
 NUCLEI_TEMPLATES_SHA256 = "403b5f3f23386ff59f044f374206125f75d8f777af844c53af12e498a8dc88e2"
 # ZAP is a Java process. Left alone, the JVM sizes its heap at a quarter of the host's memory,
-# whatever the sandbox is allowed; bound it instead (640m ran the Juice Shop baseline).
-ZAP_HEAP = "1g"
+# whatever the sandbox is allowed; bound it instead (2g handles large active-scan targets cleanly).
+ZAP_HEAP = "2g"
 # The baseline: a one-minute spider, then the passive scan, with five minutes to start ZAP and
 # finish that scan. Passive only: it reads what the spider fetched and never attacks.
 ZAP_SPIDER_MINUTES = 1
@@ -1290,8 +1290,9 @@ rem=$(remaining); [ "$rem" -ge 30 ] || rem=30
 {nuclei_cmd}echo "== nuclei exit $?"
 {zap}code=$?
 echo "== zap ran $(( $(date +%s) - zap_start ))s"
-cp /zap/wrk/zap.json /logs/zap.json 2>/dev/null
-{"cp /zap/wrk/zap-plus.json /logs/zap-plus.json 2>/dev/null" if active else ""}
+[ -f /zap/wrk/zap.json ] && cp /zap/wrk/zap.json /logs/zap.json
+{"[ -f /zap/wrk/zap-plus.json ] && cp /zap/wrk/zap-plus.json /logs/zap-plus.json" if active else ""}
+[ -f /zap/zap.out ] && cp /zap/zap.out /logs/zap.out
 echo "== zap exit $code"
 """
 
@@ -2000,6 +2001,7 @@ def cmd_sandbox(args) -> int:
     what = ["--binary", binary] if binary else ["--target", doc["source"]]
     prepared = sandbox_py("prepare", "--work", str(out / "sandbox"), *what, "--mode", "registries",
                           *(["--install", args.install] if getattr(args, "install", None) else []),
+                          *(["--timeout", str(args.timeout)] if getattr(args, "timeout", None) else []),
                           *(["--run", "\n".join(args.run)] if args.run else []),
                           *(["--profile", args.profile] if args.profile else []))
     if prepared.returncode:
@@ -2041,7 +2043,7 @@ def web_target(args, doc: dict, cfg: Config, binary: str | None) -> tuple[list[s
     return what, compose, dockerfile
 
 
-DAST_LOG_FILES = frozenset({"target.log", "install.log", "build.log", "proxy.log", "scanner.log", "dind.log"})
+DAST_LOG_FILES = frozenset({"target.log", "install.log", "build.log", "proxy.log", "scanner.log", "dind.log", "zap.out"})
 
 
 def print_sandbox_output(ran: subprocess.CompletedProcess) -> None:
@@ -2436,6 +2438,8 @@ def main(argv: list[str] | None = None) -> int:
     box.add_argument("out", help="the folder a run wrote (holds results.json)")
     box.add_argument("--install", metavar="CMD",
                      help="override the install command run in the sandbox (default: inferred by language)")
+    box.add_argument("--timeout", type=int, metavar="SECONDS",
+                     help="seconds for sandbox install and run (default: sandbox.py's 120s)")
     box.add_argument("--run", action="append", default=[], metavar="CMD",
                      help="a command to run in the sandbox after the install (repeatable; default: install only)")
     box.add_argument("--profile", choices=("work", "personal"), help="privacy profile for grading the hosts")

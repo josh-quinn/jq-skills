@@ -246,6 +246,8 @@ def prepare(args) -> Path:
     box = work / f"sandbox-{n}"
     for d in ("sandbox", "home", "logs", "ca", "empty"):
         (box / d).mkdir(parents=True)
+    # Non-root scanner containers (e.g. ZAP uid=1000 with cap_drop=ALL) must write reports/logs to /logs.
+    (box / "logs").chmod(0o777)
     if binary:  # a copy in its own folder, mounted as the target: the download itself stays untouched
         (box / "binary").mkdir()
         shutil.copyfile(binary, box / "binary" / binary.name)
@@ -868,7 +870,7 @@ def format_report(s: dict) -> str:
     if s["tools_listed"]:
         out.append("\nMCP tools and their descriptions: `logs/tools.json`; calls and results: `logs/calls.jsonl`.")
     started = st.get("image") or st.get("compose") or re.search(r"^== exit \d+$", s["logs"]["install.log"], re.MULTILINE)
-    scanned = not web or re.search(r"^== exit \d+$", s["logs"].get("scanner.log", ""), re.MULTILINE)
+    scanned = not web or re.search(r"^== (?:\w+ )?exit \d+$", s["logs"].get("scanner.log", ""), re.MULTILINE)
     verdict = ("Planted data tried to leave the machine." if bad else
                "The sandbox did not start, so nothing was tested." if not started else
                "The target never answered, so nothing was scanned." if not scanned else

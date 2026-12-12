@@ -1063,6 +1063,10 @@ def test_the_scan_script_runs_nuclei_then_zap_offline_with_the_marker():
     assert script.index("/sandbox/nuclei") < script.index("zap-baseline.py")  # nuclei first
     assert "-silent" in script  # no add-on update or install: the jail has no route out
     assert f"-Xmx{vet.ZAP_HEAP}" in script and "-J zap.json" in script
+    assert vet.ZAP_HEAP == "2g"
+    assert "[ -f /zap/wrk/zap.json ] && cp /zap/wrk/zap.json /logs/zap.json" in script
+    assert "[ -f /zap/zap.out ] && cp /zap/zap.out /logs/zap.out" in script
+    assert "2>/dev/null" not in script
     # ZAP sends the marker too: the replacer add-on adds it as a request header on every request.
     assert "replacer.full_list(0).matchtype=REQ_HEADER" in script
     assert "replacer.full_list(0).matchstr=X-Sandbox-Marker" in script
@@ -1333,6 +1337,7 @@ def test_vet_dast_preserves_container_logs_and_prints_stdout_and_stderr(
     inject = (
         '    (box / "logs" / "compose-platform.log").write_text("FATAL: database crashed\\npanic: boom")\n'
         '    (box / "logs" / "proxy.log").write_text("proxy ready")\n'
+        '    (box / "logs" / "zap.out").write_text("ZAP heap OOM")\n'
         '    (box / "logs" / "install.log").write_text("")\n'
         f'    (box / "logs" / "secret.log").symlink_to(pathlib.Path({str(outside)!r}))\n'
         '    print("# Sandbox run summary line")\n'
@@ -1347,6 +1352,7 @@ def test_vet_dast_preserves_container_logs_and_prints_stdout_and_stderr(
     assert (out / "raw/dast-sandbox-report.md").read_text() == "# Sandbox run"
     assert (out / "raw/dast-logs/compose-platform.log").read_text() == "FATAL: database crashed\npanic: boom"
     assert (out / "raw/dast-logs/proxy.log").read_text() == "proxy ready"
+    assert (out / "raw/dast-logs/zap.out").read_text() == "ZAP heap OOM"
     assert not (out / "raw/dast-logs/install.log").exists()
     assert not (out / "raw/dast-logs/secret.log").exists()
     report = (out / "raw/dast-report.md").read_text()
@@ -1791,15 +1797,16 @@ def test_vet_sandbox_installs_only_when_no_command_is_given(tmp_path, src, isola
     fake_sandbox(SANDBOX_CLEAN)
     assert vet.main(["sandbox", str(out)]) == 0
     prepare = fake_sandbox()[0]
-    assert "--run" not in prepare and "--install" not in prepare
+    assert "--run" not in prepare and "--install" not in prepare and "--timeout" not in prepare
 
 
 def test_vet_sandbox_forwards_custom_install_command(tmp_path, src, isolated, fake_sandbox):
     out = pending_sandbox_run(tmp_path, src, isolated)
     fake_sandbox(SANDBOX_CLEAN)
-    assert vet.main(["sandbox", str(out), "--install", "go build ./cmd/api"]) == 0
+    assert vet.main(["sandbox", str(out), "--install", "go build ./cmd/api", "--timeout", "300"]) == 0
     prepare = fake_sandbox()[0]
     assert prepare[prepare.index("--install") + 1] == "go build ./cmd/api"
+    assert prepare[prepare.index("--timeout") + 1] == "300"
 
 
 @pytest.mark.parametrize("fail_on", [[], ["--fail-on", "CANT_TELL"]])

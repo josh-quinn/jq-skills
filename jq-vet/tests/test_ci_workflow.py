@@ -32,7 +32,8 @@ def test_only_a_person_can_start_it():
     assert {k: (v["type"], v.get("default")) for k, v in inputs.items()} == {
         "target": ("string", None), "profile": ("choice", "ci"), "sandbox": ("boolean", False),
         "sandbox_install": ("string", ""),
-        "sandbox_run": ("string", ""), "dast": ("boolean", False), "dast_active": ("boolean", False),
+        "sandbox_run": ("string", ""), "sandbox_timeout": ("string", ""),
+        "dast": ("boolean", False), "dast_active": ("boolean", False),
         "dast_start": ("string", ""), "dast_port": ("string", ""),
         "dast_env": ("string", ""), "dast_compose_profile": ("string", ""), "dast_service": ("string", ""),
         "dast_strip_host_mounts": ("boolean", True), "dast_dind": ("boolean", False), "dast_auth": ("string", ""),
@@ -250,8 +251,9 @@ def test_the_sandbox_runs_only_when_the_person_starting_the_job_turns_it_on():
     assert box["env"] == {
         "SANDBOX_INSTALL": "${{ inputs.sandbox_install }}",
         "SANDBOX_RUN": "${{ inputs.sandbox_run }}",
+        "SANDBOX_TIMEOUT": "${{ inputs.sandbox_timeout }}",
     }
-    assert "--install" in box["run"]
+    assert "--install" in box["run"] and "--timeout" in box["run"]
     assert "--stage sandbox" in step_running('"$VET_PY" run')["run"]
 
 
@@ -264,17 +266,19 @@ def test_the_sandbox_step_forwards_install_and_run_under_strict_bash(tmp_path):
     uv.chmod(0o755)
     base = {"PATH": f"{bindir}:/usr/bin:/bin", "RUNNER_TEMP": str(tmp_path),
             "VET_PY": "vet.py", "PYYAML": "pyyaml==6.0.3",
-            "SANDBOX_INSTALL": "", "SANDBOX_RUN": ""}
+            "SANDBOX_INSTALL": "", "SANDBOX_RUN": "", "SANDBOX_TIMEOUT": ""}
     empty = subprocess.run(["bash", "-euo", "pipefail", "-c", box["run"]],
                            env=base, capture_output=True, text=True, check=True)
     assert empty.stdout.splitlines()[9:] == ["sandbox", f"{tmp_path}/vet", "--profile", "work"]
 
     full = subprocess.run(["bash", "-euo", "pipefail", "-c", box["run"]], env={
-        **base, "SANDBOX_INSTALL": "go build ./cmd/api", "SANDBOX_RUN": "api --version\napi --help\n",
+        **base, "SANDBOX_INSTALL": "go build ./cmd/api",
+        "SANDBOX_RUN": "api --version\napi --help\n", "SANDBOX_TIMEOUT": "300",
     }, capture_output=True, text=True, check=True)
     assert full.stdout.splitlines()[9:] == [
         "sandbox", f"{tmp_path}/vet", "--profile", "work",
-        "--install", "go build ./cmd/api", "--run", "api --version", "--run", "api --help",
+        "--install", "go build ./cmd/api", "--timeout", "300",
+        "--run", "api --version", "--run", "api --help",
     ]
 
 

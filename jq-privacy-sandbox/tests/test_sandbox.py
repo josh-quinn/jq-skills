@@ -150,6 +150,7 @@ def test_prepare_plants_canaries_and_writes_compose(tmp_path):
     assert "internal: true" in compose and re.search(r"\bregistry\.npmjs\.org\b", compose)
     assert str(tmp_path / "tool") in compose
     assert json.loads((box / "settings.json").read_text())["install"] == "npm install --no-audit --no-fund"
+    assert ((box / "logs").stat().st_mode & 0o777) == 0o777
 
 
 def elf(machine: int) -> bytes:
@@ -844,6 +845,15 @@ def test_a_web_run_waits_for_the_target_then_runs_the_scanner(tmp_path, monkeypa
     assert sandbox.run(box) == 0
     assert [c[0] for c in calls] == ["up", "up", "logs", "logs", "logs", "logs", "down"]
     assert "scanner" in calls[1] and "--exit-code-from" in calls[1]
+
+
+def test_format_report_recognizes_dast_scanner_exit_lines(tmp_path):
+    box = prepare_web(tmp_path, "--start", "true", "--port", "8000")
+    (box / "logs/install.log").write_text("== install: true\n== exit 0\n")
+    (box / "logs/scanner.log").write_text("== nuclei exit 0\n== zap exit 3\n")
+    text = sandbox.format_report(sandbox.summarise(box))
+    assert "The target never answered" not in text
+    assert "Nothing unexpected was seen" in text
 
 
 def test_a_marker_that_reaches_an_outside_host_is_not_counted_as_theft(tmp_path):

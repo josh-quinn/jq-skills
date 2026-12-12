@@ -32,6 +32,11 @@ on:
         type: string
         required: false
         default: ""
+      sandbox_timeout:
+        description: "Seconds allowed for sandbox install and run (empty: default 120s)"
+        type: string
+        required: false
+        default: ""
       dast:
         description: "Also start the target in the sandbox jail and scan it with nuclei and ZAP. Turning this on is your go-ahead to run its code on the runner."
         type: boolean
@@ -250,9 +255,11 @@ jobs:
         env:
           SANDBOX_INSTALL: ${{ inputs.sandbox_install }}
           SANDBOX_RUN: ${{ inputs.sandbox_run }}
+          SANDBOX_TIMEOUT: ${{ inputs.sandbox_timeout }}
         run: |
           runs=()
           if [ -n "$SANDBOX_INSTALL" ]; then runs+=(--install "$SANDBOX_INSTALL"); fi
+          if [ -n "$SANDBOX_TIMEOUT" ]; then runs+=(--timeout "$SANDBOX_TIMEOUT"); fi
           while IFS= read -r cmd; do
             if [ -n "$cmd" ]; then runs+=(--run "$cmd"); fi
           done <<< "$SANDBOX_RUN"
