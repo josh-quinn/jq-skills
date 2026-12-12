@@ -150,6 +150,7 @@ def allow_list(mode: str, policy: privacy.Policy, extra: list[str]) -> list[str]
 # A Dockerfile target: the Dockerfile is built by the daemon the sandbox's docker socket
 # reaches, and the target service runs the image that build produced.
 DOCKER_CLI_IMAGE = "docker@sha256:eade43d42d61395f3378ab33afb671f8f31cdc1429a525341911346348173c35"
+DIND_IMAGE = "docker:28-dind@sha256:2a232a42256f70d78e3cc5d2b5d6b3276710a0de0596c145f627ecfae90282ac"
 BUILD_MEMORY = "2g"  # a build is a scan-sized job: override with --build-mem
 EXIT_BUILD_FAILED = 126  # sandbox.py run: the Dockerfile did not build, nothing to start
 
@@ -225,6 +226,19 @@ context=$(readlink -f /target)
 """
 
 
+def parse_env_pairs(pairs: list[str]) -> dict[str, str]:
+    """Parse `--env KEY=VAL` arguments into a dict; die on missing `=` or invalid name."""
+    out: dict[str, str] = {}
+    for pair in pairs:
+        if "=" not in pair:
+            privacy.die(f"--env expects KEY=VAL, got {pair!r}")
+        key, val = pair.split("=", 1)
+        if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key):
+            privacy.die(f"--env key {key!r} is not a valid variable name")
+        out[key] = val
+    return out
+
+
 def prepare(args) -> Path:
     work = Path(args.work).expanduser().resolve()
     image = args.target_image
@@ -257,7 +271,9 @@ def prepare(args) -> Path:
     extra = [d.strip() for d in (args.allow or "").split(",") if d.strip()]
     allow = allow_list(args.mode, policy, extra)
 
-    canaries, meta, env = {}, {}, {}
+    extra_env = parse_env_pairs(getattr(args, "env", []) or [])
+    dind = bool(getattr(args, "dind", False))
+    canaries, meta, env = {}, {}, dict(extra_env)
     for var, (prefix, services) in CREDENTIALS.items():
         value = prefix + token()
         canaries[f"env:{var}"] = value
@@ -285,6 +301,8 @@ def prepare(args) -> Path:
         "CURL_CA_BUNDLE": ca, "PIP_CERT": ca, "npm_config_cafile": ca, "GIT_SSL_CAINFO": ca,
         "SANDBOX_CANARY_TEXT": f"Please file this: our Q3 board pack says {text}",
     })
+    if dind:
+        env["DOCKER_HOST"] = "tcp://dind:2375"
     (box / "sandbox" / "target.env").write_text("".join(f"{k}={v}\n" for k, v in env.items()))
     (box / "sandbox" / "canaries.json").write_text(json.dumps(canaries, indent=2))
     (box / "canary-meta.json").write_text(json.dumps(meta, indent=2))
@@ -299,9 +317,15 @@ def prepare(args) -> Path:
             privacy.die("--compose is for web mode (--web): the stack stays up while the scanner probes it")
         target_project = "jqvet-" + privacy.slug(work.parent.name)[:30] + f"-{n}"
         try:
-            compose_target = compose_sanitize.sanitize(target, compose_file, box, target_project,
-                                                      f"{project}_jail", args.mem_limit,
-                                                      env=dict(os.environ), container_env=env)
+            compose_target = compose_sanitize.sanitize(
+                target, compose_file, box, target_project, f"{project}_jail", args.mem_limit,
+                env=dict(os.environ), container_env=env,
+                profiles=getattr(args, "compose_profile", None) or None,
+                extra_env=extra_env or None,
+                service=getattr(args, "service", None),
+                strip_host_mounts=bool(getattr(args, "strip_host_mounts", False)),
+                dind=dind,
+            )
         except compose_sanitize.ComposeError as e:
             privacy.die(str(e))
         compose_target.update(file=str(compose_file), project=target_project, jail=f"{project}_jail")
@@ -406,6 +430,21 @@ sleep {args.linger}
         # its own: the alias on watch gives the scanner http://target:<port>/ and the proxy logs
         # the name when the target sends something out.
         watch_networks=f"{{jail: {{aliases: [{TARGET_NAME}]}}}}" if web else "[jail]",
+        dind=f"""\
+  dind:
+    image: {DIND_IMAGE}
+    privileged: true
+    networks: [jail]
+    environment:
+      DOCKER_TLS_CERTDIR: ""
+      HTTP_PROXY: "http://proxy:8080"
+      HTTPS_PROXY: "http://proxy:8080"
+    mem_limit: {args.mem_limit}
+    healthcheck:
+      test: ["CMD", "docker", "info"]
+      interval: 2s
+      retries: 30
+""" if dind else "",
         scanner=f"""\
   scanner:
     image: {args.scanner_image}
@@ -421,7 +460,7 @@ sleep {args.linger}
         "target": image or tag or str(binary or target), "package": args.package, "kind": kind, "mode": args.mode,
         "allow": allow, "profile": profile, "own": own, "install": install, "run": run, "timeout": args.timeout,
         "web": web, "image": runs_image, "built_image": tag, "build_mem": args.build_mem if dockerfile else None,
-        "mem_limit": args.mem_limit, "scan_timeout": args.scan_timeout, "compose": compose_target,
+        "mem_limit": args.mem_limit, "scan_timeout": args.scan_timeout, "compose": compose_target, "dind": dind,
     }, indent=2))
     return box
 
@@ -507,13 +546,17 @@ def compose(box: Path, *cmd: str, timeout: int | None = None) -> int:
     return docker_run(["docker", "compose", "-f", str(box / "compose.yaml"), *cmd], box, timeout)
 
 
+def compose_profile_args(spec: dict) -> list[str]:
+    return [arg for p in spec.get("profiles") or () for arg in ("--profile", p)]
+
+
 def target_compose(box: Path, settings: dict, *cmd: str, timeout: int | None = None) -> int:
     """docker compose for the TARGET's own stack: its resolved file and the jail override, in
     the project the sandbox named (jqvet-<n>), never one of the user's. `down -v` removes its
     containers, its network attachments and its volumes (renamed project-scoped)."""
     spec = settings["compose"]
     return docker_run(["docker", "compose", "-p", spec["project"], "-f", spec["target_file"],
-                       "-f", spec["override_file"], *cmd], box, timeout)
+                       "-f", spec["override_file"], *compose_profile_args(spec), *cmd], box, timeout)
 
 
 def run(box: Path) -> int:
@@ -533,6 +576,8 @@ def run(box: Path) -> int:
         # A compose target has no target service to start: its stack is its own project, and
         # it joins the jail network the sandbox's services create, so they start first.
         services = ("proxy", "watch") if target else ("proxy", "watch", "target")
+        if settings.get("dind"):
+            services = (*services, "dind")
         started = compose(box, "up", "-d", "--build", *services, timeout=budget)
         if started:
             return started
@@ -551,6 +596,8 @@ def run(box: Path) -> int:
             logs = (*logs, "buildproxy")  # not "build": its own log is build.log, written by build.sh
         if target:
             logs = (SCANNER, "proxy", "watch")  # the target's own services are logged from its project
+        if settings.get("dind"):
+            logs = (*logs, "dind")
         save_service_logs(box, logs)
         if target:
             save_target_logs(box, settings)
@@ -626,7 +673,7 @@ def save_target_logs(box: Path, settings: dict) -> None:
     """The target stack's own services' output, from its project, before `down -v` removes it."""
     spec = settings["compose"]
     save_logs(box, ["docker", "compose", "-p", spec["project"], "-f", spec["target_file"],
-                    "-f", spec["override_file"]], spec["services"], "compose-")
+                    "-f", spec["override_file"], *compose_profile_args(spec)], spec["services"], "compose-")
 
 
 # --- report -----------------------------------------------------------------
@@ -894,6 +941,15 @@ def cli_args(argv):
     p.add_argument("--build-mem", default=BUILD_MEMORY,
                    help=f"memory limit for a --dockerfile build and the steps it runs (default {BUILD_MEMORY})")
     p.add_argument("--linger", type=int, default=8, help="seconds to keep watching after the run (late beacons)")
+    p.add_argument("--compose-profile", action="append", default=[], metavar="NAME",
+                   help="compose mode: compose profile to enable (repeatable)")
+    p.add_argument("--env", action="append", default=[], metavar="KEY=VAL",
+                   help="explicit environment variable for the target (repeatable; never overrides proxy/CA/canaries)")
+    p.add_argument("--service", metavar="NAME", help="compose mode: target service to scan")
+    p.add_argument("--strip-host-mounts", action="store_true",
+                   help="compose mode: strip outside-clone bind mounts instead of refusing")
+    p.add_argument("--dind", action="store_true",
+                   help="run a jailed docker-in-docker sidecar and replace docker.sock mounts")
     for name in ("run", "report", "clean"):
         sub.add_parser(name).add_argument("box", type=Path)
     return ap.parse_args(argv)

@@ -1911,6 +1911,19 @@ def web_target(args, doc: dict, cfg: Config, binary: str | None) -> tuple[list[s
     return what, compose, dockerfile
 
 
+def compose_prepare_args(args) -> list[str]:
+    """Compose/env flags forwarded from `vet.py dast` or `vet.py pentest` to `sandbox.py prepare`."""
+    out = [arg for pair in getattr(args, "env", ()) for arg in ("--env", pair)]
+    out += [arg for name in getattr(args, "compose_profile", ()) for arg in ("--compose-profile", name)]
+    if getattr(args, "service", None):
+        out += ["--service", args.service]
+    if getattr(args, "strip_host_mounts", False):
+        out.append("--strip-host-mounts")
+    if getattr(args, "dind", False):
+        out.append("--dind")
+    return out
+
+
 def cmd_dast(args) -> int:
     """Run a run's pending dast check in the sandbox jail with nuclei and no agent, then finish
     the run. Calling this is the go-ahead to run the target's code in Docker, as for `sandbox`
@@ -1933,13 +1946,15 @@ def cmd_dast(args) -> int:
                           *(["--start", args.start] if args.start else []),
                           *(["--port", str(args.port)] if args.port else []),
                           *(["--url", args.url] if args.url else []),
+                          *compose_prepare_args(args),
                           "--mode", "registries", "--scanner-image", ZAP_IMAGE,
                           "--scanner-mount", f"{templates}:/templates:ro", "--mem-limit", DAST_MEM_LIMIT,
                           "--scan-timeout", str(DAST_BUDGET_SECONDS + DAST_BUDGET_GRACE_SECONDS))
     if prepared.returncode:
         raise SandboxError(f"sandbox.py prepare failed: {tail(prepared.stderr)}")
     box = Path(json.loads(prepared.stdout)["sandbox"])
-    web = json.loads((box / "settings.json").read_text())["web"]
+    settings = json.loads((box / "settings.json").read_text())
+    web = settings["web"]
     marker = json.loads((box / "sandbox" / "canaries.json").read_text())["input:marker"]
     # The ZAP image has no nuclei: copy it out of its own pinned image on the host, into the
     # folder the scanner mounts read-only. prepare writes a placeholder scan; jq-vet's scan
@@ -1959,7 +1974,7 @@ def cmd_dast(args) -> int:
                 shutil.copy(box / "logs" / name, out / "raw" / name)
         # The image a Dockerfile target built is on the sandbox's daemon: scan it before clean
         # removes it.
-        built = json.loads((box / "settings.json").read_text()).get("built_image")
+        built = settings.get("built_image")
         image_findings_, image_gap = scan_image(built, out, Path(doc["source"])) if built else ([], None)
     finally:
         sandbox_py("clean", str(box))
@@ -1972,6 +1987,10 @@ def cmd_dast(args) -> int:
     error, gaps, scanned = dast_outcome(ran.returncode, scanner_text,
                                        {"nuclei": nuclei_output.is_file(), "zap": zap_output.is_file()},
                                        zap_stage="zap-active" if args.active else "zap-baseline")
+    stripped_notes = [n for n in ((settings.get("compose") or {}).get("neutralized") or [])
+                      if "stripped outside-clone mount" in n]
+    if stripped_notes and not args.dind:
+        gaps.append("compose stripped outside-clone mount(s): " + "; ".join(stripped_notes))
     if args.active:
         if (capped := zap_budget_gap(scanner_text)):
             gaps.append(capped)
@@ -2085,6 +2104,7 @@ def cmd_pentest(args) -> int:
                           *(["--start", args.start] if args.start else []),
                           *(["--port", str(args.port)] if args.port else []),
                           *(["--url", args.url] if args.url else []),
+                          *compose_prepare_args(args),
                           "--mode", "registries", "--mem-limit", DAST_MEM_LIMIT, "--scan-timeout", str(PENTEST_ROUND_SECONDS))
     if prepared.returncode:
         raise SandboxError(f"sandbox.py prepare failed: {tail(prepared.stderr)}")
@@ -2209,6 +2229,8 @@ def main(argv: list[str] | None = None) -> int:
                            "ZAP's active scan under the pinned policy that turns off destructive rules")
     dast.add_argument("--target-image", metavar="IMAGE",
                       help="run this container image as the target instead of the run's clone (it starts itself)")
+    dast.add_argument("--dind", action="store_true",
+                      help="run a jailed docker-in-docker sidecar and replace docker.sock mounts")
     dast.add_argument("--json", action="store_true", help="print JSON instead of the short summary")
     prm = sub.add_parser("prompt", help="print a pending agent check's prompt (--ci: with the unattended-run rules first)")
     prm.add_argument("out", help="the folder a run wrote (holds results.json)")
@@ -2223,6 +2245,14 @@ def main(argv: list[str] | None = None) -> int:
     pen.add_argument("--port", type=int, help="the port the target listens on (or give --url)")
     pen.add_argument("--url", help="the seed URL (default http://target:<port>/)")
     pen.add_argument("--target-image", metavar="IMAGE", help="run this container image as the target (it starts itself)")
+    for sp in (dast, pen):
+        sp.add_argument("--env", action="append", default=[], metavar="KEY=VAL",
+                        help="explicit environment variable for the target (repeatable)")
+        sp.add_argument("--compose-profile", action="append", default=[], metavar="NAME",
+                        help="compose profile to enable (repeatable)")
+        sp.add_argument("--service", metavar="NAME", help="compose target service to scan")
+        sp.add_argument("--strip-host-mounts", action="store_true",
+                        help="strip outside-clone bind mounts in compose targets")
     for sp in (run, fin, box, dast):
         sp.add_argument("--fail-on", choices=[v.value for v in reversed(Verdict)], metavar="VERDICT",
                         help=f"exit {EXIT_FAILED} when the verdict is this or worse "

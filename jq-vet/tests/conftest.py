@@ -55,7 +55,9 @@ if cmd == "prepare":
     (box / "settings.json").write_text(json.dumps({"web": {
         "start": rest[rest.index("--start") + 1] if "--start" in rest else "",
         "port": port, "seed_url": f"http://target:{port}/"},
-        "built_image": "fake-built:1" if "--dockerfile" in rest else None}))
+        "built_image": "fake-built:1" if "--dockerfile" in rest else None,
+        "compose": json.loads(here.with_suffix(".compose.json").read_text())
+        if here.with_suffix(".compose.json").exists() else None}))
     print(json.dumps({"sandbox": str(box)}))
 elif cmd == "run":
     box = pathlib.Path(rest[0])
@@ -88,10 +90,12 @@ def fake_sandbox(tmp_path, monkeypatch):
 
     def calls(summary: dict | None = None, nuclei: str | None = None, zap: str | None = None,
               zap_plus: str | None = None, scanner_log: str | None = None,
-              run_exit: int | None = None) -> list[list[str]]:
+              run_exit: int | None = None, compose: dict | None = None) -> list[list[str]]:
         fake = tmp_path / "fake"
         if summary is not None:
             (fake / "sandbox.json").write_text(json.dumps(summary))
+        if compose is not None:
+            (fake / "sandbox.compose.json").write_text(json.dumps(compose))
         for ext, text in (("nuclei.jsonl", nuclei), ("zap.json", zap), ("zap-plus.json", zap_plus)):
             if text is not None:
                 (fake / f"sandbox.{ext}").write_text(text)

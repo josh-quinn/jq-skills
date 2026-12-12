@@ -32,6 +32,7 @@ import argparse
 import json
 import os
 import re
+import secrets
 import shutil
 import subprocess
 import sys
@@ -53,6 +54,7 @@ RESERVED_NETWORKS = ("jail", "out")
 BASE_CAPS = ("CHOWN", "DAC_OVERRIDE", "FOWNER", "SETUID", "SETGID")
 ALLOWED_CAPS = (*BASE_CAPS, "NET_BIND_SERVICE")
 PIDS_LIMIT = 512
+NON_HTTP_PORTS = frozenset({3306, 5432, 6379, 27017, 9042, 5672, 11211, 2181, 9092, 2379, 2380})
 # Fields the override resets or replaces. `!reset` removes the field from the merged config,
 # `!override` replaces it; both are checked by resolving the merged config again.
 NEUTRALIZED = {
@@ -151,6 +153,42 @@ def interpolate(text: str, env: dict[str, str]) -> str:
     return COMPOSE_VAR.sub(one, text)
 
 
+def synthesize_required_vars(raw_text: str, env: dict[str, str], data_dir: Path) -> tuple[dict[str, str], list[str]]:
+    """Synthesize safe values for unset `${VAR:?...}` / `${VAR?...}` placeholders so
+    multi-service compose files resolve without host secrets or missing host paths."""
+    synthesized: dict[str, str] = {}
+    dirs: list[str] = []
+    for m in COMPOSE_VAR.finditer(raw_text):
+        if m.group(1):
+            continue
+        name = m.group(2) or m.group(5)
+        op = m.group(3)
+        if op not in (":?", "?") or env.get(name) or name in synthesized:
+            continue
+        upper = name.upper()
+        if any(word in upper for word in ("DIR", "PATH", "HOME", "ROOT", "DATA")):
+            slug = re.sub(r"[^a-z0-9_-]+", "-", name.lower()).strip("-") or "data"
+            val = str(data_dir / slug)
+            synthesized[name] = val
+            dirs.append(val)
+        elif any(word in upper for word in ("KEY", "TOKEN", "SECRET", "PASSWORD", "PASSWD", "CREDENTIAL")):
+            synthesized[name] = "jqvet-fake-" + secrets.token_hex(8)
+        else:
+            synthesized[name] = "jqvet-placeholder"
+    return synthesized, dirs
+
+
+def compose_profiles(doc: dict) -> list[str]:
+    """Sorted unique profile names declared across `services` in raw compose YAML."""
+    found: set[str] = set()
+    for cfg in ((doc or {}).get("services") or {}).values():
+        if isinstance(cfg, dict) and isinstance(cfg.get("profiles"), list):
+            for p in cfg["profiles"]:
+                if isinstance(p, str) and p:
+                    found.add(p)
+    return sorted(found)
+
+
 def temp_home() -> Path:
     """An empty HOME for the resolution, so `${HOME}` never resolves to the real home. The
     docker CLI finds its compose plugin under $HOME/.docker/cli-plugins on some installs, so
@@ -238,12 +276,15 @@ def read_problems(compose_file: Path, source: Path, env: dict[str, str]) -> list
 # --- the resolved config --------------------------------------------------
 
 
-def compose_config(files: list[Path], env: dict[str, str], project: str, timeout: int = 60) -> dict:
+def compose_config(files: list[Path], env: dict[str, str], project: str, timeout: int = 60,
+                   profiles: list[str] | None = None) -> dict:
     """`docker compose config --no-env-resolution --format json`: what compose resolves the
     files to, interpolated with `env`, with no .env file read from the target (--env-file
     /dev/null) and no host env inherited. Env files stay paths, so nothing reads them yet."""
     cmd = ["docker", "compose", "-p", project, "--env-file", os.devnull,
-           *(arg for f in files for arg in ("-f", str(f))), "config", "--no-env-resolution", "--format", "json"]
+           *(arg for f in files for arg in ("-f", str(f))),
+           *(arg for p in (profiles or ()) for arg in ("--profile", p)),
+           "config", "--no-env-resolution", "--format", "json"]
     try:
         done = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, env=env,
                               cwd=files[0].parent)
@@ -348,7 +389,20 @@ def service_problems(svc: str, cfg: dict, roots: list[Path], allowed_volumes: se
     return out
 
 
-def host_problems(doc: dict, roots: list[Path]) -> list[str]:
+def is_docker_sock(source: str) -> bool:
+    return source == "/var/run/docker.sock" or source.endswith("/docker.sock")
+
+
+def should_strip_bind(volume: dict, roots: list[Path], strip_host_mounts: bool, dind: bool) -> bool:
+    if volume.get("type") != "bind":
+        return False
+    source = str(volume.get("source") or "")
+    if not source.startswith("/") or inside(source, roots):
+        return False
+    return strip_host_mounts or (dind and is_docker_sock(source))
+
+
+def host_problems(doc: dict, roots: list[Path], strip_host_mounts: bool = False, dind: bool = False) -> list[str]:
     """Pass 1: what names host state the jail cannot put back. Everything else (privileged,
     network_mode, ports, caps, devices...) is neutralized by the override instead, and the
     merged pass below proves it is gone."""
@@ -368,7 +422,8 @@ def host_problems(doc: dict, roots: list[Path]) -> list[str]:
                             "the daemon's network; DAST starts compose targets from the image they name")
         allowed = {n for n in doc.get("volumes") or {}}
         problems += [f"{svc}: volumes {problem}" for v in cfg.get("volumes") or []
-                     if (problem := mount_problem(v, roots, allowed))]
+                     if not should_strip_bind(v, roots, strip_host_mounts, dind)
+                     and (problem := mount_problem(v, roots, allowed))]
     if not services(doc):
         problems.append("the compose file defines no service")
     return problems
@@ -408,21 +463,43 @@ def yaml_value(value: str) -> str:
     return json.dumps(value)
 
 
-def override_lines(svc: str, cfg: dict, mem: str, jail_network: str, env: dict[str, str]) -> list[str]:
+def override_lines(svc: str, cfg: dict, mem: str, jail_network: str, env: dict[str, str],
+                   allowed_volumes: set[str] | None = None, roots: list[Path] | None = None,
+                   strip_host_mounts: bool = False, dind: bool = False,
+                   stripped: list[str] | None = None) -> list[str]:
     """One service's override: the neutralized fields, the volumes put back (the clone's own
-    binds and tmpfs, then the sandbox's CA and planted home), the sandbox's environment (the
-    proxy, the CA and the canaries, which win over the target's own), the limits and the
-    jail network."""
+    binds, project-scoped volumes, and tmpfs, then the sandbox's CA and planted home), the
+    sandbox's environment (the proxy, the CA and the canaries, which win over the target's own),
+    the limits and the jail network."""
     lines = [f"  {svc}:"]
     lines += [f"    {field}: {value}" for field, value in NEUTRALIZED.items() if field in cfg or field in ALWAYS]
     lines.append("    cap_drop: !override [ALL]")
     requested = [c for c in cfg.get("cap_add") or [] if c in ALLOWED_CAPS]
     lines.append("    cap_add: !override [" + ", ".join(dict.fromkeys([*BASE_CAPS, *requested])) + "]")
-    kept = [v for v in cfg.get("volumes") or [] if v.get("type") in ("bind", "tmpfs")]
-    mounts = [f"{v['source']}:{v['target']}" + (":ro" if v.get("read_only") else "") for v in kept]
+    allowed = set() if allowed_volumes is None else allowed_volumes
+    mounts: list[str] = []
+    tmpfs_targets: list[str] = []
+    for v in cfg.get("volumes") or []:
+        kind, source, target = v.get("type"), str(v.get("source") or ""), v.get("target")
+        ro = ":ro" if v.get("read_only") else ""
+        if kind == "bind":
+            if roots is None or (source.startswith("/") and inside(source, roots)):
+                mounts.append(f"{source}:{target}{ro}")
+            elif stripped is not None and (strip_host_mounts or (dind and is_docker_sock(source))):
+                if dind and is_docker_sock(source):
+                    stripped.append(f"{svc}: volumes replaced docker.sock with jailed dind sidecar")
+                else:
+                    stripped.append(f"{svc}: volumes stripped outside-clone mount {source} -> {target}")
+        elif kind == "volume" and source in allowed:
+            mounts.append(f"{source}:{target}{ro}")
+        elif kind == "tmpfs" and target:
+            tmpfs_targets.append(str(target))
     lines += ["    volumes: !override",
               *[f"      - {yaml_value(m)}" for m in mounts],
               '      - "./ca:/ca:ro"', '      - "./home:/root"']
+    if tmpfs_targets:
+        all_tmpfs = list(dict.fromkeys([*(cfg.get("tmpfs") or []), *tmpfs_targets]))
+        lines.append("    tmpfs: !override [" + ", ".join(yaml_value(t) for t in all_tmpfs) + "]")
     if env:
         lines.append("    environment:")
         lines += [f"      {k}: {yaml_value(v)}" for k, v in env.items()]
@@ -431,15 +508,19 @@ def override_lines(svc: str, cfg: dict, mem: str, jail_network: str, env: dict[s
     return lines
 
 
-def override(doc: dict, project: str, jail_network: str, mem: str, env: dict[str, str]) -> str:
+def override(doc: dict, project: str, jail_network: str, mem: str, env: dict[str, str],
+             roots: list[Path] | None = None, strip_host_mounts: bool = False,
+             dind: bool = False, stripped: list[str] | None = None) -> str:
     """The compose override layered after the target's resolved config: the sandbox's jail
     network (internal: no route out but the proxy), and per service the neutralized fields,
     the limits, the sandbox's mounts and environment. The target's volumes are renamed
     project-scoped, so `down -v` removes them and never the user's."""
+    allowed_volumes, _ = plain_volumes(doc)
     lines = ["# Written by jq-vet (compose_sanitize.py): the target's compose file, put back in the jail.",
              "services:"]
     for svc, cfg in services(doc).items():
-        lines += override_lines(svc, cfg, mem, jail_network, env)
+        lines += override_lines(svc, cfg, mem, jail_network, env, allowed_volumes=allowed_volumes,
+                                roots=roots, strip_host_mounts=strip_host_mounts, dind=dind, stripped=stripped)
     lines += ["networks:", f"  {JAIL}:", "    external: true", f"    name: {jail_network}"]
     names = list(doc.get("volumes") or {})
     if names:
@@ -467,51 +548,113 @@ def port(cfg: dict) -> int | None:
     return None
 
 
-def pick_port(doc: dict) -> tuple[str, int] | None:
-    """The service and port the scanner starts from: the first service in file order that
-    has an expose or a published port."""
-    for svc, cfg in services(doc).items():
+def pick_port(doc: dict, service: str | None = None) -> tuple[str, int] | None:
+    """The service and port the scanner starts from: `service`'s port if named, else the first
+    service in file order whose port is not a known DB/queue port, falling back to any port."""
+    svcs = services(doc)
+    if service is not None:
+        if service not in svcs:
+            raise ComposeError(
+                f"service {service!r} is not in the compose file (services: {', '.join(sorted(svcs)) or 'none'})"
+            )
+        p = port(svcs[service])
+        return (service, p) if p else None
+    fallback = None
+    for svc, cfg in svcs.items():
         if (p := port(cfg)):
-            return svc, p
-    return None
+            if p not in NON_HTTP_PORTS:
+                return svc, p
+            if fallback is None:
+                fallback = (svc, p)
+    return fallback
 
 
 # --- cli --------------------------------------------------------------------
 
 
 def sanitize(source: Path, compose_file: Path, box: Path, project: str, jail_network: str, mem: str,
-             env: dict[str, str] | None = None, container_env: dict[str, str] | None = None) -> dict:
+             env: dict[str, str] | None = None, container_env: dict[str, str] | None = None,
+             profiles: list[str] | None = None, extra_env: dict[str, str] | None = None,
+             service: str | None = None, strip_host_mounts: bool = False, dind: bool = False) -> dict:
     """Resolve, check, write and re-check the override. Returns {target_file, override_file,
-    service, port, services, neutralized} or raises ComposeError naming what is refused. The
-    override is resolved again with the target's config and refused if a denied field
-    survived it: the merge is docker's, so only docker can say the jail won. `env` is the
-    host environment (scrubbed before use); `container_env` is what the target's services get
-    (the sandbox's proxy, CA and canaries)."""
-    env = dict(env or os.environ)
+    service, port, services, profiles, synthesized_vars, neutralized} or raises ComposeError
+    naming what is refused. The override is resolved again with the target's config and refused
+    if a denied field survived it: the merge is docker's, so only docker can say the jail won.
+    `env` is the host environment (scrubbed before use); `container_env` is what the target's
+    services get (the sandbox's proxy, CA and canaries)."""
+    env = dict(os.environ if env is None else env)
     home = temp_home()
     try:
-        scrubbed = {**scrubbed_env(env), "HOME": str(home), "COMPOSE_FILE": "",
+        raw_text = compose_file.read_text(encoding="utf-8")
+        base_scrubbed = scrubbed_env(env)
+        synthesized, synth_dirs = synthesize_required_vars(
+            raw_text, {**base_scrubbed, **(extra_env or {})}, box.resolve() / "target-data"
+        )
+        for d in synth_dirs:
+            Path(d).mkdir(parents=True, exist_ok=True)
+        scrubbed = {**base_scrubbed, **synthesized, **(extra_env or {}), "HOME": str(home), "COMPOSE_FILE": "",
                     "COMPOSE_PROJECT_NAME": project, "DOCKER_HOST": env.get("DOCKER_HOST", ""),
                     "PATH": env.get("PATH", "/usr/bin:/bin")}
         if problems := read_problems(compose_file, source.resolve(), scrubbed):
             raise ComposeError("the target's compose file is refused: " + "; ".join(problems))
-        doc = compose_config([compose_file], scrubbed, project)
+        raw_doc = yaml.load(raw_text, Loader=Tolerant)  # noqa: S506 - Tolerant is SafeLoader
+        if profiles is None:
+            used_profiles: list[str] = []
+            doc = compose_config([compose_file], scrubbed, project)
+            raw_profiles = compose_profiles(raw_doc)
+            if raw_profiles:
+                picked0 = pick_port(doc)
+                no_http = picked0 is None or picked0[1] in NON_HTTP_PORTS
+                omits_profiled = any(
+                    svc_name not in services(doc)
+                    for svc_name, cfg in ((raw_doc or {}).get("services") or {}).items()
+                    if isinstance(cfg, dict) and cfg.get("profiles")
+                )
+                if no_http or omits_profiled:
+                    used_profiles = raw_profiles
+                    doc = compose_config([compose_file], scrubbed, project, profiles=used_profiles)
+        else:
+            used_profiles = list(profiles)
+            doc = compose_config([compose_file], scrubbed, project, profiles=used_profiles)
         roots = [source.resolve(), box.resolve()]
-        if problems := host_problems(doc, roots):
+        if problems := host_problems(doc, roots, strip_host_mounts=strip_host_mounts, dind=dind):
             raise ComposeError("the target's compose file is refused: " + "; ".join(problems))
+        effective_env = dict(container_env or {})
+        if dind:
+            effective_env["DOCKER_HOST"] = "tcp://dind:2375"
         (box / TARGET_FILE).write_text(
             "# The target's compose file as docker compose resolved it, with a scrubbed environment.\n"
             + json.dumps(doc, indent=2, sort_keys=True) + "\n")
-        (box / OVERRIDE_FILE).write_text(override(doc, project, jail_network, mem, container_env or {}))
-        merged = compose_config([box / TARGET_FILE, box / OVERRIDE_FILE], scrubbed, project)
+        stripped_notes: list[str] = []
+        (box / OVERRIDE_FILE).write_text(
+            override(doc, project, jail_network, mem, effective_env,
+                     roots=roots, strip_host_mounts=strip_host_mounts, dind=dind, stripped=stripped_notes)
+        )
+        merged = compose_config([box / TARGET_FILE, box / OVERRIDE_FILE], scrubbed, project, profiles=used_profiles)
         if survived := check(merged, roots, set(services(doc))):
             raise ComposeError("the override did not neutralize: " + "; ".join(survived))
-        picked = pick_port(doc)
+        picked = pick_port(doc, service=service)
+        notes = neutralized(doc) + stripped_notes
+        if synthesized:
+            notes.append("env: synthesized required variables: " + ", ".join(sorted(synthesized)))
         return {"target_file": str(box / TARGET_FILE), "override_file": str(box / OVERRIDE_FILE),
-                "service": picked[0] if picked else None, "port": picked[1] if picked else None,
-                "services": sorted(services(doc)), "neutralized": neutralized(doc)}
+                "service": picked[0] if picked else service, "port": picked[1] if picked else None,
+                "services": sorted(services(doc)), "profiles": used_profiles,
+                "synthesized_vars": sorted(synthesized), "neutralized": notes}
     finally:
         shutil.rmtree(home, ignore_errors=True)
+
+
+def parse_env_pairs(pairs: list[str]) -> dict[str, str]:
+    out: dict[str, str] = {}
+    for pair in pairs:
+        if "=" not in pair:
+            raise ComposeError(f"--env expects KEY=VAL, got {pair!r}")
+        key, val = pair.split("=", 1)
+        if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key):
+            raise ComposeError(f"--env key {key!r} is not a valid variable name")
+        out[key] = val
+    return out
 
 
 def main(argv=None) -> int:
@@ -524,12 +667,22 @@ def main(argv=None) -> int:
     s.add_argument("--project", required=True, help=f"the compose project ({PROJECT_PREFIX}<n>)")
     s.add_argument("--jail", required=True, help="the sandbox's jail network (docker network name)")
     s.add_argument("--mem", default="2g")
+    s.add_argument("--profile", action="append", default=[], metavar="NAME", help="compose profile to enable")
+    s.add_argument("--env", action="append", default=[], metavar="KEY=VAL", help="explicit environment variable")
+    s.add_argument("--service", metavar="NAME", help="target service to scan")
+    s.add_argument("--strip-host-mounts", action="store_true", help="strip outside-clone bind mounts")
+    s.add_argument("--dind", action="store_true", help="replace docker.sock with jailed dind sidecar")
     args = ap.parse_args(argv)
     try:
         if not args.project.startswith(PROJECT_PREFIX):
             raise ComposeError(f"the project must start with {PROJECT_PREFIX} (never the user's own stack)")
-        print(json.dumps(sanitize(args.source.expanduser(), args.compose.expanduser(), args.box.expanduser(),
-                                  args.project, args.jail, args.mem), indent=2))
+        extra_env = parse_env_pairs(args.env)
+        print(json.dumps(sanitize(
+            args.source.expanduser(), args.compose.expanduser(), args.box.expanduser(),
+            args.project, args.jail, args.mem,
+            profiles=args.profile or None, extra_env=extra_env or None, service=args.service,
+            strip_host_mounts=args.strip_host_mounts, dind=args.dind,
+        ), indent=2))
     except ComposeError as e:
         print(f"compose_sanitize: {e}", file=sys.stderr)
         return 1

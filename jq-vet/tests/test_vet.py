@@ -1530,6 +1530,51 @@ def test_the_compose_file_is_the_shallowest_match_with_a_root_compose_yaml_first
     assert vet.compose_file(src, cfg) == src / "docker/docker-compose.yaml"
 
 
+def test_vet_dast_forwards_compose_flags_and_surfaces_stripped_mounts_as_gap(
+        tmp_path, src, isolated, fake_sandbox, fake_templates, fake_nuclei):
+    write(src, "compose.yaml", "services:\n  app:\n    image: app:1\n")
+    out = pending_dast_run(tmp_path, src, isolated)
+    fake_sandbox(
+        web_summary(),
+        nuclei=NUCLEI_FIXTURE.read_text(),
+        zap=ZAP_FIXTURE.read_text(),
+        compose={"neutralized": ["platform: volumes stripped outside-clone mount /var/run/docker.sock -> /var/run/docker.sock"]},
+    )
+    assert vet.main([
+        "dast", str(out),
+        "--env", "FOO=bar",
+        "--compose-profile", "platform",
+        "--service", "platform",
+        "--strip-host-mounts",
+    ]) == 0
+    prepare = fake_sandbox()[0]
+    assert prepare[prepare.index("--env") + 1] == "FOO=bar"
+    assert prepare[prepare.index("--compose-profile") + 1] == "platform"
+    assert prepare[prepare.index("--service") + 1] == "platform"
+    assert "--strip-host-mounts" in prepare
+    assert "--dind" not in prepare
+    summary = json.loads((out / "raw/dast-summary.json").read_text())
+    assert any("stripped outside-clone mount" in g for g in summary["coverage_gaps"])
+    assert "stripped outside-clone mount" in (out / "raw/dast-report.md").read_text()
+
+
+def test_vet_dast_forwards_dind_and_does_not_add_stripped_mount_gap(
+        tmp_path, src, isolated, fake_sandbox, fake_templates, fake_nuclei):
+    write(src, "compose.yaml", "services:\n  app:\n    image: app:1\n")
+    out = pending_dast_run(tmp_path, src, isolated)
+    fake_sandbox(
+        web_summary(),
+        nuclei=NUCLEI_FIXTURE.read_text(),
+        zap=ZAP_FIXTURE.read_text(),
+        compose={"neutralized": ["platform: volumes stripped outside-clone mount /etc/x -> /x"]},
+    )
+    assert vet.main(["dast", str(out), "--dind"]) == 0
+    prepare = fake_sandbox()[0]
+    assert "--dind" in prepare
+    summary = json.loads((out / "raw/dast-summary.json").read_text())
+    assert not any("stripped outside-clone mount" in g for g in summary["coverage_gaps"])
+
+
 def test_the_dast_prompt_says_how_to_start_the_target_and_where_the_scan_writes(tmp_path, src, isolated):
     stub(isolated, "docker", "exit 0")
     write(src, "manage.py", "")

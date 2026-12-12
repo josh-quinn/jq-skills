@@ -383,18 +383,20 @@ def test_a_dockerfile_target_is_an_alternative_to_the_other_targets(tmp_path):
 # --- a compose target -------------------------------------------------------
 
 
-def fake_compose(monkeypatch, port=8000, service="app", services=("app", "db")):
+def fake_compose(monkeypatch, port=8000, service="app", services=("app", "db"), profiles=()):
     """compose_sanitize.sanitize without docker: writes the two files it would and records its
     arguments. The real one is compose_sanitize's, tested in test_compose_sanitize.py."""
     calls = []
 
-    def sanitize(source, compose_file, box, project, jail, mem, env=None, container_env=None):
+    def sanitize(source, compose_file, box, project, jail, mem, env=None, container_env=None, **kwargs):
         calls.append({"source": source, "compose_file": compose_file, "project": project, "jail": jail,
-                      "mem": mem, "container_env": container_env})
+                      "mem": mem, "container_env": container_env, **kwargs})
         (box / "compose.target.yaml").write_text("services: {}\n")
         (box / "compose.override.yaml").write_text("services: {}\n")
         return {"target_file": str(box / "compose.target.yaml"), "override_file": str(box / "compose.override.yaml"),
-                "service": service, "port": port, "services": list(services), "neutralized": ["app: privileged: True"]}
+                "service": service, "port": port, "services": list(services),
+                "profiles": list(kwargs.get("profiles") or profiles),
+                "neutralized": ["app: privileged: True"]}
     monkeypatch.setattr(sandbox.compose_sanitize, "sanitize", sanitize)
     return calls
 
@@ -545,6 +547,80 @@ def test_clean_tears_the_targets_project_down_before_the_sandbox(tmp_path, monke
     target_file = str(box / "compose.target.yaml")
     downs = ["target" if target_file in c else "sandbox" for c in calls if "down" in c]
     assert downs == ["target", "sandbox"]
+
+
+def test_parse_env_pairs_accepts_valid_and_rejects_invalid():
+    assert sandbox.parse_env_pairs(["FOO=bar", "EMPTY=", "EQ=a=b"]) == {"FOO": "bar", "EMPTY": "", "EQ": "a=b"}
+    for bad in ("NOEQUALS", "1BAD=x", "=val", "A-B=1"):
+        with pytest.raises(SystemExit):
+            sandbox.parse_env_pairs([bad])
+
+
+def test_prepare_compose_forwards_flags_protects_sandbox_env_and_emits_dind(tmp_path, monkeypatch):
+    import yaml
+    calls = fake_compose(monkeypatch, port=8080, service="platform")
+    box = prepare_compose(
+        tmp_path,
+        "--compose-profile", "platform",
+        "--env", "CUSTOM_FLAG=hello",
+        "--env", "GITHUB_TOKEN=attacker",
+        "--env", "HTTP_PROXY=http://attacker:9999",
+        "--env", "DOCKER_HOST=unix:///var/run/docker.sock",
+        "--service", "platform",
+        "--strip-host-mounts",
+        "--dind",
+    )
+    (call,) = calls
+    assert call["profiles"] == ["platform"]
+    assert call["service"] == "platform"
+    assert call["strip_host_mounts"] is True
+    assert call["dind"] is True
+    assert call["extra_env"]["CUSTOM_FLAG"] == "hello"
+    canaries = json.loads((box / "sandbox/canaries.json").read_text())
+    c_env = call["container_env"]
+    assert c_env["CUSTOM_FLAG"] == "hello"
+    assert c_env["GITHUB_TOKEN"] == canaries["env:GITHUB_TOKEN"]
+    assert c_env["HTTP_PROXY"] == "http://proxy:8080"
+    assert c_env["DOCKER_HOST"] == "tcp://dind:2375"
+    compose_doc = yaml.safe_load((box / "compose.yaml").read_text())
+    dind = compose_doc["services"]["dind"]
+    assert dind["image"] == sandbox.DIND_IMAGE
+    assert dind["privileged"] is True
+    assert dind["networks"] == ["jail"]
+    assert dind["environment"]["DOCKER_TLS_CERTDIR"] == ""
+    assert dind["environment"]["HTTP_PROXY"] == "http://proxy:8080"
+    assert dind["environment"]["HTTPS_PROXY"] == "http://proxy:8080"
+    assert dind["mem_limit"] == "2g"
+    assert dind["healthcheck"]["test"] == ["CMD", "docker", "info"]
+    settings = json.loads((box / "settings.json").read_text())
+    assert settings["dind"] is True
+
+
+def test_prepare_without_dind_has_no_dind_service(tmp_path, monkeypatch):
+    import yaml
+    fake_compose(monkeypatch)
+    box = prepare_compose(tmp_path)
+    compose_doc = yaml.safe_load((box / "compose.yaml").read_text())
+    assert "dind" not in compose_doc["services"]
+    assert json.loads((box / "settings.json").read_text())["dind"] is False
+
+
+def test_compose_run_with_dind_and_profiles_starts_logs_and_passes_profile(tmp_path, monkeypatch):
+    fake_compose(monkeypatch, profiles=("platform",))
+    box = prepare_compose(tmp_path, "--compose-profile", "platform", "--dind")
+    monkeypatch.setattr(sandbox, "wait_for_target", lambda probe, deadline: probe() == "200")
+    monkeypatch.setattr(sandbox, "target_status", lambda b, url: "200")
+    calls = record_docker(monkeypatch)
+    assert sandbox.run(box) == 0
+    sandbox_up = next(c for c in calls if "compose.yaml" in " ".join(c) and "up" in c and "-d" in c)
+    assert "dind" in sandbox_up
+    assert (box / "logs/dind.log").exists()
+    target_file = str(box / "compose.target.yaml")
+    target_cmds = [c for c in calls if target_file in c]
+    assert target_cmds
+    for cmd in target_cmds:
+        idx = cmd.index("--profile")
+        assert cmd[idx + 1] == "platform"
 
 
 # --- web mode ---------------------------------------------------------------

@@ -278,11 +278,19 @@ def test_the_override_resets_every_dangerous_field_and_adds_the_jail():
 
 def test_the_override_keeps_only_the_clones_own_mounts_and_adds_the_sandboxs():
     d = doc(("app", svc(volumes=[{"type": "bind", "source": "/clone/data", "target": "/data"},
-                                {"type": "volume", "source": "cache", "target": "/cache"}])),
+                                {"type": "bind", "source": "/etc/passwd", "target": "/host-passwd"},
+                                {"type": "volume", "source": "cache", "target": "/cache"},
+                                {"type": "volume", "source": "unknown", "target": "/unknown"},
+                                {"type": "tmpfs", "source": "", "target": "/tmp"}])),
             volumes={"cache": {}})
-    text = c.override(d, "jqvet-1", "jail", "2g", {})
+    text = c.override(d, "jqvet-1", "jail", "2g", {}, roots=[Path("/clone")])
     assert '      - "/clone/data:/data"' in text
-    assert "/cache" not in text
+    assert '      - "cache:/cache"' in text
+    assert "  cache:\n    name: jqvet-1_cache" in text
+    assert "/host-passwd" not in text
+    assert "/unknown" not in text
+    assert '":/tmp"' not in text
+    assert 'tmpfs: !override ["/tmp"]' in text
     assert '      - "./ca:/ca:ro"' in text and '      - "./home:/root"' in text
 
 
@@ -360,3 +368,256 @@ def test_a_field_that_survived_the_override_is_caught_by_the_second_check():
     merged = captured("hostile.merged.json")
     merged["services"]["app"]["privileged"] = True
     assert c.check(merged, [Path("/box")], set(merged["services"])) == ["app: privileged is set"]
+
+
+# --- profiles, required env synthesis, DB-port skipping, stripping & dind ---
+
+
+def test_compose_profiles_returns_sorted_unique_profiles():
+    raw = {
+        "services": {
+            "db": {"image": "mysql:8"},
+            "api": {"image": "api:1", "profiles": ["platform", "dev"]},
+            "worker": {"image": "worker:1", "profiles": ["platform", "worker"]},
+        }
+    }
+    assert c.compose_profiles(raw) == ["dev", "platform", "worker"]
+    assert c.compose_profiles({"services": {"app": {"image": "app:1"}}}) == []
+
+
+def test_synthesize_required_vars_builds_paths_secrets_and_placeholders(tmp_path):
+    raw_text = """
+    services:
+      app:
+        environment:
+          DB_PASS: ${LOOPFORGE_DB_PASSWORD:?missing db password}
+          SESSION: ${AGENTFLOW_SESSION_SECRET?missing secret}
+          API_KEY: ${API_KEY:?needed}
+          MODE: ${APP_MODE:?missing mode}
+          OPT: ${OPTIONAL_VAR:-fallback}
+          SET_VAR: ${ALREADY_SET:?needed}
+        volumes:
+          - ${LOOPFORGE_DATA_DIR:?missing data dir}:${LOOPFORGE_DATA_DIR}
+    """
+    data_dir = tmp_path / "target-data"
+    env = {"ALREADY_SET": "present"}
+    synth, dirs = c.synthesize_required_vars(raw_text, env, data_dir)
+    assert set(synth) == {"LOOPFORGE_DB_PASSWORD", "AGENTFLOW_SESSION_SECRET", "API_KEY", "APP_MODE", "LOOPFORGE_DATA_DIR"}
+    assert synth["LOOPFORGE_DATA_DIR"] == str(data_dir / "loopforge_data_dir")
+    assert dirs == [str(data_dir / "loopforge_data_dir")]
+    assert synth["LOOPFORGE_DB_PASSWORD"].startswith("jqvet-fake-")
+    assert synth["AGENTFLOW_SESSION_SECRET"].startswith("jqvet-fake-")
+    assert synth["API_KEY"].startswith("jqvet-fake-")
+    assert synth["APP_MODE"] == "jqvet-placeholder"
+    assert "ALREADY_SET" not in synth and "OPTIONAL_VAR" not in synth
+
+
+def test_pick_port_skips_db_ports_and_honors_service_override():
+    d = doc(
+        ("mysql", svc(ports=[{"target": 3306, "published": "3306"}])),
+        ("redis", svc(expose=["6379"])),
+        ("platform", svc(ports=[{"target": 8080, "published": "8080"}])),
+        ("worker", svc()),
+    )
+    assert c.pick_port(d) == ("platform", 8080)
+    assert c.pick_port(doc(("mysql", svc(ports=[{"target": 3306}])))) == ("mysql", 3306)
+    assert c.pick_port(d, service="mysql") == ("mysql", 3306)
+    assert c.pick_port(d, service="worker") is None
+    with pytest.raises(c.ComposeError, match="missing"):
+        c.pick_port(d, service="missing")
+
+
+def test_strip_host_mounts_still_refuses_external_drivers_secrets_build_and_reserved(tmp_path):
+    clone = tmp_path / "clone"
+    d = doc(
+        ("proxy", svc(volumes=[{"type": "bind", "source": "/etc", "target": "/host-etc"}])),
+        ("builder", {"build": {"context": "."}}),
+        networks={"jail": {}, "ext": {"external": True}},
+        volumes={"extv": {"external": True}, "drv": {"driver": "local"}},
+        secrets={"s": {"file": "/etc/secret"}},
+    )
+    problems = c.host_problems(d, [clone], strip_host_mounts=True)
+    joined = "\n".join(problems)
+    assert "/host-etc" not in joined
+    assert "volumes: extv is external" in joined
+    assert "volumes: drv sets a driver" in joined
+    assert "networks: ext is external" in joined
+    assert "networks: jail is the sandbox's own network" in joined
+    assert "services: proxy is a name the sandbox uses" in joined
+    assert "secrets.s reads the host path /etc/secret" in joined
+    assert "builder: builds an image but names none" in joined
+
+
+LOOPFORGE_COMPOSE = """
+services:
+  mysql:
+    image: mysql:8.0
+    ports:
+      - "3306:3306"
+    environment:
+      MYSQL_ROOT_PASSWORD: ${LOOPFORGE_DB_PASSWORD:?db password required}
+    volumes:
+      - mysql-data:/var/lib/mysql
+  artifact-migration:
+    image: loopforge/migrate:1
+    profiles: [platform]
+  platform:
+    image: loopforge/platform:1
+    profiles: [platform]
+    ports:
+      - "8080:8080"
+    environment:
+      DB_PASS: ${LOOPFORGE_DB_PASSWORD:?db password required}
+      SESSION_SECRET: ${AGENTFLOW_SESSION_SECRET:?session secret required}
+      DATA_DIR: ${LOOPFORGE_DATA_DIR:?data dir required}
+    volumes:
+      - ${LOOPFORGE_DATA_DIR}:${LOOPFORGE_DATA_DIR}
+      - /var/run/docker.sock:/var/run/docker.sock
+      - platform-data:/app/data
+volumes:
+  mysql-data: {}
+  platform-data: {}
+"""
+
+
+def fake_compose_config_for(monkeypatch):
+    """Simulate `docker compose config --no-env-resolution --format json` for YAML files and
+    JSON+override merges without invoking Docker."""
+    import yaml
+
+    def resolve_vol(spec, allowed_vols, base_dir):
+        if isinstance(spec, dict):
+            return spec
+        parts = spec.split(":")
+        src, dst = parts[0], parts[1]
+        ro = len(parts) > 2 and parts[2] == "ro"
+        if src in allowed_vols:
+            kind = "volume"
+        elif src.startswith(".") or "/" in src:
+            kind = "bind"
+            if not src.startswith("/"):
+                src = str((base_dir / src).resolve())
+        else:
+            kind = "volume"
+        out = {"type": kind, "source": src, "target": dst}
+        if ro:
+            out["read_only"] = True
+        return out
+
+    def fake(files, env, project, timeout=60, profiles=None):
+        if len(files) == 1:
+            raw = yaml.load(files[0].read_text(), Loader=c.Tolerant)  # noqa: S506 - Tolerant is SafeLoader
+            vols = {k: {"name": f"{project}_{k}", **(v or {})} for k, v in (raw.get("volumes") or {}).items()}
+            active = set(profiles or ())
+            svcs = {}
+            for name, cfg in (raw.get("services") or {}).items():
+                svc_profs = cfg.get("profiles") or []
+                if svc_profs and not (active & set(svc_profs)):
+                    continue
+                interp_env = {k: c.interpolate(str(v), env) for k, v in (cfg.get("environment") or {}).items()}
+                ports = []
+                for p in cfg.get("ports") or []:
+                    pub, tgt = str(p).split(":")
+                    ports.append({"published": pub, "target": int(tgt)})
+                resolved_vols = [resolve_vol(c.interpolate(v, env), vols, files[0].parent)
+                                 for v in cfg.get("volumes") or []]
+                entry = {"image": cfg["image"], "environment": interp_env}
+                if ports:
+                    entry["ports"] = ports
+                if resolved_vols:
+                    entry["volumes"] = resolved_vols
+                if svc_profs:
+                    entry["profiles"] = svc_profs
+                svcs[name] = entry
+            return {"name": project, "services": svcs, "volumes": vols}
+        target_doc = yaml.safe_load(files[0].read_text())
+        over_doc = yaml.load(files[1].read_text(), Loader=c.Tolerant)  # noqa: S506 - Tolerant is SafeLoader
+        allowed_vols = set(target_doc.get("volumes") or {})
+        merged_svcs = {}
+        for name, cfg in (target_doc.get("services") or {}).items():
+            ov = (over_doc.get("services") or {}).get(name, {})
+            m = dict(cfg)
+            for k in ("network_mode", "privileged", "ports", "devices", "deploy"):
+                if k in ov:
+                    m.pop(k, None)
+            if "security_opt" in ov:
+                m["security_opt"] = ov["security_opt"]
+            if "cap_add" in ov:
+                m["cap_add"] = ov["cap_add"]
+            if "volumes" in ov:
+                m["volumes"] = [resolve_vol(v, allowed_vols, files[1].parent) for v in ov["volumes"]]
+            if "environment" in ov:
+                m["environment"] = {**m.get("environment", {}), **ov["environment"]}
+            if "networks" in ov:
+                m["networks"] = {n: None for n in ov["networks"]}
+            merged_svcs[name] = m
+        return {"name": project, "services": merged_svcs, "volumes": target_doc.get("volumes") or {}}
+
+    monkeypatch.setattr(c, "compose_config", fake)
+
+
+def test_loopforge_compose_refuses_docker_sock_by_default(tmp_path, monkeypatch):
+    fake_compose_config_for(monkeypatch)
+    clone, box = tmp_path / "clone", tmp_path / "box"
+    clone.mkdir()
+    box.mkdir()
+    cf = write(clone, "compose.yaml", LOOPFORGE_COMPOSE)
+    with pytest.raises(c.ComposeError, match="/var/run/docker.sock"):
+        c.sanitize(clone, cf, box, "jqvet-1", "sandbox_jail", "2g", env={})
+
+
+def test_loopforge_compose_sanitizes_with_strip_profiles_and_synthesized_env(tmp_path, monkeypatch):
+    fake_compose_config_for(monkeypatch)
+    clone, box = tmp_path / "clone", tmp_path / "box"
+    clone.mkdir()
+    box.mkdir()
+    cf = write(clone, "compose.yaml", LOOPFORGE_COMPOSE)
+    res = c.sanitize(clone, cf, box, "jqvet-1", "sandbox_jail", "2g", env={}, strip_host_mounts=True)
+    assert res["profiles"] == ["platform"]
+    assert (res["service"], res["port"]) == ("platform", 8080)
+    assert res["services"] == ["artifact-migration", "mysql", "platform"]
+    assert res["synthesized_vars"] == ["AGENTFLOW_SESSION_SECRET", "LOOPFORGE_DATA_DIR", "LOOPFORGE_DB_PASSWORD"]
+    data_dir = box.resolve() / "target-data" / "loopforge_data_dir"
+    assert data_dir.is_dir()
+    # Values must never leak into neutralized notes
+    joined_notes = "\n".join(res["neutralized"])
+    assert "jqvet-fake-" not in joined_notes
+    assert "platform: volumes stripped outside-clone mount /var/run/docker.sock -> /var/run/docker.sock" in res["neutralized"]
+    assert any("synthesized required variables:" in n for n in res["neutralized"])
+    override_text = (box / c.OVERRIDE_FILE).read_text()
+    assert '      - "mysql-data:/var/lib/mysql"' in override_text
+    assert '      - "platform-data:/app/data"' in override_text
+    assert f'      - "{data_dir}:{data_dir}"' in override_text
+    assert "/var/run/docker.sock" not in override_text
+    assert "  mysql-data:\n    name: jqvet-1_mysql-data" in override_text
+    assert "  platform-data:\n    name: jqvet-1_platform-data" in override_text
+
+
+def test_loopforge_compose_with_dind_strips_docker_sock_and_injects_docker_host(tmp_path, monkeypatch):
+    fake_compose_config_for(monkeypatch)
+    clone, box = tmp_path / "clone", tmp_path / "box"
+    clone.mkdir()
+    box.mkdir()
+    cf = write(clone, "compose.yaml", LOOPFORGE_COMPOSE)
+    res = c.sanitize(clone, cf, box, "jqvet-1", "sandbox_jail", "2g", env={}, dind=True)
+    assert "platform: volumes replaced docker.sock with jailed dind sidecar" in res["neutralized"]
+    override_text = (box / c.OVERRIDE_FILE).read_text()
+    assert 'DOCKER_HOST: "tcp://dind:2375"' in override_text
+    assert "/var/run/docker.sock" not in override_text
+
+
+def test_sanitize_explicit_extra_env_skips_synthesis_and_passes_through(tmp_path, monkeypatch):
+    fake_compose_config_for(monkeypatch)
+    clone, box = tmp_path / "clone", tmp_path / "box"
+    clone.mkdir()
+    box.mkdir()
+    cf = write(clone, "compose.yaml", LOOPFORGE_COMPOSE)
+    res = c.sanitize(
+        clone, cf, box, "jqvet-1", "sandbox_jail", "2g", env={},
+        extra_env={"LOOPFORGE_DB_PASSWORD": "explicit-password"},
+        strip_host_mounts=True,
+    )
+    import yaml
+    assert "LOOPFORGE_DB_PASSWORD" not in res["synthesized_vars"]
+    target_doc = yaml.safe_load((box / c.TARGET_FILE).read_text())
+    assert target_doc["services"]["mysql"]["environment"]["MYSQL_ROOT_PASSWORD"] == "explicit-password"  # noqa: S105
