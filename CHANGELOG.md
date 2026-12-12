@@ -6,6 +6,17 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Versions follow [SemVer
 
 ### Added
 
+- `jq-vet` CI: the workflow takes `ai_privacy` and `ai_pentest` and runs those agent checks with a
+  headless Claude Code on the runner ([ADR 0015](docs/adr/0015-run-the-ai-checks-in-ci-with-a-headless-claude-code-under-permission-rules.md)).
+  The credential is a `CLAUDE_CODE_OAUTH_TOKEN` repository secret (made with `claude setup-token`),
+  referenced by those two steps only. Claude Code is installed from a lockfile at one version;
+  `ci/run-agent.sh` runs the agent under `dontAsk` permission rules that name what it may read, write
+  and run, with two helper scripts (`ci/privacy.sh`, `ci/pentest-round.sh`) that never hold the token.
+  New: `vet.py prompt <run> <check> --ci` prints a pending check's prompt with the unattended-run
+  rules in front. Proved against the real CLI on a planted leaky package (three blockers found, no
+  denied calls) and on the XSS fixture (one verified finding, graded from the jail's own response);
+  not yet run on a GitHub runner. The job timeout is 150 minutes when `dast` or `ai_pentest` is on
+  (a DAST scan alone has a 65 minute budget), otherwise 60.
 - `jq-vet` CI: the workflow takes `dast` (with `dast_active`, `dast_start`, `dast_port`) and runs
   `vet.py dast` on the runner's Docker, the same unattended way it already runs `vet.py sandbox`.
   No API key or agent is needed (nuclei and ZAP are scanners).

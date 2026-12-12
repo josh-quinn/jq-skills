@@ -42,6 +42,9 @@ One repo for all the owner's agent skills. Each skill is a top-level folder with
 - Agent checks (`privacy-audit`, `sandbox`, `dast`, `ai-pentest`, `security-audit`) run through
   the driving coding agent, never through a separate model or API key (ADR 0006, 0014). The
   sandbox and DAST run the target's code in Docker and always ask the user first.
+- In CI the AI checks run through `jq-vet/ci/run-agent.sh` (a headless Claude Code, permission rules,
+  ADR 0015). Keep its allow rules narrow: a rule that widens what the agent may read, write or run
+  needs a test that says why, and the token stays in the two agent steps only.
 - `jq-vet/SKILL.md` is the detailed how-to: running it locally, agent checks, the DAST scan
   and AI pentest, and running it on GitHub (`jq-vet/ci/`) from a private repo.
 
