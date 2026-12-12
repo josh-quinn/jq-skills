@@ -1064,6 +1064,7 @@ def test_the_scan_script_runs_nuclei_then_zap_offline_with_the_marker():
     assert "-silent" in script  # no add-on update or install: the jail has no route out
     assert f"-Xmx{vet.ZAP_HEAP}" in script and "-J zap.json" in script
     assert vet.ZAP_HEAP == "2g"
+    assert "-config database.recoverylog=false" in script
     assert "[ -f /zap/wrk/zap.json ] && cp /zap/wrk/zap.json /logs/zap.json" in script
     assert "[ -f /zap/zap.out ] && cp /zap/zap.out /logs/zap.out" in script
     assert "2>/dev/null" not in script
@@ -1081,6 +1082,8 @@ def test_the_active_scan_script_runs_the_zap_full_scan_with_the_policy_and_the_h
     assert f"-c /sandbox/{vet.ZAP_POLICY.name}" in script
     assert "--hook /sandbox/zap-hook.py" in script
     assert "-config scanner.maxScanDurationInMins=$cap" in script
+    assert "-config database.recoverylog=false" in script
+    assert "-config scanner.persistTemporaryMessages=false" in script
     assert "cp /zap/wrk/zap-plus.json /logs/zap-plus.json" in script
     assert "-tags tech,detect,exposure,misconfig,vuln,xss,sqli,ssti,redirect,lfi" in script
     assert "-etags fuzz,dos,intrusive,brute-force,oast" in script

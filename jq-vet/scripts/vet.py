@@ -1248,7 +1248,7 @@ echo "== zap cap ${{cap}}m"
 zap_start=$(date +%s)
 timeout $(( cap * 60 + 120 )) python3 zap-full-scan.py -t "$url" -J zap.json -m {ZAP_SPIDER_MINUTES} -T {ZAP_PASSIVE_MINUTES} -I -j \\
   -c /sandbox/{ZAP_POLICY.name} --hook /sandbox/zap-hook.py \\
-  -z "-silent -Xmx{ZAP_HEAP} {zap_marker}{zap_auth_arg} -config scanner.maxScanDurationInMins=$cap"
+  -z "-silent -Xmx{ZAP_HEAP} {zap_marker}{zap_auth_arg} -config database.recoverylog=false -config scanner.persistTemporaryMessages=false -config scanner.maxScanDurationInMins=$cap"
 """ if active else f"""\
 echo "== zap: $url (baseline: spider {ZAP_SPIDER_MINUTES} min, then passive scan)"
 mkdir -p /zap/wrk
@@ -1256,7 +1256,7 @@ cd /zap
 rem=$(remaining); [ "$rem" -ge 120 ] || rem=120
 zap_start=$(date +%s)
 timeout "$rem" python3 zap-baseline.py -t "$url" -J zap.json -m {ZAP_SPIDER_MINUTES} -T {ZAP_PASSIVE_MINUTES} -I -j \\
-  -z "-silent -Xmx{ZAP_HEAP} {zap_marker}{zap_auth_arg}"
+  -z "-silent -Xmx{ZAP_HEAP} {zap_marker}{zap_auth_arg} -config database.recoverylog=false"
 """
     auth_block = f"""\
 TARGET="${{url%/}}"
