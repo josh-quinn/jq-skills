@@ -2008,3 +2008,89 @@ def test_default_out_dir_is_under_data_dir_and_does_not_overwrite(tmp_path, src)
     runs = sorted((tmp_path / "data" / "vet" / "target").iterdir())
     assert len(runs) == 2
     assert all((r / "report.md").exists() for r in runs)
+
+
+def test_hydrate_clones_exact_sha_without_hooks_and_updates_source(tmp_path, src, isolated):
+    import shutil
+    write(src, "app.py", "print('v1')\n")
+    sha = snapshot(src)
+    write(src, "uncommitted.txt", "dirty\n")
+    stub(isolated, "clean", f"printf '%s' '{CLEAN_SARIF}' > \"$1\"")
+    cfg = layer(tmp_path, {"checks": {"c": tool("clean")}})
+    out = tmp_path / "out"
+    assert vet.main(["run", str(src), "--out", str(out), "--config", str(cfg), "--only", "c"]) == 0
+
+    shutil.rmtree(out / "source")
+    write(out, "source/stale.txt", "stale")
+    doc = json.loads((out / "results.json").read_text())
+    doc["source"] = "/other/runner/vet/source"
+    (out / "results.json").write_text(json.dumps(doc))
+
+    hook_hit = tmp_path / "hook_ran"
+    hook = src / ".git" / "hooks" / "post-checkout"
+    hook.write_text(f"#!/bin/sh\ntouch {hook_hit}\n")
+    hook.chmod(0o755)
+
+    assert vet.main(["hydrate", str(out)]) == 0
+    assert (out / "source" / "app.py").read_text() == "print('v1')\n"
+    assert not (out / "source" / "stale.txt").exists()
+    assert not (out / "source" / "uncommitted.txt").exists()
+    assert not hook_hit.exists()
+    head = subprocess.run(["git", "-C", str(out / "source"), "rev-parse", "HEAD"],
+                          capture_output=True, text=True, check=True).stdout.strip()
+    assert head == sha
+    assert json.loads((out / "results.json").read_text())["source"] == str(out / "source")
+
+
+def test_hydrate_fails_on_sha_mismatch_or_missing_target(tmp_path, src, isolated, capsys, monkeypatch):
+    write(src, "app.py", "print(1)\n")
+    snapshot(src)
+    stub(isolated, "clean", f"printf '%s' '{CLEAN_SARIF}' > \"$1\"")
+    cfg = layer(tmp_path, {"checks": {"c": tool("clean")}})
+    out = tmp_path / "out"
+    assert vet.main(["run", str(src), "--out", str(out), "--config", str(cfg), "--only", "c"]) == 0
+
+    original = json.loads((out / "results.json").read_text())
+
+    bad_sha = {**original, "sha": "f" * 40}
+    (out / "results.json").write_text(json.dumps(bad_sha))
+    assert vet.main(["hydrate", str(out)]) == 2
+    assert "failed" in capsys.readouterr().err
+
+    (out / "results.json").write_text(json.dumps(original))
+    monkeypatch.setattr(vet, "git_out", lambda _args: "0" * 40)
+    assert vet.main(["hydrate", str(out)]) == 2
+    assert "expected" in capsys.readouterr().err
+    monkeypatch.undo()
+
+    missing_target = {**original, "target": str(tmp_path / "no-such-repo")}
+    (out / "results.json").write_text(json.dumps(missing_target))
+    assert vet.main(["hydrate", str(out)]) == 2
+
+
+def test_finish_succeeds_without_source_dir_on_disk(tmp_path, src, isolated):
+    import shutil
+    stub(isolated, "docker", "exit 0")
+    write(src, "package.json", "{}")
+    write(src, "manage.py", "")
+    snapshot(src)
+    out = tmp_path / "out"
+    assert vet.main(["run", str(src), "--out", str(out), "--only", "privacy-audit,dast", "--profile", "deep"]) == 0
+    assert by_check(json.loads((out / "results.json").read_text()))["dast"]["status"] == "PENDING"
+    shutil.rmtree(out / "source")
+    assert not (out / "source").exists()
+
+    write(out, "raw/privacy-audit.json", json.dumps(privacy("Needs your decision", "decide")))
+    dast_doc = {
+        "start": {"mode": "source", "port": 8000, "seed_url": "http://target:8000/"},
+        "scanners": ["nuclei"], "urls_crawled": 1, "findings": [], "canaries": [], "coverage_gaps": [],
+    }
+    write(out, "raw/dast-summary.json", json.dumps(dast_doc))
+
+    assert vet.main(["finish", str(out)]) == 0
+    finished_doc = json.loads((out / "results.json").read_text())
+    assert finished_doc["verdict"] == "NEEDS_DECISION"
+    assert by_check(finished_doc)["privacy-audit"]["status"] == "FINDINGS"
+    assert by_check(finished_doc)["dast"]["status"] == "PASS"
+    assert (out / "report.md").is_file()
+

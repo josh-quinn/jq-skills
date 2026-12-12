@@ -1,5 +1,6 @@
-# jq-vet on a throwaway GitHub runner, so the target never touches your machine. Push it to a
-# PRIVATE repository with ci/setup-vet-repo.sh, which fills in JQ_SKILLS_REPO and JQ_SKILLS_SHA.
+# jq-vet on throwaway GitHub runners, split across secret-isolated jobs so target code never
+# runs with credentials. Push it to a PRIVATE repository with ci/setup-vet-repo.sh, which fills
+# in JQ_SKILLS_REPO and JQ_SKILLS_SHA.
 # Start it with: gh workflow run vet.yml -f target=https://github.com/<owner>/<name>
 # The rules this file must keep are tested by jq-vet/tests/test_ci_workflow.py (ADR 0008).
 name: jq-vet
@@ -44,6 +45,34 @@ on:
         type: string
         required: false
         default: ""
+      dast_env:
+        description: "With dast: explicit KEY=VAL lines for the target (one per line)"
+        type: string
+        required: false
+        default: ""
+      dast_compose_profile:
+        description: "With dast: compose profile(s) to enable (comma-separated or one per line)"
+        type: string
+        required: false
+        default: ""
+      dast_service:
+        description: "With dast: compose service name to scan"
+        type: string
+        required: false
+        default: ""
+      dast_strip_host_mounts:
+        description: "With dast: strip outside-clone bind mounts from compose files"
+        type: boolean
+        default: true
+      dast_dind:
+        description: "With dast: run a jailed docker-in-docker sidecar for targets needing docker.sock"
+        type: boolean
+        default: false
+      dast_auth:
+        description: "With dast: shell script run in the scanner container to log in and print HTTP headers on stdout"
+        type: string
+        required: false
+        default: ""
       ai_privacy:
         description: "Also have Claude Code audit the target's code for where your data goes. Needs the CLAUDE_CODE_OAUTH_TOKEN secret. It only reads the code; nothing from the target runs."
         type: boolean
@@ -83,11 +112,10 @@ defaults:
     shell: bash
 
 jobs:
-  vet:
-    name: vet the target
+  static:
+    name: static checks
     runs-on: ubuntu-24.04
-    # A DAST scan has its own 60 minute budget (and 5 of grace) and a pentest agent may take 25 more.
-    timeout-minutes: ${{ (inputs.dast || inputs.ai_pentest) && 150 || 60 }}
+    timeout-minutes: 60
     permissions:
       contents: read
     steps:
@@ -155,6 +183,62 @@ jobs:
           fi
           uv run --no-project --python 3.12 --with "$PYYAML" python -I "$VET_PY" run "$TARGET" "${args[@]}"
 
+      - name: Upload static run state (not the cloned source)
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: jq-vet-static
+          path: |
+            ${{ runner.temp }}/vet/report.md
+            ${{ runner.temp }}/vet/results.json
+            ${{ runner.temp }}/vet/raw/
+          retention-days: 1
+          if-no-files-found: warn
+
+  dynamic:
+    name: dynamic checks (sandbox and DAST)
+    needs: [static]
+    if: ${{ inputs.sandbox || inputs.dast }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: ${{ inputs.dast && 120 || 60 }}
+    permissions:
+      contents: read
+    steps:
+      - name: Check out jq-skills at the pinned commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ env.JQ_SKILLS_REPO }}
+          ref: ${{ env.JQ_SKILLS_SHA }}
+          path: jq-skills
+          persist-credentials: false
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: ${{ env.UV_VERSION }}
+          require-checksums: "true"
+          enable-cache: "false"
+
+      - name: Install trivy at the pinned version
+        run: |
+          set -euo pipefail
+          bin="$RUNNER_TEMP/bin"
+          mkdir -p "$bin"
+          cd "$RUNNER_TEMP"
+          curl -fsSL --proto '=https' --tlsv1.2 -o trivy.tar.gz "https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}/trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz"
+          echo "${TRIVY_SHA256}  trivy.tar.gz" | sha256sum -c -
+          tar -xzf trivy.tar.gz -C "$bin" trivy
+          echo "$bin" >> "$GITHUB_PATH"
+
+      - name: Download static run state
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: jq-vet-static
+          path: ${{ runner.temp }}/vet
+
+      - name: Clone exact target commit into run folder
+        run: uv run --no-project --python 3.12 --with "$PYYAML" python -I "$VET_PY" hydrate "$RUNNER_TEMP/vet"
+
       - name: Run the target in the Docker sandbox
         if: inputs.sandbox
         env:
@@ -164,7 +248,7 @@ jobs:
           while IFS= read -r cmd; do
             if [ -n "$cmd" ]; then runs+=(--run "$cmd"); fi
           done <<< "$SANDBOX_RUN"
-          uv run --no-project --python 3.12 --with "$PYYAML" python -I "$VET_PY" sandbox "$RUNNER_TEMP/vet" --profile work "${runs[@]}"
+          uv run --no-project --python 3.12 --with "$PYYAML" python -I "$VET_PY" sandbox "$RUNNER_TEMP/vet" --profile work ${runs[@]+"${runs[@]}"}
 
       - name: Start the target in the sandbox jail and scan it (DAST)
         if: inputs.dast
@@ -172,15 +256,90 @@ jobs:
           DAST_ACTIVE: ${{ inputs.dast_active }}
           DAST_START: ${{ inputs.dast_start }}
           DAST_PORT: ${{ inputs.dast_port }}
+          DAST_ENV: ${{ inputs.dast_env }}
+          DAST_COMPOSE_PROFILE: ${{ inputs.dast_compose_profile }}
+          DAST_SERVICE: ${{ inputs.dast_service }}
+          DAST_STRIP_HOST_MOUNTS: ${{ inputs.dast_strip_host_mounts }}
+          DAST_DIND: ${{ inputs.dast_dind }}
+          DAST_AUTH: ${{ inputs.dast_auth }}
         run: |
           args=()
           if [ "$DAST_ACTIVE" = "true" ]; then args+=(--active); fi
           if [ -n "$DAST_START" ]; then args+=(--start "$DAST_START"); fi
           if [ -n "$DAST_PORT" ]; then args+=(--port "$DAST_PORT"); fi
-          uv run --no-project --python 3.12 --with "$PYYAML" python -I "$VET_PY" dast "$RUNNER_TEMP/vet" "${args[@]}"
+          while IFS= read -r line; do
+            if [ -n "$line" ]; then args+=(--env "$line"); fi
+          done <<< "$DAST_ENV"
+          while IFS= read -r line; do
+            IFS=',' read -ra profiles <<< "$line" || true
+            for p in ${profiles[@]+"${profiles[@]}"}; do
+              p="${p#"${p%%[![:space:]]*}"}"
+              p="${p%"${p##*[![:space:]]}"}"
+              if [ -n "$p" ]; then args+=(--compose-profile "$p"); fi
+            done
+          done <<< "$DAST_COMPOSE_PROFILE"
+          if [ -n "$DAST_SERVICE" ]; then args+=(--service "$DAST_SERVICE"); fi
+          if [ "$DAST_STRIP_HOST_MOUNTS" = "true" ]; then args+=(--strip-host-mounts); fi
+          if [ "$DAST_DIND" = "true" ]; then args+=(--dind); fi
+          if [ -n "$DAST_AUTH" ]; then
+            printf '%s\n' "$DAST_AUTH" > "$RUNNER_TEMP/dast-auth.sh"
+            args+=(--auth-script "$RUNNER_TEMP/dast-auth.sh")
+          fi
+          uv run --no-project --python 3.12 --with "$PYYAML" python -I "$VET_PY" dast "$RUNNER_TEMP/vet" ${args[@]+"${args[@]}"}
+
+      - name: Stage dynamic outputs (not the cloned source)
+        if: always()
+        run: |
+          stage="$RUNNER_TEMP/stage/raw"
+          rm -rf "$stage"
+          mkdir -p "$stage"
+          for item in sandbox-summary.json sandbox-report.md dast-summary.json dast-report.md dast-auth.log nuclei.jsonl nuclei.sarif zap.json zap-plus.json trivy-image.sarif zap-evidence; do
+            if [ -e "$RUNNER_TEMP/vet/raw/$item" ]; then cp -R "$RUNNER_TEMP/vet/raw/$item" "$stage/"; fi
+          done
+
+      - name: Upload dynamic outputs (not the cloned source)
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: jq-vet-dynamic
+          path: ${{ runner.temp }}/stage/raw
+          retention-days: 1
+          if-no-files-found: ignore
+
+  ai-privacy:
+    name: AI privacy audit
+    needs: [static]
+    if: ${{ inputs.ai_privacy }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+      - name: Check out jq-skills at the pinned commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ env.JQ_SKILLS_REPO }}
+          ref: ${{ env.JQ_SKILLS_SHA }}
+          path: jq-skills
+          persist-credentials: false
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: ${{ env.UV_VERSION }}
+          require-checksums: "true"
+          enable-cache: "false"
+
+      - name: Download static run state
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: jq-vet-static
+          path: ${{ runner.temp }}/vet
+
+      - name: Clone exact target commit into run folder
+        run: uv run --no-project --python 3.12 --with "$PYYAML" python -I "$VET_PY" hydrate "$RUNNER_TEMP/vet"
 
       - name: Install Claude Code at the pinned version
-        if: inputs.ai_privacy || inputs.ai_pentest
         run: |
           set -euo pipefail
           cd jq-skills/jq-vet/ci/claude-code
@@ -191,7 +350,6 @@ jobs:
           ./node_modules/.bin/claude --version
 
       - name: AI privacy audit (Claude Code reads the code, runs nothing from it)
-        if: inputs.ai_privacy
         env:
           CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
           JQ_VET_RUN: ${{ runner.temp }}/vet
@@ -200,8 +358,69 @@ jobs:
           PYYAML: ${{ env.PYYAML }}
         run: bash jq-skills/jq-vet/ci/run-agent.sh privacy-audit
 
+      - name: Stage AI privacy audit outputs (not the cloned source)
+        if: always()
+        run: |
+          stage="$RUNNER_TEMP/stage/raw"
+          rm -rf "$stage"
+          mkdir -p "$stage"
+          for item in privacy-audit.json privacy-audit; do
+            if [ -e "$RUNNER_TEMP/vet/raw/$item" ]; then cp -R "$RUNNER_TEMP/vet/raw/$item" "$stage/"; fi
+          done
+
+      - name: Upload AI privacy audit outputs (not the cloned source)
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: jq-vet-ai-privacy
+          path: ${{ runner.temp }}/stage/raw
+          retention-days: 1
+          if-no-files-found: ignore
+
+  ai-pentest:
+    name: AI pentest
+    needs: [static, dynamic]
+    if: ${{ !cancelled() && inputs.ai_pentest && needs.static.result == 'success' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    steps:
+      - name: Check out jq-skills at the pinned commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ env.JQ_SKILLS_REPO }}
+          ref: ${{ env.JQ_SKILLS_SHA }}
+          path: jq-skills
+          persist-credentials: false
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: ${{ env.UV_VERSION }}
+          require-checksums: "true"
+          enable-cache: "false"
+
+      - name: Download static run state
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: jq-vet-static
+          path: ${{ runner.temp }}/vet
+
+      - name: Clone exact target commit into run folder
+        run: uv run --no-project --python 3.12 --with "$PYYAML" python -I "$VET_PY" hydrate "$RUNNER_TEMP/vet"
+
+      - name: Install Claude Code at the pinned version
+        run: |
+          set -euo pipefail
+          cd jq-skills/jq-vet/ci/claude-code
+          # From the lockfile, which holds an integrity hash for the package and each platform
+          # binary. Scripts stay off; the one the package needs links the binary in, so run by hand.
+          npm ci --ignore-scripts --no-audit --no-fund
+          node node_modules/@anthropic-ai/claude-code/install.cjs
+          ./node_modules/.bin/claude --version
+
       - name: AI pentest (Claude Code probes the target inside the sandbox jail)
-        if: inputs.ai_pentest
         env:
           CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
           JQ_VET_RUN: ${{ runner.temp }}/vet
@@ -209,6 +428,83 @@ jobs:
           CLAUDE: ${{ github.workspace }}/jq-skills/jq-vet/ci/claude-code/node_modules/.bin/claude
           PYYAML: ${{ env.PYYAML }}
         run: bash jq-skills/jq-vet/ci/run-agent.sh ai-pentest
+
+      - name: Stage AI pentest outputs (not the cloned source)
+        if: always()
+        run: |
+          stage="$RUNNER_TEMP/stage/raw"
+          rm -rf "$stage"
+          mkdir -p "$stage"
+          for item in ai-pentest.json pentest; do
+            if [ -e "$RUNNER_TEMP/vet/raw/$item" ]; then cp -R "$RUNNER_TEMP/vet/raw/$item" "$stage/"; fi
+          done
+
+      - name: Upload AI pentest outputs (not the cloned source)
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: jq-vet-ai-pentest
+          path: ${{ runner.temp }}/stage/raw
+          retention-days: 1
+          if-no-files-found: ignore
+
+  report:
+    name: final report
+    needs: [static, dynamic, ai-privacy, ai-pentest]
+    if: ${{ !cancelled() && needs.static.result == 'success' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - name: Check out jq-skills at the pinned commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ env.JQ_SKILLS_REPO }}
+          ref: ${{ env.JQ_SKILLS_SHA }}
+          path: jq-skills
+          persist-credentials: false
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: ${{ env.UV_VERSION }}
+          require-checksums: "true"
+          enable-cache: "false"
+
+      - name: Download static run state
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: jq-vet-static
+          path: ${{ runner.temp }}/vet
+
+      - name: Download dynamic check outputs
+        if: inputs.sandbox || inputs.dast
+        continue-on-error: true
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: jq-vet-dynamic
+          path: ${{ runner.temp }}/vet/raw
+
+      - name: Download AI privacy audit outputs
+        if: inputs.ai_privacy
+        continue-on-error: true
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: jq-vet-ai-privacy
+          path: ${{ runner.temp }}/vet/raw
+
+      - name: Download AI pentest outputs
+        if: inputs.ai_pentest
+        continue-on-error: true
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: jq-vet-ai-pentest
+          path: ${{ runner.temp }}/vet/raw
+
+      - name: Finish the run and write the final report
+        run: |
+          uv run --no-project --python 3.12 --with "$PYYAML" python -I "$VET_PY" finish "$RUNNER_TEMP/vet"
 
       - name: Show the report as the job summary
         if: always()

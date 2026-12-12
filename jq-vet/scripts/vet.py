@@ -2295,6 +2295,44 @@ def cmd_prompt(args) -> int:
     return 0
 
 
+def cmd_hydrate(args) -> int:
+    """Clone the exact commit recorded in results.json into <out>/source on a new runner,
+    without hooks, fsmonitor, LFS smudge, or submodules."""
+    out = Path(args.out).expanduser().resolve()
+    doc = read_run(out)
+    target_spec = doc.get("target")
+    sha = doc.get("sha")
+    if not isinstance(target_spec, str) or not target_spec:
+        raise FetchError(f"{out}: results.json has no target to hydrate")
+    if not isinstance(sha, str) or not re.fullmatch(r"[0-9a-f]{40,64}", sha):
+        raise FetchError(f"{out}: results.json has no valid commit sha to hydrate")
+    source, _ = locate(target_spec)
+    dest = out / "source"
+    if dest.is_symlink() or dest.is_file():
+        dest.unlink()
+    elif dest.exists():
+        shutil.rmtree(dest)
+    env = {**os.environ, "GIT_LFS_SKIP_SMUDGE": "1", "GIT_TERMINAL_PROMPT": "0"}
+    git = [*GIT, "-c", "submodule.recurse=false"]
+    steps = [
+        [*git, "init", "-q", str(dest)],
+        [*git, "-C", str(dest), "remote", "add", "origin", "--", source],
+        [*git, "-C", str(dest), "fetch", "--quiet", "--depth", "1", "origin", sha],
+        [*git, "-C", str(dest), "checkout", "--quiet", "FETCH_HEAD"],
+    ]
+    for cmd in steps:
+        proc = subprocess.run(cmd, capture_output=True, text=True, env=env, timeout=1800)
+        if proc.returncode:
+            raise FetchError(f"hydrate {target_spec} at {sha} failed: {proc.stderr.strip()}")
+    head = git_out(["-C", str(dest), "rev-parse", "HEAD"])
+    if head != sha:
+        raise FetchError(f"hydrate {target_spec} checked out {head or 'nothing'}, expected {sha}")
+    if doc.get("source") != str(dest):
+        doc["source"] = str(dest)
+        (out / "results.json").write_text(to_json(doc) + "\n", encoding="utf-8")
+    return 0
+
+
 def cmd_finish(args) -> int:
     """Read the outputs of PENDING agent checks that now exist, and recompute the verdict with the
     run's own config layers. Safe to repeat."""
@@ -2353,6 +2391,8 @@ def main(argv: list[str] | None = None) -> int:
     fin = sub.add_parser("finish", help="read the outputs of pending agent checks and recompute the verdict")
     fin.add_argument("out", help="the folder a run wrote (holds results.json)")
     fin.add_argument("--json", action="store_true", help="print JSON instead of the short summary")
+    hyd = sub.add_parser("hydrate", help="clone the exact commit from results.json into <out>/source")
+    hyd.add_argument("out", help="the folder a run wrote (holds results.json)")
     box = sub.add_parser("sandbox", help="run a run's pending sandbox check without an agent (this is the go-ahead "
                                          "to run the target's code in Docker), then finish the run")
     box.add_argument("out", help="the folder a run wrote (holds results.json)")
@@ -2403,8 +2443,8 @@ def main(argv: list[str] | None = None) -> int:
                              f"({' < '.join(v.value for v in reversed(Verdict))}); default: exit 0")
     args = p.parse_args(argv)
     try:
-        return {"run": cmd_run, "list": cmd_list, "finish": cmd_finish, "sandbox": cmd_sandbox, "dast": cmd_dast,
-                "pentest": cmd_pentest, "prompt": cmd_prompt}[args.cmd](args)
+        return {"run": cmd_run, "list": cmd_list, "finish": cmd_finish, "hydrate": cmd_hydrate,
+                "sandbox": cmd_sandbox, "dast": cmd_dast, "pentest": cmd_pentest, "prompt": cmd_prompt}[args.cmd](args)
     except (ConfigError, FetchError, RunDirError, SandboxError, DastError) as e:
         print(f"vet: {e}", file=sys.stderr)
         return 2
