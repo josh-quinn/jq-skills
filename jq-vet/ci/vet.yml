@@ -237,6 +237,7 @@ jobs:
           path: ${{ runner.temp }}/vet
 
       - name: Clone exact target commit into run folder
+        id: hydrate
         run: uv run --no-project --python 3.12 --with "$PYYAML" python -I "$VET_PY" hydrate "$RUNNER_TEMP/vet"
 
       - name: Run the target in the Docker sandbox
@@ -251,7 +252,7 @@ jobs:
           uv run --no-project --python 3.12 --with "$PYYAML" python -I "$VET_PY" sandbox "$RUNNER_TEMP/vet" --profile work ${runs[@]+"${runs[@]}"}
 
       - name: Start the target in the sandbox jail and scan it (DAST)
-        if: inputs.dast
+        if: ${{ !cancelled() && steps.hydrate.outcome == 'success' && inputs.dast }}
         env:
           DAST_ACTIVE: ${{ inputs.dast_active }}
           DAST_START: ${{ inputs.dast_start }}

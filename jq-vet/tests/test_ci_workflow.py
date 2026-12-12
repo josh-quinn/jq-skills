@@ -250,9 +250,11 @@ def test_the_sandbox_runs_only_when_the_person_starting_the_job_turns_it_on():
 
 def test_the_dast_scan_runs_only_when_the_person_starting_the_job_turns_it_on():
     dyn_steps = JOBS["dynamic"]["steps"]
+    hydrate = step_running('"$VET_PY" hydrate', dyn_steps)
     dast = step_running('"$VET_PY" dast', dyn_steps)
-    assert dast["if"] == "inputs.dast"
-    assert dyn_steps.index(step_running('"$VET_PY" hydrate', dyn_steps)) < dyn_steps.index(dast)
+    assert hydrate.get("id") == "hydrate"
+    assert dast["if"] == "${{ !cancelled() && steps.hydrate.outcome == 'success' && inputs.dast }}"
+    assert dyn_steps.index(hydrate) < dyn_steps.index(dast)
     assert "--stage dast" in step_running('"$VET_PY" run')["run"]
     assert dast["env"] == {
         "DAST_ACTIVE": "${{ inputs.dast_active }}",

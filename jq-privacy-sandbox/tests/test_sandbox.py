@@ -54,6 +54,20 @@ def test_host_allowed_covers_subdomains_only():
     assert not addon.host_allowed("evilpythonhosted.org", ["pythonhosted.org"])
 
 
+def test_request_allowed_permits_go_proxy_gcs_redirects_only_for_safe_gets():
+    go_allow = ["proxy.golang.org"]
+    assert addon.request_allowed("storage.googleapis.com", "/proxy-golang-org-prod/abc.zip?Expires=1", go_allow, "GET")
+    assert addon.request_allowed("storage.googleapis.com.", "/proxy-golang-org-prod/abc.zip", go_allow, "HEAD")
+    assert addon.request_allowed("registry.npmjs.org", "/anything", ["registry.npmjs.org"], "POST")
+    assert not addon.request_allowed("storage.googleapis.com", "/proxy-golang-org-prod/abc.zip", go_allow, "POST")
+    assert not addon.request_allowed("storage.googleapis.com", "/proxy-golang-org-prod/abc.zip", go_allow, "PUT")
+    assert not addon.request_allowed("storage.googleapis.com", "/other-bucket/x", go_allow, "GET")
+    assert not addon.request_allowed("storage.googleapis.com", "/proxy-golang-org-prod/../other", go_allow, "GET")
+    assert not addon.request_allowed("storage.googleapis.com", "/proxy-golang-org-prod/%2e%2e/other", go_allow, "GET")
+    assert not addon.request_allowed("storage.googleapis.com", "/proxy-golang-org-prod/abc.zip", [], "GET")
+    assert not addon.request_allowed("storage.googleapis.com", "/proxy-golang-org-prod/abc.zip", ["registry.npmjs.org"], "GET")
+
+
 def test_a_relayed_host_is_one_the_allow_list_names_and_nothing_else():
     allow = ["registry.npmjs.org", "pypi.org"]
     assert addon.relay_host("registry.npmjs.org", allow) and addon.relay_host("PyPI.org.", allow)
@@ -276,7 +290,11 @@ def test_prepare_go_module_sets_kind_install_and_install_script(tmp_path):
 
 def test_dockerfile_pins_golang_image_by_digest():
     dockerfile = (ROOT / "assets" / "Dockerfile").read_text()
-    assert re.search(r"^FROM golang:\S+@sha256:[0-9a-f]{64}\b", dockerfile, re.MULTILINE)
+    assert re.search(
+        r"^FROM golang:1\.26-bookworm@sha256:3b99e9aac875be108f84977411858dff8155b1ee26f154a4c025139f7b3353ff\b",
+        dockerfile,
+        re.MULTILINE,
+    )
 
 
 # --- a Dockerfile as the target --------------------------------------------------

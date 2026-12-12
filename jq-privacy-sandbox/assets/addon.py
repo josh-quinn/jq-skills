@@ -18,12 +18,31 @@ import base64
 import json
 import os
 import time
-from urllib.parse import quote, unquote_plus
+from urllib.parse import quote, unquote, unquote_plus
+
+
+# proxy.golang.org serves module and toolchain zip downloads via 302 redirects to GCS bucket /proxy-golang-org-prod/.
+REGISTRY_REDIRECT_PATHS = (("proxy.golang.org", "storage.googleapis.com", "/proxy-golang-org-prod/"),)
 
 
 def host_allowed(host: str, allow: list[str]) -> bool:
     host = host.lower().rstrip(".")
     return any(host == d or host.endswith("." + d) for d in allow)
+
+
+def request_allowed(host: str, path: str, allow: list[str], method: str = "GET") -> bool:
+    if host_allowed(host, allow):
+        return True
+    if method.upper() not in ("GET", "HEAD"):
+        return False
+    norm_host = host.lower().rstrip(".")
+    raw_path = unquote(path.split("?", 1)[0])
+    if "\\" in raw_path or ".." in raw_path.split("/"):
+        return False
+    return any(
+        host_allowed(src, allow) and norm_host == dst and raw_path.startswith(prefix)
+        for src, dst, prefix in REGISTRY_REDIRECT_PATHS
+    )
 
 
 def relay_host(host: str, allow: list[str]) -> bool:
@@ -94,7 +113,7 @@ class Sandbox:
         body = req.get_content(strict=False) or b""
         headers = "\n".join(f"{k}: {v}" for k, v in req.headers.items(multi=True))
         hits = canary_hits(self.canaries, {"url": req.pretty_url, "headers": headers, "body": body})
-        allowed = host_allowed(host, self.allow) and not hits
+        allowed = request_allowed(host, req.path, self.allow, req.method) and not hits
         flow.metadata["sandbox"] = {"host": host, "hits": hits, "allowed": allowed}
         self.log(
             event="request", host=host, method=req.method, path=req.path[:300], scheme=req.scheme,
