@@ -837,7 +837,7 @@ def test_a_target_that_never_answered_is_an_error_not_a_pass(tmp_path, monkeypat
     assert "Nothing unexpected" not in text
 
 
-def test_a_web_run_waits_for_the_target_then_runs_the_scanner(tmp_path, monkeypatch):
+def test_a_web_run_waits_for_the_target_then_runs_the_scanner(tmp_path, monkeypatch, capsys):
     box = prepare_web(tmp_path, "--start", "true", "--port", "8000")
     monkeypatch.setattr(sandbox, "wait_for_target", lambda probe, deadline: probe() == "200")
     monkeypatch.setattr(sandbox, "target_status", lambda b, url: "200")
@@ -846,6 +846,8 @@ def test_a_web_run_waits_for_the_target_then_runs_the_scanner(tmp_path, monkeypa
     assert [c[0] for c in calls] == ["up", "pull", "up", "logs", "logs", "logs", "logs", "down"]
     assert calls[1] == ["pull", "--policy", "missing", sandbox.SCANNER]
     assert "scanner" in calls[2] and "--exit-code-from" in calls[2]
+    err = capsys.readouterr().err
+    assert "pulling scanner" in err and "waiting for http://target:8000/" in err and "starting scanner" in err
 
 
 def test_web_run_pulls_scanner_before_probing_and_stops_if_pull_fails(tmp_path, monkeypatch):

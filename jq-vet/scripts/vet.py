@@ -1246,7 +1246,7 @@ rem=$(remaining); [ "$rem" -ge 120 ] || rem=120
 cap=$(( rem / 60 ))
 echo "== zap cap ${{cap}}m"
 zap_start=$(date +%s)
-timeout $(( cap * 60 + 120 )) python3 zap-full-scan.py -t "$url" -J zap.json -m {ZAP_SPIDER_MINUTES} -T {ZAP_PASSIVE_MINUTES} -I -j \\
+timeout $(( cap * 60 + 120 )) PYTHONUNBUFFERED=1 python3 zap-full-scan.py -d -t "$url" -J zap.json -m {ZAP_SPIDER_MINUTES} -T {ZAP_PASSIVE_MINUTES} -I -j \\
   -c /sandbox/{ZAP_POLICY.name} --hook /sandbox/zap-hook.py \\
   -z "-silent -Xmx{ZAP_HEAP} {zap_marker}{zap_auth_arg} -config database.recoverylog=false -config scanner.persistTemporaryMessages=false -config scanner.maxScanDurationInMins=$cap"
 """ if active else f"""\
@@ -1255,7 +1255,7 @@ mkdir -p /zap/wrk
 cd /zap
 rem=$(remaining); [ "$rem" -ge 120 ] || rem=120
 zap_start=$(date +%s)
-timeout "$rem" python3 zap-baseline.py -t "$url" -J zap.json -m {ZAP_SPIDER_MINUTES} -T {ZAP_PASSIVE_MINUTES} -I -j \\
+timeout "$rem" PYTHONUNBUFFERED=1 python3 zap-baseline.py -d -t "$url" -J zap.json -m {ZAP_SPIDER_MINUTES} -T {ZAP_PASSIVE_MINUTES} -I -j \\
   -z "-silent -Xmx{ZAP_HEAP} {zap_marker}{zap_auth_arg} -config database.recoverylog=false"
 """
     auth_block = f"""\
@@ -1965,8 +1965,16 @@ def read_run(out: Path) -> dict:
 
 
 def sandbox_py(*args: str) -> subprocess.CompletedProcess:
-    return subprocess.run([sys.executable, "-I", str(SANDBOX_SCRIPT), *args], capture_output=True, text=True,
-                          stdin=subprocess.DEVNULL)
+    if not (args and args[0] == "run"):
+        return subprocess.run([sys.executable, "-I", str(SANDBOX_SCRIPT), *args], capture_output=True, text=True,
+                              stdin=subprocess.DEVNULL)
+    with subprocess.Popen([sys.executable, "-I", "-u", str(SANDBOX_SCRIPT), *args], stdout=subprocess.PIPE,
+                          stderr=subprocess.STDOUT, text=True, bufsize=1, stdin=subprocess.DEVNULL) as proc:
+        if proc.stdout:
+            for line in proc.stdout:
+                sys.stderr.write(line)
+                sys.stderr.flush()
+        return subprocess.CompletedProcess(proc.args, proc.wait(), stdout="", stderr="")
 
 
 def compose_file(src: Path, cfg: Config) -> Path | None:
@@ -2009,7 +2017,6 @@ def cmd_sandbox(args) -> int:
     box = Path(json.loads(prepared.stdout)["sandbox"])
     try:
         ran = sandbox_py("run", str(box))
-        print_sandbox_output(ran)
         summary = box / "sandbox-summary.json"
         if not summary.is_file():
             raise SandboxError(f"sandbox.py run wrote no sandbox-summary.json in {box} (exit {ran.returncode})")
@@ -2045,14 +2052,6 @@ def web_target(args, doc: dict, cfg: Config, binary: str | None) -> tuple[list[s
 
 
 DAST_LOG_FILES = frozenset({"target.log", "install.log", "build.log", "proxy.log", "scanner.log", "dind.log", "zap.out"})
-
-
-def print_sandbox_output(ran: subprocess.CompletedProcess) -> None:
-    """Print tails of sandbox stdout and stderr separately so container-down stderr never eclipses the report."""
-    for stream in (ran.stdout, ran.stderr):
-        text = tail(stream)
-        if text:
-            print(text, file=sys.stderr)
 
 
 def copy_dast_logs(box: Path, raw_dir: Path) -> None:
@@ -2144,7 +2143,6 @@ def cmd_dast(args) -> int:
         (box / "sandbox" / "zap-hook.py").write_text(zap_hook(web["seed_url"]))
     try:
         ran = sandbox_py("run", str(box))
-        print_sandbox_output(ran)
         sandbox = json.loads((box / "sandbox-summary.json").read_text()) if (box / "sandbox-summary.json").is_file() else {}
         (out / "raw").mkdir(parents=True, exist_ok=True)
         for name in ("nuclei.jsonl", "nuclei.sarif", "zap.json", "zap-plus.json"):

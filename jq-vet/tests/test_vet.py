@@ -1059,7 +1059,7 @@ def test_the_scan_script_runs_nuclei_then_zap_offline_with_the_marker():
     assert "-etags fuzz,dos,intrusive,brute-force,oast" in script
     assert 'X-Sandbox-Marker: $marker' in script and "marker-abc" in script
     assert "-u " not in script  # never updates templates: the jail has no route out
-    assert "/sandbox/nuclei" in script and "zap-baseline.py" in script
+    assert "/sandbox/nuclei" in script and "PYTHONUNBUFFERED=1 python3 zap-baseline.py -d" in script
     assert script.index("/sandbox/nuclei") < script.index("zap-baseline.py")  # nuclei first
     assert "-silent" in script  # no add-on update or install: the jail has no route out
     assert f"-Xmx{vet.ZAP_HEAP}" in script and "-J zap.json" in script
@@ -1078,7 +1078,7 @@ def test_the_scan_script_runs_nuclei_then_zap_offline_with_the_marker():
 
 def test_the_active_scan_script_runs_the_zap_full_scan_with_the_policy_and_the_hook():
     script = vet.dast_scan("http://target:3000/", "marker-abc", active=True, budget=1800)
-    assert "zap-full-scan.py" in script and "zap-baseline.py" not in script
+    assert "PYTHONUNBUFFERED=1 python3 zap-full-scan.py -d" in script and "zap-baseline.py" not in script
     assert f"-c /sandbox/{vet.ZAP_POLICY.name}" in script
     assert "--hook /sandbox/zap-hook.py" in script
     assert "-config scanner.maxScanDurationInMins=$cap" in script
@@ -1381,6 +1381,22 @@ def test_vet_dast_and_sandbox_recreate_missing_raw_dir(tmp_path, src, isolated, 
     fake_sandbox(SANDBOX_CLEAN)
     assert vet.main(["sandbox", str(sbx_out)]) == 0
     assert (sbx_out / "raw/sandbox-summary.json").is_file()
+
+
+def test_vet_dast_streams_progress_to_stderr_without_breaking_json(
+        tmp_path, src, isolated, fake_sandbox, fake_templates, fake_nuclei, capsys):
+    out = pending_dast_run(tmp_path, src, isolated)
+    fake_sandbox(web_summary(), nuclei=NUCLEI_FIXTURE.read_text(), zap=ZAP_FIXTURE.read_text())
+    capsys.readouterr()
+    inject = (
+        '    print("streamed line 1", flush=True)\n'
+        '    for i in range(25): print(f"trailing {i}", file=sys.stderr, flush=True)\n'
+    )
+    vet.SANDBOX_SCRIPT.write_text(vet.SANDBOX_SCRIPT.read_text().replace('    sys.exit(', inject + '    sys.exit('))
+    assert vet.main(["dast", str(out), "--start", "true", "--port", "8000", "--json"]) == 0
+    captured = capsys.readouterr()
+    assert json.loads(captured.out)["verdict"] in ("NO_ISSUES_FOUND", "NEEDS_DECISION", "CANT_TELL", "DO_NOT_USE")
+    assert "streamed line 1" in captured.err and "trailing 0" in captured.err and "trailing 24" in captured.err
 
 
 def test_vet_dast_a_zap_run_stopped_at_the_time_budget_is_a_gap_never_a_pass(
