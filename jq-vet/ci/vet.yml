@@ -27,7 +27,7 @@ on:
         required: false
         default: ""
       dast:
-        description: "Also start the target in the sandbox jail and scan it with nuclei and ZAP (not with sandbox). Turning this on is your go-ahead to run its code on the runner."
+        description: "Also start the target in the sandbox jail and scan it with nuclei and ZAP. Turning this on is your go-ahead to run its code on the runner."
         type: boolean
         default: false
       dast_active:
@@ -92,16 +92,6 @@ jobs:
             exit 1
           fi
 
-      - name: Refuse sandbox and dast in the same run
-        env:
-          SANDBOX: ${{ inputs.sandbox }}
-          DAST: ${{ inputs.dast }}
-        run: |
-          if [ "$SANDBOX" = "true" ] && [ "$DAST" = "true" ]; then
-            echo "::error::sandbox and dast cannot run in the same job yet: start one run for each"
-            exit 1
-          fi
-
       - name: Check out jq-skills at the pinned commit
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -145,12 +135,8 @@ jobs:
           GITHUB_TOKEN: ${{ github.token }}
         run: |
           args=(--profile "$PROFILE" --out "$RUNNER_TEMP/vet")
-          if [ "$SANDBOX" = "true" ]; then
-            args+=(--config jq-skills/jq-vet/ci/sandbox.yaml)
-          fi
-          if [ "$DAST" = "true" ]; then
-            args+=(--config jq-skills/jq-vet/ci/dast.yaml)
-          fi
+          if [ "$SANDBOX" = "true" ]; then args+=(--stage sandbox); fi
+          if [ "$DAST" = "true" ]; then args+=(--stage dast); fi
           uv run --no-project --python 3.12 --with "$PYYAML" python -I "$VET_PY" run "$TARGET" "${args[@]}"
 
       - name: Run the target in the Docker sandbox

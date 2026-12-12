@@ -214,8 +214,8 @@ ADR 0008, and `tests/test_ci_workflow.py` fails when the template breaks one.
    target must be an `https://` URL of a repository on github.com, gitlab.com or codeberg.org.
    The inputs are `profile` (`ci`, the default, or `quick`), `fail_on` (default `DO_NOT_USE`),
    `sandbox` (default false) and `sandbox_run`, and `dast` (default false) with `dast_active`,
-   `dast_start` and `dast_port`. `sandbox` and `dast` cannot be combined in one run: start one
-   run for each.
+   `dast_start` and `dast_port`. Each optional stage is added with `vet.py run --stage`, so they
+   combine in one run.
 3. Download the report: `gh run download -R <owner>/<name> <run id> -n jq-vet-report`. Read it
    as described under "Read the result".
 

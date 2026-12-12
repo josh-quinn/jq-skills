@@ -43,7 +43,8 @@ from a private repository that `jq-vet/ci/setup-vet-repo.sh` creates.
   run through `uvx` at the versions in their check files. Nothing is piped into a shell.
 - **Agentless sandbox, with consent from the dispatcher.** Profile `ci` runs every stage that
   needs no agent: reputation and static. With the `sandbox` input on, the workflow adds the
-  sandbox stage through the `ci/sandbox.yaml` layer. `vet.py sandbox` then runs the pending
+  sandbox stage (first through a `ci/sandbox.yaml` config layer, later with `vet.py run --stage sandbox`, which
+  also lets it combine with other optional stages). `vet.py sandbox` then runs the pending
   sandbox check with `sandbox.py` and finishes the run. In CI, the person who starts the run
   with `sandbox: true` gives the go-ahead. On a laptop the sandbox is still an agent check, and
   the agent asks the user before every run.
