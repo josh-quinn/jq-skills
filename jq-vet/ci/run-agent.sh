@@ -52,11 +52,17 @@ privacy-audit)
 - The skills are not installed here. Read $skills/jq-privacy-audit/SKILL.md and follow it. Its
   references and the shared material it points to are under $skills/jq-privacy-audit/ and
   $skills/jq-privacy-common/.
+- Start by listing $src.
+  Do not list or search $run itself: it holds the CI job's own files, and only the paths named here are readable.
+- Run the one allowed command with one plain command per call: a call that chains commands with
+  \`&&\`, \`;\` or a pipe, or uses redirects or heredocs, is denied. Create files with the Write tool,
+  never with the shell.
 - Where the skill says to run \`\$P\`, run $skills/jq-vet/ci/privacy.sh with the same arguments.
   That script is the only command you may run.
 - You may read the target at $src, the two skill folders above, the schema folder
   $skills/jq-vet/schemas/ and your work folder $raw/privacy-audit/. You may write only
-  $output and files under $raw/privacy-audit/. The work folder already exists."
+  $output and files under $raw/privacy-audit/. The work folder already exists. Do not run
+  \`vet.py finish\`: the CI job runs it after you."
 	;;
 ai-pentest)
 	output=$raw/ai-pentest.json
@@ -66,13 +72,22 @@ ai-pentest)
 		"Bash($skills/jq-vet/ci/pentest-round.sh:*)")
 	runner_block="## On this runner
 
-- The target is at $src (read it, never run it yourself). Each probe round starts it afresh inside
-  the sandbox jail.
-- Write each probe script to a file under $run/probes/ (for example $run/probes/round1.sh), then run
+- The target is at $src (read it, never run it yourself). Start by listing $src.
+  Do not list or search $run itself: it holds the CI job's own files, and only the paths named here are readable.
+  Each probe round starts the target afresh inside the sandbox jail.
+- Run the one allowed command with one plain command per call: a call that chains commands with
+  \`&&\`, \`;\` or a pipe, or uses redirects or heredocs, is denied. Create files with the Write tool,
+  never with the shell.
+- Write each probe script to a file under $run/probes/ (for example $run/probes/round1.sh) with the
+  Write tool, then run
   \`$skills/jq-vet/ci/pentest-round.sh <that file> [--start \"<command>\" --port <port> | --target-image <image>]\`.
   That script is the only command you may run. Run it once per round.
 - After a round, read what it printed and the evidence files it names under $raw/pentest/.
-- You may write only files under $run/probes/ and $output."
+- You may write only files under $run/probes/ and $output. Do not run \`vet.py finish\`: the CI job
+  runs it after you.
+- Step 1 of the instructions above is already done. The person who started this job gave the
+  go-ahead by turning on the ai_pentest input, and the target runs only inside the sandbox jail.
+  Do not ask for it again. Your last message must not be a question. Begin with the threat model."
 	;;
 esac
 

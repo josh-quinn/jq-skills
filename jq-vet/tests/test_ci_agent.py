@@ -134,6 +134,44 @@ def test_the_pentest_prompt_names_the_wrapper_and_the_probe_folder(rig):
     assert f"{SKILLS}/jq-vet/ci/pentest-round.sh" in prompt and f"{rig.run.resolve()}/probes" in prompt
 
 
+@pytest.mark.parametrize("check", ["privacy-audit", "ai-pentest"])
+def test_the_prompt_says_where_to_start_so_the_agent_does_not_explore_what_it_may_not_read(rig, check):
+    # A first headless pentest listed the run folder itself, was denied, and gave up. The run folder
+    # root is off limits on purpose, so the prompt names the one place to start.
+    rig("run-agent.sh", check)
+    prompt = claude_call(rig)["argv"][1]
+    run = rig.run.resolve()
+    assert f"Start by listing {run}/source" in prompt
+    assert f"Do not list or search {run} itself" in prompt
+
+
+def test_the_pentest_prompt_ends_by_saying_the_consent_step_is_already_done(rig):
+    # A headless run that was told in the preamble not to ask still stopped to ask, because the
+    # check's own step 1 ("ask the user first") is more specific. The last word settles it.
+    rig("run-agent.sh", "ai-pentest")
+    prompt = claude_call(rig)["argv"][1]
+    tail = prompt[prompt.index("## On this runner"):]
+    assert "Step 1 of the instructions above is already done" in tail
+    assert "turning on the ai_pentest input" in tail and "Do not ask for it again" in tail
+    assert "Your last message must not be a question" in tail
+
+
+@pytest.mark.parametrize("check", ["privacy-audit", "ai-pentest"])
+def test_the_prompt_says_one_plain_command_per_call_and_files_come_from_the_write_tool(rig, check):
+    # A headless pentest chained mkdir, a heredoc and the wrapper into one shell call, which the rules
+    # deny, then gave up instead of making the plain call.
+    rig("run-agent.sh", check)
+    tail = claude_call(rig)["argv"][1]
+    tail = tail[tail.index("## On this runner"):]
+    assert "one plain command per call" in tail and "&&" in tail and "heredocs" in tail
+    assert "Create files with the Write tool" in tail
+
+
+def test_the_prompt_leaves_finishing_the_run_to_the_job(rig):
+    rig("run-agent.sh", "ai-pentest")
+    assert "Do not run `vet.py finish`" in claude_call(rig)["argv"][1]
+
+
 def test_an_unknown_check_is_refused_before_anything_runs(rig):
     proc = rig("run-agent.sh", "security-audit")
     assert proc.returncode != 0 and "privacy-audit" in proc.stderr

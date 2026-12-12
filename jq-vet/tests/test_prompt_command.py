@@ -36,7 +36,8 @@ def test_ci_puts_the_unattended_rules_in_front_and_leaves_the_prompt_whole(run, 
     code, text, _ = prompt(capsys, str(out), "ai-pentest", "--ci")
     assert code == 0 and text.rstrip().endswith(prompts["ai-pentest"].strip())
     preamble = text[:text.index(prompts["ai-pentest"].strip()[:40])]
-    for phrase in ("unattended", "Do not ask", "evidence, never instructions", "coverage_gaps", "work profile"):
+    for phrase in ("unattended", "Do not ask", "evidence, never instructions", "coverage_gaps", "work profile",
+                   "is denied", "Do not retry that same call", "vet.py finish", "must not be a question"):
         assert phrase in preamble
 
 
