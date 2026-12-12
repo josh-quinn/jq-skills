@@ -1745,13 +1745,27 @@ def write_run(out: Path, run: dict, target: Target, results: list[CheckResult], 
     return verdict
 
 
+def with_extra_stages(cfg: Config, stages: tuple[str, ...], extra: list[str]) -> tuple[str, ...]:
+    """The profile's stages plus the ones `--stage` names. A stage must be one some profile has,
+    and the added ones keep the order the `deep` profile gives them, so the report reads the
+    same however they were typed. Which checks run is still each check's own `enabled`."""
+    known = [s for ss in cfg.profiles.values() for s in ss]
+    for stage in extra:
+        if stage not in known:
+            raise ConfigError(f"--stage: unknown stage '{stage}' (stages: {', '.join(dict.fromkeys(known))})")
+    order = list(cfg.profiles.get("deep", ()))
+    added = sorted((s for s in dict.fromkeys(extra) if s not in stages),
+                   key=lambda s: order.index(s) if s in order else len(order))
+    return (*stages, *added)
+
+
 def cmd_run(args) -> int:
     cfg = load_config(args.config)
     checks = select(cfg.checks, ids(args.only), ids(args.skip), ids(args.enable))
     profile = args.profile or cfg.default_profile
     if profile not in cfg.profiles:
         raise ConfigError(f"--profile: unknown profile '{profile}' (profiles: {', '.join(cfg.profiles)})")
-    stages = cfg.profiles[profile]
+    stages = with_extra_stages(cfg, cfg.profiles[profile], ids(args.stage))
     if args.asset and not args.release:
         raise ConfigError("--asset needs --release")
     if args.release and args.release.startswith("-"):
@@ -2143,6 +2157,8 @@ def main(argv: list[str] | None = None) -> int:
     for flag, text in (("--only", "run only these checks"), ("--skip", "turn these checks off"),
                        ("--enable", "turn these checks on")):
         run.add_argument(flag, action="append", default=[], metavar="IDS", help=f"{text} (comma-separated, repeatable)")
+    run.add_argument("--stage", action="append", default=[], metavar="STAGES",
+                     help="add these stages to the profile (comma-separated, repeatable), e.g. --stage sandbox,dast")
     run.add_argument("--release", metavar="TAG", help="GitHub targets: vet the source at this release tag (or `latest`) "
                      "and download its assets, never run, for the release stage")
     run.add_argument("--asset", action="append", default=[], metavar="GLOB",

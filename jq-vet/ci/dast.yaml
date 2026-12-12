@@ -1,7 +1,0 @@
-# Config layer the CI workflow adds when it is started with dast on: the ci and quick profiles
-# gain the dast stage, so the dast check is pending for `vet.py dast`. It replaces those
-# profiles' stage lists (vet.py config layers are not additive for a list), so the workflow
-# refuses to combine it with sandbox.yaml rather than silently drop one of the two stages.
-profiles:
-  ci: [reputation, static, release, dast]
-  quick: [static, dast]
