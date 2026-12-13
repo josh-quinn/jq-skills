@@ -1097,9 +1097,21 @@ def test_the_scan_script_keeps_both_scanners_inside_one_wall_clock():
     assert vet.DAST_BUDGET_SECONDS == 3600  # the brief's 60-minute budget
 
 
-def test_the_baseline_scan_needs_no_policy_hook_or_evidence():
+def test_the_baseline_scan_needs_no_policy_or_evidence_and_enables_stats_and_coverage_hook():
     script = vet.dast_scan("http://target:3000/", "m", active=False)
-    assert vet.ZAP_POLICY.name not in script and "zap-hook" not in script and "zap-plus" not in script
+    assert vet.ZAP_POLICY.name not in script and "zap-plus" not in script
+    assert "--hook /sandbox/zap-hook.py" in script
+    assert "-config stats.inmemory=true" in script
+    assert "maxRuleDurationInMins" not in script
+    assert "[ -f /zap/wrk/zap-coverage.json ] && cp /zap/wrk/zap-coverage.json /logs/zap-coverage.json" in script
+
+
+def test_the_active_scan_caps_per_rule_duration_and_enables_inmemory_stats():
+    script = vet.dast_scan("http://target:3000/", "m", active=True, budget=1800)
+    assert vet.ZAP_MAX_RULE_MINUTES == 3
+    assert f"-config scanner.maxRuleDurationInMins={vet.ZAP_MAX_RULE_MINUTES}" in script
+    assert "-config stats.inmemory=true" in script
+    assert "[ -f /zap/wrk/zap-coverage.json ] && cp /zap/wrk/zap-coverage.json /logs/zap-coverage.json" in script
 
 
 # The active rules jq-vet turns off, by id. The SQL injection rules are deliberately not here:

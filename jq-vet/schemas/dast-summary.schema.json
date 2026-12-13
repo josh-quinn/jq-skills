@@ -56,6 +56,23 @@
         }
       }
     },
+    "coverage": {
+      "type": "object",
+      "description": "Quantified crawl, HTTP status, endpoint, and OpenAPI operation coverage.",
+      "properties": {
+        "urls_crawled": {"type": "integer"},
+        "requests_total": {"type": "integer"},
+        "status_counts": {"type": "object"},
+        "endpoints_reached": {"type": "integer"},
+        "endpoints_auth_blocked": {"type": "integer"},
+        "static_assets": {"type": "integer"},
+        "openapi_specs": {"type": "array", "items": {"type": "string"}},
+        "openapi_operations_total": {"type": "integer"},
+        "openapi_operations_reached": {"type": "integer"},
+        "openapi_operations_auth_blocked": {"type": "integer"},
+        "authenticated": {"type": "boolean"}
+      }
+    },
     "coverage_gaps": {
       "type": "array",
       "description": "What the scan could not cover (a timeout, a scanner that failed, a route it never reached). Any entry makes the check a coverage gap.",

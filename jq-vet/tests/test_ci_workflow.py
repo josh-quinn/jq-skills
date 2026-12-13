@@ -195,7 +195,7 @@ def test_the_artifact_and_summary_are_the_report_never_the_cloned_source():
     for item in ("sandbox-summary.json", "sandbox-report.md", "dast-summary.json", "dast-report.md",
                  "dast-sandbox-report.md", "dast-logs",
                  "dast-auth.log", "nuclei.jsonl", "nuclei.sarif", "zap.json", "zap-plus.json",
-                 "trivy-image.sarif", "zap-evidence"):
+                 "zap-coverage.json", "trivy-image.sarif", "zap-evidence"):
         assert item in dyn_stage
 
     assert uploads["jq-vet-ai-privacy"]["with"]["retention-days"] == 1

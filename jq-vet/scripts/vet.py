@@ -30,12 +30,12 @@ import tempfile
 import time
 import urllib.error
 import urllib.request
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, date, datetime
 from enum import Enum
 from pathlib import Path
-from urllib.parse import unquote
+from urllib.parse import unquote, urlsplit
 
 import yaml
 
@@ -69,6 +69,9 @@ ZAP_HEAP = "2g"
 # finish that scan. Passive only: it reads what the spider fetched and never attacks.
 ZAP_SPIDER_MINUTES = 1
 ZAP_PASSIVE_MINUTES = 5
+# Cap each individual active-scan rule so one noisy check cannot spend the whole budget on a
+# single route while later rules never run.
+ZAP_MAX_RULE_MINUTES = 3
 # The whole DAST scan's wall clock (nuclei, then ZAP), enforced in scan.sh: each scanner gets the
 # time that is left, ZAP's active scan is capped at what remains, and a scan stopped at the
 # deadline is a coverage gap, never a pass. DAST_BUDGET_GRACE_SECONDS is what the sandbox command
@@ -1079,9 +1082,19 @@ def parse_dast(path: Path, check_id: str, src: Path) -> Parsed:
     findings = [Finding(check_id, f["id"], DAST_SEVERITY[f["severity"]], f["message"], f["url"], (f["tool"],))
                 for f in doc["findings"]]
     findings += canary_findings(check_id, doc.get("canaries", []))
-    findings.append(Finding(check_id, "dast-coverage", Severity.INFO,
-                            f"DAST started the target with {start['mode']} on port {start['port']} at {start['seed_url']}; "
-                            f"scanners: {', '.join(doc['scanners']) or 'none'}; {doc['urls_crawled']} URLs crawled", ""))
+    cov = doc.get("coverage")
+    cov_note = (f"DAST started the target with {start['mode']} on port {start['port']} at {start['seed_url']}; "
+                f"scanners: {', '.join(doc['scanners']) or 'none'}; {doc['urls_crawled']} URLs crawled")
+    if isinstance(cov, dict):
+        cov_note += (f"; {cov.get('requests_total', 0)} HTTP requests; "
+                     f"{cov.get('endpoints_reached', 0)} endpoints reached, "
+                     f"{cov.get('endpoints_auth_blocked', 0)} auth-blocked")
+        oa_total = cov.get("openapi_operations_total", 0)
+        if oa_total:
+            oa_reached = cov.get("openapi_operations_reached", 0)
+            oa_pct = round(100 * oa_reached / oa_total)
+            cov_note += f"; OpenAPI {oa_reached}/{oa_total} ({oa_pct}%)"
+    findings.append(Finding(check_id, "dast-coverage", Severity.INFO, cov_note, ""))
     gaps = list(doc["coverage_gaps"])
     if not doc["scanners"]:
         gaps.append("no scanner ran, so nothing was tested")
@@ -1248,7 +1261,7 @@ echo "== zap cap ${{cap}}m"
 zap_start=$(date +%s)
 timeout $(( cap * 60 + 120 )) PYTHONUNBUFFERED=1 python3 zap-full-scan.py -d -t "$url" -J zap.json -m {ZAP_SPIDER_MINUTES} -T {ZAP_PASSIVE_MINUTES} -I -j \\
   -c /sandbox/{ZAP_POLICY.name} --hook /sandbox/zap-hook.py \\
-  -z "-silent -Xmx{ZAP_HEAP} {zap_marker}{zap_auth_arg} -config database.recoverylog=false -config scanner.persistTemporaryMessages=false -config scanner.maxScanDurationInMins=$cap"
+  -z "-silent -Xmx{ZAP_HEAP} {zap_marker}{zap_auth_arg} -config stats.inmemory=true -config database.recoverylog=false -config scanner.persistTemporaryMessages=false -config scanner.maxRuleDurationInMins={ZAP_MAX_RULE_MINUTES} -config scanner.maxScanDurationInMins=$cap"
 """ if active else f"""\
 echo "== zap: $url (baseline: spider {ZAP_SPIDER_MINUTES} min, then passive scan)"
 mkdir -p /zap/wrk
@@ -1256,7 +1269,8 @@ cd /zap
 rem=$(remaining); [ "$rem" -ge 120 ] || rem=120
 zap_start=$(date +%s)
 timeout "$rem" PYTHONUNBUFFERED=1 python3 zap-baseline.py -d -t "$url" -J zap.json -m {ZAP_SPIDER_MINUTES} -T {ZAP_PASSIVE_MINUTES} -I -j \\
-  -z "-silent -Xmx{ZAP_HEAP} {zap_marker}{zap_auth_arg} -config database.recoverylog=false"
+  --hook /sandbox/zap-hook.py \\
+  -z "-silent -Xmx{ZAP_HEAP} {zap_marker}{zap_auth_arg} -config stats.inmemory=true -config database.recoverylog=false"
 """
     auth_block = f"""\
 TARGET="${{url%/}}"
@@ -1291,22 +1305,202 @@ rem=$(remaining); [ "$rem" -ge 30 ] || rem=30
 {zap}code=$?
 echo "== zap ran $(( $(date +%s) - zap_start ))s"
 [ -f /zap/wrk/zap.json ] && cp /zap/wrk/zap.json /logs/zap.json
+[ -f /zap/wrk/zap-coverage.json ] && cp /zap/wrk/zap-coverage.json /logs/zap-coverage.json
 {"[ -f /zap/wrk/zap-plus.json ] && cp /zap/wrk/zap-plus.json /logs/zap-plus.json" if active else ""}
 [ -f /zap/zap.out ] && cp /zap/zap.out /logs/zap.out
 echo "== zap exit $code"
 """
 
 
-def zap_hook(seed_url: str) -> str:
-    """ZAP's hooks file for the active scan. zap_pre_shutdown runs after the scan and before ZAP
-    stops: it prints the scan's skipped reasons (so a scan stopped at the wall-clock cap says
-    "exceeded max scan time" in scanner.log instead of looking complete) and writes the
-    traditional-json-plus report. The -J report that jq-vet reads has no request or response in
-    it, only a message id per alert; the plus report carries both for every instance, and those
-    are the evidence jq-vet keeps for the high alerts."""
+OPENAPI_HTTP_METHODS = frozenset({"get", "post", "put", "patch", "delete", "head", "options"})
+MAX_OPENAPI_SPECS = 5
+STATIC_ASSET_EXTS = frozenset({
+    ".js", ".mjs", ".css", ".map", ".svg", ".png", ".jpg", ".jpeg", ".gif", ".ico",
+    ".webp", ".woff", ".woff2", ".ttf", ".eot",
+})
+
+
+def is_static_asset(path: str) -> bool:
+    clean = path.split("?", 1)[0].rstrip("/").lower()
+    return any(clean.endswith(ext) for ext in STATIC_ASSET_EXTS)
+
+
+def match_openapi_operation(template: str, path: str) -> bool:
+    """True when request `path` matches OpenAPI `template` (treating `{param}` as one segment)."""
+    norm_tmpl = "/" + template.strip("/") if template.strip("/") else "/"
+    norm_path = "/" + path.split("?", 1)[0].strip("/") if path.split("?", 1)[0].strip("/") else "/"
+    if norm_tmpl == "/":
+        return norm_path == "/"
+    parts = [re.escape(seg) if not (seg.startswith("{") and seg.endswith("}") and len(seg) > 2) else r"[^/]+"
+             for seg in norm_tmpl.lstrip("/").split("/")]
+    return bool(re.match(r"^/" + "/".join(parts) + r"$", norm_path))
+
+
+def compute_dast_coverage(
+    zap_cov: Mapping | None,
+    openapi_ops: Sequence[tuple[str, str]],
+    openapi_spec_names: Sequence[str],
+    has_auth: bool,
+) -> tuple[dict | None, list[str]]:
+    """Aggregate ZAP crawl/status/endpoint telemetry against discovered OpenAPI operations and
+    emit automatic coverage gaps when auth or sparse exploration hid most functionality."""
+    unique_ops = sorted(set(openapi_ops))
+    if zap_cov is None and not unique_ops:
+        return None, []
+    cov_doc = zap_cov or {}
+    urls_crawled = len(cov_doc.get("urls") or [])
+    status_counts = {str(k): int(v) for k, v in (cov_doc.get("status_counts") or {}).items()}
+    requests_total = sum(status_counts.values())
+    endpoints = cov_doc.get("endpoints") or []
+
+    static_assets = 0
+    endpoints_reached = 0
+    endpoints_auth_blocked = 0
+    parsed_endpoints: list[tuple[str, str, set[int]]] = []
+    for ep in endpoints:
+        method = str(ep.get("method") or "").upper()
+        ep_path = str(ep.get("path") or "/")
+        codes = {int(c) for c in (ep.get("statuses") or []) if isinstance(c, int) or str(c).isdigit()}
+        parsed_endpoints.append((method, ep_path, codes))
+        if is_static_asset(ep_path):
+            static_assets += 1
+            continue
+        if any(200 <= c < 400 for c in codes):
+            endpoints_reached += 1
+        elif 401 in codes or 403 in codes:
+            endpoints_auth_blocked += 1
+
+    oa_total = len(unique_ops)
+    oa_reached = 0
+    oa_auth_blocked = 0
+    for op_method, op_path in unique_ops:
+        matching_codes = {
+            c
+            for m, p, codes in parsed_endpoints
+            if m == op_method and match_openapi_operation(op_path, p)
+            for c in codes
+        }
+        if any(200 <= c < 400 for c in matching_codes):
+            oa_reached += 1
+        elif 401 in matching_codes or 403 in matching_codes:
+            oa_auth_blocked += 1
+
+    gaps: list[str] = []
+    if oa_total > 0:
+        if oa_auth_blocked > 0 and not has_auth:
+            gaps.append(
+                f"{oa_auth_blocked} of {oa_total} OpenAPI operation(s) returned 401/403 without credentials "
+                "— pass --auth-script (or dast_auth in CI) to scan authenticated routes"
+            )
+        if oa_reached / oa_total < 0.25:
+            pct = round(100 * oa_reached / oa_total)
+            gaps.append(
+                f"DAST reached only {oa_reached} of {oa_total} OpenAPI operation(s) ({pct}%) "
+                "— most API functionality was not exercised"
+            )
+    else:
+        auth_rejects = status_counts.get("401", 0) + status_counts.get("403", 0)
+        if endpoints_auth_blocked > 0 and not has_auth:
+            gaps.append(
+                f"DAST hit 401/403 on {endpoints_auth_blocked} endpoint(s) without credentials "
+                "— pass --auth-script (or dast_auth in CI) to scan authenticated routes"
+            )
+        elif auth_rejects > 0 and not has_auth and endpoints_reached <= 1:
+            gaps.append(
+                f"DAST received {auth_rejects} auth-rejected (401/403) response(s) without credentials "
+                "— pass --auth-script (or dast_auth in CI) to scan authenticated routes"
+            )
+
+    summary = {
+        "urls_crawled": urls_crawled,
+        "requests_total": requests_total,
+        "status_counts": status_counts,
+        "endpoints_reached": endpoints_reached,
+        "endpoints_auth_blocked": endpoints_auth_blocked,
+        "static_assets": static_assets,
+        "openapi_specs": list(openapi_spec_names),
+        "openapi_operations_total": oa_total,
+        "openapi_operations_reached": oa_reached,
+        "openapi_operations_auth_blocked": oa_auth_blocked,
+        "authenticated": bool(has_auth),
+    }
+    return summary, gaps
+
+
+def _openapi_base_prefix(doc: Mapping) -> str:
+    prefix = ""
+    if isinstance(doc.get("basePath"), str):
+        prefix = doc["basePath"]
+    elif isinstance(doc.get("servers"), list) and doc["servers"] and isinstance(doc["servers"][0], Mapping):
+        raw_url = doc["servers"][0].get("url")
+        if isinstance(raw_url, str) and "{" not in raw_url:
+            prefix = urlsplit(raw_url).path
+    return prefix.strip().rstrip("/") if prefix.strip("/") else ""
+
+
+def parse_openapi_operations(path: Path) -> list[tuple[str, str]]:
+    """Extract sorted unique (METHOD, normalized_path) pairs from an OpenAPI 3 or Swagger 2 file.
+    Returns [] if the file is unreadable, not an OpenAPI/Swagger spec, or defines no paths."""
+    try:
+        text = path.read_text(encoding="utf-8")
+        doc = json.loads(text) if path.suffix.lower() == ".json" else yaml.safe_load(text)
+    except (OSError, UnicodeDecodeError, ValueError, yaml.YAMLError):
+        return []
+    if not isinstance(doc, Mapping) or ("openapi" not in doc and "swagger" not in doc):
+        return []
+    paths = doc.get("paths")
+    if not isinstance(paths, Mapping) or not paths:
+        return []
+    prefix = _openapi_base_prefix(doc)
+    ops: set[tuple[str, str]] = set()
+    for raw_path, item in paths.items():
+        if not isinstance(raw_path, str) or not isinstance(item, Mapping):
+            continue
+        suffix = "/" + raw_path.lstrip("/")
+        full = re.sub(r"/{2,}", "/", f"{prefix}{suffix}")
+        for method in item:
+            if isinstance(method, str) and method.lower() in OPENAPI_HTTP_METHODS:
+                ops.add((method.upper(), full))
+    return sorted(ops)
+
+
+def openapi_files(src: Path, cfg: Config) -> list[Path]:
+    """Find valid OpenAPI/Swagger documents under src using vet.yaml's has_openapi globs,
+    shallowest first and capped at MAX_OPENAPI_SPECS."""
+    patterns = cfg.facts.get("has_openapi", ())
+    if not patterns:
+        return []
+    globs = [(glob_regex(g), {d for d in SKIP_DIRS if d in g.split("/")}) for g in patterns]
+    named = set().union(*(allows for _, allows in globs))
+    matches: list[Path] = []
+    for root, dirs, names in os.walk(src):
+        dirs[:] = sorted(d for d in dirs if d not in SKIP_DIRS or d in named)
+        rel = Path(root).relative_to(src)
+        skipped_in_path = {d for d in SKIP_DIRS if d in rel.parts}
+        for name in sorted(names):
+            rel_posix = (rel / name).as_posix()
+            if any(skipped_in_path <= allows and regex.match(rel_posix) for regex, allows in globs):
+                candidate = Path(root) / name
+                if parse_openapi_operations(candidate):
+                    matches.append(candidate)
+    matches.sort(key=lambda p: (len(p.relative_to(src).parts), p.relative_to(src).as_posix()))
+    return matches[:MAX_OPENAPI_SPECS]
+
+
+def zap_hook(seed_url: str, active: bool = True, openapi_specs: Sequence[str] = ()) -> str:
+    """ZAP's hooks file (--hook) for both baseline and active scans. zap_started imports any
+    staged OpenAPI specs; zap_pre_shutdown always records coverage stats and endpoints to
+    /zap/wrk/zap-coverage.json and, in active mode, logs skipped scan reasons and generates the
+    traditional-json-plus evidence report for high alerts."""
     return f"""\
-# Written by jq-vet dast: ZAP hooks for the active scan (--hook).
+# Written by jq-vet dast: ZAP hooks (--hook).
+import json
+from urllib.parse import urlsplit
+
 seed = {seed_url!r}
+active = {bool(active)!r}
+openapi_specs = {list(openapi_specs)!r}
+_imported_specs = []
 
 
 def _last_scan_id(zap):
@@ -1316,7 +1510,89 @@ def _last_scan_id(zap):
     return str(scans).split(",")[-1].strip(" []'\\"")
 
 
+def zap_started(zap, target):
+    for spec in openapi_specs:
+        try:
+            zap.openapi.import_file(spec, target=seed)
+            _imported_specs.append(spec)
+            print("== zap openapi imported " + spec)
+        except Exception as e:  # noqa: BLE001 - a hook never fails the scan
+            print("== zap openapi failed %s: %s" % (spec, e))
+
+
+def _extract_status_counts(raw, origin):
+    if not isinstance(raw, dict):
+        return {{}}
+    bucket = raw.get(origin) if isinstance(raw.get(origin), dict) else raw
+    if not isinstance(bucket, dict):
+        return {{}}
+    out = {{}}
+    for key, val in bucket.items():
+        s = str(key)
+        code = s[len("stats.code."):] if s.startswith("stats.code.") else s
+        if code.isdigit():
+            try:
+                out[code] = int(val)
+            except (TypeError, ValueError):
+                pass
+    return out
+
+
+def _collect_coverage(zap, out_path="/zap/wrk/zap-coverage.json"):
+    urls = sorted({{str(u) for u in (zap.core.urls(baseurl=seed) or [])}})
+    parsed_seed = urlsplit(seed)
+    origin = "%s://%s" % (parsed_seed.scheme, parsed_seed.netloc)
+    status_counts = {{}}
+    try:
+        status_counts = _extract_status_counts(zap.stats.site_stats(origin, keyprefix="stats.code."), origin)
+    except Exception as e:  # noqa: BLE001
+        print("== zap stats failed: %s" % e)
+    endpoint_map = {{}}
+    try:
+        start, batch_size, limit = 0, 100, 2000
+        while start < limit:
+            batch = zap.core.messages(baseurl=seed, start=start, count=batch_size) or []
+            if not isinstance(batch, list) or not batch:
+                break
+            for msg in batch:
+                req = (msg.get("requestHeader") or "").splitlines()[0] if msg.get("requestHeader") else ""
+                resp = (msg.get("responseHeader") or "").splitlines()[0] if msg.get("responseHeader") else ""
+                req_parts = req.split()
+                if len(req_parts) < 2:
+                    continue
+                method = req_parts[0].upper()
+                path = urlsplit(req_parts[1]).path or "/"
+                codes = endpoint_map.setdefault((method, path), set())
+                resp_parts = resp.split()
+                if len(resp_parts) >= 2 and resp_parts[1].isdigit():
+                    codes.add(int(resp_parts[1]))
+            if len(batch) < batch_size:
+                break
+            start += batch_size
+    except Exception as e:  # noqa: BLE001
+        print("== zap messages failed: %s" % e)
+    endpoints = [
+        {{"method": m, "path": p, "statuses": sorted(codes)}}
+        for (m, p), codes in sorted(endpoint_map.items())
+    ]
+    payload = {{
+        "urls": urls,
+        "status_counts": status_counts,
+        "endpoints": endpoints,
+        "openapi_imported": list(_imported_specs),
+    }}
+    with open(out_path, "w", encoding="utf-8") as fh:
+        json.dump(payload, fh)
+    print("== zap coverage written")
+
+
 def zap_pre_shutdown(zap):
+    try:
+        _collect_coverage(zap)
+    except Exception as e:  # noqa: BLE001 - a hook never fails the scan
+        print("== zap coverage failed: %s" % e)
+    if not active:
+        return
     try:
         scan_id = _last_scan_id(zap)
         progress = str(zap.ascan.scan_progress(scan_id)) if scan_id is not None else ""
@@ -1622,6 +1898,73 @@ def dast_canaries(sandbox: dict) -> list[dict]:
     return list(seen.values())
 
 
+def _format_status_buckets(status_counts: Mapping[str, int]) -> str:
+    buckets = {"2xx": 0, "3xx": 0, "401/403": 0, "404": 0, "5xx": 0}
+    other = 0
+    for raw_code, count in status_counts.items():
+        if not str(raw_code).isdigit():
+            continue
+        code = int(raw_code)
+        if 200 <= code < 300:
+            buckets["2xx"] += count
+        elif 300 <= code < 400:
+            buckets["3xx"] += count
+        elif code in (401, 403):
+            buckets["401/403"] += count
+        elif code == 404:
+            buckets["404"] += count
+        elif 500 <= code < 600:
+            buckets["5xx"] += count
+        else:
+            other += count
+    parts = [f"{k}: {v}" for k, v in buckets.items() if v]
+    if other:
+        parts.append(f"other: {other}")
+    return ", ".join(parts) or "none recorded"
+
+
+def _dast_coverage_lines(cov: Mapping) -> list[str]:
+    lines = [
+        "## Coverage",
+        "",
+        f"- URLs crawled: {cov.get('urls_crawled', 0)}",
+        f"- HTTP requests: {cov.get('requests_total', 0)} ({_format_status_buckets(cov.get('status_counts') or {})})",
+        f"- Endpoints: {cov.get('endpoints_reached', 0)} reached (2xx/3xx), "
+        f"{cov.get('endpoints_auth_blocked', 0)} auth-blocked (401/403), {cov.get('static_assets', 0)} static assets",
+    ]
+    oa_total = cov.get("openapi_operations_total", 0)
+    if oa_total:
+        oa_reached = cov.get("openapi_operations_reached", 0)
+        oa_pct = round(100 * oa_reached / oa_total)
+        oa_blocked = cov.get("openapi_operations_auth_blocked", 0)
+        specs = ", ".join(f"`{s}`" for s in (cov.get("openapi_specs") or []))
+        extra = f", {oa_blocked} auth-blocked" if oa_blocked else ""
+        spec_note = f" (specs: {specs})" if specs else ""
+        lines.append(f"- OpenAPI coverage: {oa_reached} / {oa_total} operations reached ({oa_pct}%{extra}){spec_note}")
+    lines.append(f"- Authentication: {'authenticated (--auth-script)' if cov.get('authenticated') else 'unauthenticated'}")
+    lines.append("")
+    return lines
+
+
+def group_dast_findings(findings: Sequence[Mapping]) -> list[tuple[Mapping, list[str], list[str]]]:
+    """Collapse repeated DAST findings that share severity, tool, rule id, and message across
+    multiple URLs while keeping every unique URL and every distinct evidence path."""
+    ordered = sorted(findings, key=lambda f: -RANK[Severity(f["severity"])])
+    grouped: dict[tuple[str, str, str, str], tuple[Mapping, list[str], list[str]]] = {}
+    for f in ordered:
+        key = (f["severity"], f["tool"], f["id"], f["message"])
+        if key not in grouped:
+            grouped[key] = (f, [], [])
+        _, urls, evidences = grouped[key]
+        url = f.get("url") or ""
+        if url and url not in urls:
+            urls.append(url)
+        ev = f.get("evidence") or ""
+        if ev and ev not in evidences:
+            evidences.append(ev)
+    return list(grouped.values())
+
+
 def dast_report(summary: dict, target: Target, templates: Path, active: bool,
                 logs: Mapping[str, str] | None = None) -> str:
     """The dast check's report for people: what started, what scanned, what was found, what the
@@ -1640,11 +1983,14 @@ def dast_report(summary: dict, target: Target, templates: Path, active: bool,
              f"- Templates: v{NUCLEI_TEMPLATES_VERSION} at `{templates}`", ""]
     if summary.get("error"):
         lines += [f"**{summary['error']}.**", ""]
+    if isinstance(summary.get("coverage"), Mapping):
+        lines += _dast_coverage_lines(summary["coverage"])
     lines += ["## Findings", ""]
     if summary["findings"]:
-        for f in sorted(summary["findings"], key=lambda f: -RANK[Severity(f["severity"])]):
-            evidence = f"; evidence: raw/{f['evidence']}" if f.get("evidence") else ""
-            lines.append(f"- [{f['severity']}] {f['tool']} `{f['id']}` ({f['url']}): {f['message']}{evidence}")
+        for f, urls, evidences in group_dast_findings(summary["findings"]):
+            where = urls[0] if len(urls) == 1 else (f"{len(urls)} URLs, e.g. {urls[0]}" if urls else "")
+            evidence = "".join(f"; evidence: raw/{e}" for e in evidences)
+            lines.append(f"- [{f['severity']}] {f['tool']} `{f['id']}` ({where}): {f['message']}{evidence}")
     else:
         lines.append("None.")
     lines += ["", "## What the target sent out", ""]
@@ -1739,13 +2085,80 @@ def finding_line(f: Finding) -> str:
     return f"- [{f.severity.value}] {f.check} `{f.rule}`{where}: {message[:300]}"
 
 
-def merged_line(m: Merged) -> str:
+def merged_line(m: Merged, where_override: str | None = None) -> str:
     f = m.finding
     also = f" (also {', '.join(i for i in m.ids if i != f.rule)})" if len(m.ids) > 1 else ""
     package = f" in {f.package}" if f.package else ""
-    where = f" ({', '.join(m.locations[:3])}{', ...' if len(m.locations) > 3 else ''})" if m.locations else ""
+    if where_override is not None:
+        where = f" ({where_override})" if where_override else ""
+    else:
+        where = f" ({', '.join(m.locations[:3])}{', ...' if len(m.locations) > 3 else ''})" if m.locations else ""
     message = " ".join(f.message.split())
     return f"- [{f.severity.value}] {', '.join(m.checks)} `{f.rule}`{also}{package}{where}: {message[:300]}"
+
+
+def render_merged_lines(items: Sequence[Merged]) -> list[str]:
+    """Format Merged entries for report.md, collapsing repeated identical HTTP/HTTPS URL
+    findings into `(<N> URLs, e.g. <first>)` without mutating results['merged_findings']."""
+    url_groups: dict[tuple, list[str]] = {}
+    url_first: dict[tuple, Merged] = {}
+    entries: list[tuple[str, tuple | Merged]] = []
+    for m in items:
+        f = m.finding
+        if len(m.locations) == 1 and m.locations[0].startswith(("http://", "https://")):
+            key = (m.checks, f.rule, f.severity, f.message, m.ids, f.package)
+            if key not in url_first:
+                url_first[key] = m
+                url_groups[key] = []
+                entries.append(("group", key))
+            if m.locations[0] not in url_groups[key]:
+                url_groups[key].append(m.locations[0])
+        else:
+            entries.append(("single", m))
+    out: list[str] = []
+    for kind, item in entries:
+        if kind == "single":
+            out.append(merged_line(item))
+        else:
+            urls = url_groups[item]
+            first_m = url_first[item]
+            where = urls[0] if len(urls) == 1 else f"{len(urls)} URLs, e.g. {urls[0]}"
+            out.append(merged_line(first_m, where_override=where))
+    return out
+
+
+def next_actions(
+    verdict: Verdict,
+    results: Sequence[CheckResult],
+    blockers: Sequence[Merged],
+    decide_: Sequence[Merged],
+    gaps: Sequence[CheckResult],
+) -> list[str]:
+    """Concrete, state-driven next steps shown near the top of report.md (capped at 5)."""
+    actions: list[str] = []
+    if blockers:
+        actions.append(f"Do not install or run: resolve or verify the {len(blockers)} blocker finding(s) below first.")
+    if decide_:
+        actions.append(
+            f"Review the {len(decide_)} finding(s) in Needs a decision and fix, accept risk, or suppress each with a reason."
+        )
+    errored = [r.check for r in results if r.status is Status.ERROR]
+    if errored:
+        actions.append(f"Inspect stderr in Coverage gaps and rerun failed check(s): {', '.join(errored)}.")
+    dast_gap = next((r for r in gaps if r.check == DAST_CHECK), None)
+    if dast_gap and ("--auth-script" in dast_gap.reason or "401/403" in dast_gap.reason):
+        actions.append("Pass `--auth-script` (or `dast_auth` in CI) and rerun DAST so auth-protected routes are scanned.")
+    if dast_gap and "outside-clone mount" in dast_gap.reason:
+        actions.append("Rerun DAST with `--dind` (or `dast_dind=true` in CI) to allow sibling compose host mounts.")
+    skipped = [
+        r for r in results
+        if r.status is Status.SKIPPED and (r.reason == "disabled" or r.reason.startswith("not in profile"))
+    ]
+    if skipped:
+        actions.append(f"Partial run: {len(skipped)} check(s) were skipped (disabled/not in profile); run without `--only` or enable them for full coverage.")
+    if not actions and verdict is Verdict.NO_ISSUES_FOUND:
+        actions.append("No blockers or decision items found; safe to proceed.")
+    return actions[:5]
 
 
 def merged_json(m: Merged) -> dict:
@@ -1797,8 +2210,11 @@ def render_report(target: Target, profile: str, facts: Mapping[str, bool], resul
              "- Facts: " + ", ".join(f"{k}={'yes' if v else 'no'}" for k, v in facts.items()),
              f"- {raw_count} findings from all checks, {len(merged) - len(info)} after merging duplicates "
              "(the same advisory for the same package, or the same rule, line and message)", ""]
-    lines += ["## Blockers", "", *(capped([merged_line(m) for m in blockers], "blockers") or ["None."]), ""]
-    lines += ["## Needs a decision", "", *(capped([merged_line(m) for m in decide_], "findings") or ["None."]), ""]
+    actions = next_actions(verdict, results, blockers, decide_, gaps)
+    if actions:
+        lines += ["## Next actions", "", *[f"- {a}" for a in actions], ""]
+    lines += ["## Blockers", "", *(capped(render_merged_lines(blockers), "blockers") or ["None."]), ""]
+    lines += ["## Needs a decision", "", *(capped(render_merged_lines(decide_), "findings") or ["None."]), ""]
     lines += sections
     pending = [r for r in results if r.status is Status.PENDING]
     if pending:
@@ -1813,7 +2229,7 @@ def render_report(target: Target, profile: str, facts: Mapping[str, bool], resul
                                                           if r.stderr_tail and r.status is not Status.SKIPPED else "")
               for r in gaps] or ["None: every applicable check ran."]
     if info:
-        lines += ["", "## Information", "", *capped([merged_line(m) for m in info], "notes")]
+        lines += ["", "## Information", "", *capped(render_merged_lines(info), "notes")]
     suppressed = [s for r in results for s in r.suppressed]
     lines += ["", "## Suppressed", ""]
     lines += capped([f"{finding_line(s.finding)}\n  - suppressed: {s.reason}" for s in suppressed], "suppressions") or ["None."]
@@ -2138,14 +2554,26 @@ def cmd_dast(args) -> int:
         (box / "sandbox" / "auth.sh").write_bytes(auth_bytes)
         (box / "sandbox" / "auth-prep.py").write_text(dast_auth_prep_script(), encoding="utf-8")
     (box / "sandbox" / "scan.sh").write_text(dast_scan(web["seed_url"], marker, args.active, has_auth=has_auth))
+    src_dir = Path(doc["source"])
+    spec_paths = openapi_files(src_dir, cfg)
+    staged_specs: list[str] = []
+    if spec_paths:
+        openapi_dir = box / "sandbox" / "openapi"
+        openapi_dir.mkdir(exist_ok=True)
+        for idx, spec in enumerate(spec_paths):
+            staged_name = f"spec-{idx}{spec.suffix.lower()}"
+            shutil.copy(spec, openapi_dir / staged_name)
+            staged_specs.append(f"/sandbox/openapi/{staged_name}")
+    (box / "sandbox" / "zap-hook.py").write_text(
+        zap_hook(web["seed_url"], active=args.active, openapi_specs=staged_specs), encoding="utf-8"
+    )
     if args.active:
         shutil.copy(ZAP_POLICY, box / "sandbox" / ZAP_POLICY.name)
-        (box / "sandbox" / "zap-hook.py").write_text(zap_hook(web["seed_url"]))
     try:
         ran = sandbox_py("run", str(box))
         sandbox = json.loads((box / "sandbox-summary.json").read_text()) if (box / "sandbox-summary.json").is_file() else {}
         (out / "raw").mkdir(parents=True, exist_ok=True)
-        for name in ("nuclei.jsonl", "nuclei.sarif", "zap.json", "zap-plus.json"):
+        for name in ("nuclei.jsonl", "nuclei.sarif", "zap.json", "zap-plus.json", "zap-coverage.json"):
             if (box / "logs" / name).is_file():
                 shutil.copy(box / "logs" / name, out / "raw" / name)
         if (box / "logs" / "auth.log").is_file():
@@ -2200,12 +2628,26 @@ def cmd_dast(args) -> int:
     elif built:
         scanned = [*scanned, "trivy-image"]
     urls = {web["seed_url"], *(f["url"] for f in findings if f["url"])}
+    zap_cov_path = box / "logs" / "zap-coverage.json"
+    zap_cov: dict | None = None
+    if zap_cov_path.is_file():
+        try:
+            zap_cov = json.loads(zap_cov_path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, ValueError):
+            zap_cov = None
+    openapi_ops = [op for spec in spec_paths for op in parse_openapi_operations(spec)]
+    spec_rel_names = [spec.relative_to(src_dir).as_posix() for spec in spec_paths]
+    coverage, cov_gaps = compute_dast_coverage(zap_cov, openapi_ops, spec_rel_names, has_auth)
+    gaps.extend(cov_gaps)
+    urls_crawled = max(len(urls), coverage["urls_crawled"]) if (scanned and coverage) else (len(urls) if scanned else 0)
     summary = {"start": {"mode": "compose" if compose else "dockerfile" if dockerfile else "release-binary" if binary else
                                   "image" if args.target_image else "source",
                          "port": web["port"], "seed_url": web["seed_url"]},
                "scanners": scanned,
-               "urls_crawled": len(urls) if scanned else 0,
+               "urls_crawled": urls_crawled,
                "findings": findings, "canaries": dast_canaries(sandbox), "coverage_gaps": gaps}
+    if coverage is not None:
+        summary["coverage"] = coverage
     if error:
         summary["error"] = error
     target = Target(spec=doc["target"], src=Path(doc["source"]), sha=doc["sha"], repo=doc["repo"],
